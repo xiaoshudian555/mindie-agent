@@ -1,0 +1,6 @@
+interface:
+  display_name: Motor 包构建
+  short_description: 使用兼容的运行环境构建可追溯的 Motor wheel 并核验产物
+  default_prompt: 使用 $motor-build-wheel，检查源码和目标运行时，使用原生构建流程产出可追溯的 Motor wheel。
+policy:
+  allow_implicit_invocation: true

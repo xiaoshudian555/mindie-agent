@@ -17,7 +17,21 @@
   "skills": [
     "./skills/mindie-agent",
     "./skills/mindie-optimize",
-    "./skills/mindie-workflows"
+    "./skills/mindie-workflows",
+    "./skills/motor-accuracy",
+    "./skills/motor-benchmark",
+    "./skills/motor-build-wheel",
+    "./skills/motor-config-edit",
+    "./skills/motor-deploy",
+    "./skills/motor-diagnose",
+    "./skills/motor-functional",
+    "./skills/motor-knowledge",
+    "./skills/motor-performance-analysis",
+    "./skills/motor-reliability",
+    "./skills/motor-resources",
+    "./skills/motor-scale",
+    "./skills/motor-smoke-suite",
+    "./skills/motor-validate"
   ],
   "mcpServers": {
     "mindie-agent": {

@@ -1,0 +1,6 @@
+interface:
+  display_name: Motor 性能测量
+  short_description: 运行指定服务负载，核验原始性能数据、实际打流与结果可比性
+  default_prompt: 使用 $motor-benchmark，按指定负载运行现有压测工具，核验原始指标与可比性并归档证据。
+policy:
+  allow_implicit_invocation: true

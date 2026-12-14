@@ -1,0 +1,6 @@
+interface:
+  display_name: Motor 在线扩缩容
+  short_description: 核实当前版本能力，执行指定在线拓扑变更并验证收敛与推理
+  default_prompt: 使用 $motor-scale，核实当前版本的扩缩容能力，执行指定拓扑变更并验证收敛与推理。
+policy:
+  allow_implicit_invocation: true

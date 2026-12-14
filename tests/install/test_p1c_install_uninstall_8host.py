@@ -791,7 +791,7 @@ def test_p1c_05_all_3_skills_8host_activation_dsh_yaml_and_omp_win_entry(
         bundle = plugins_gen.compile_host_plugin(hid)
         skill_keys = [k for k in bundle if k.endswith("/SKILL.md")]
         names = {Path(k).parent.name for k in skill_keys}
-        assert names == {"mindie-agent", "mindie-optimize", "mindie-workflows"}, (hid, names)
+        assert names == set(plugins_gen.ALL_SKILL_NAMES), (hid, names)
 
     # 3. Unified SSOT config-dir & binary parity across detect, dry-run, apply, doctor
     # 3a. WorkBuddy detects `codebuddy` binary

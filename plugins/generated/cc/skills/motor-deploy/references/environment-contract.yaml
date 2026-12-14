@@ -1,0 +1,15 @@
+# Discovery hints, not a validator or universal environment contract.
+# Read target deployer/templates before deriving required components.
+schema_version: 3
+role: discovery_hints
+requirements_source: target_motor_revision_and_generated_manifests
+known_deploy_modes: [infer_service_set, multi_deployment, single_container]
+api_hints:
+  - {name: podgroups, api_group: scheduling.volcano.sh}
+  - {name: inferservicesets, api_group: mindcluster.huawei.com}
+  - {name: ascendjobs, api_group: mindxdl.gitee.com}
+component_hints: [noded, clusterd, ascend-device-plugin, volcano, infer-operator, ascend-operator]
+resource_key_hint: huawei.com/Ascend910
+# These familiar values must be discovered/verified; they are not capability gates.
+scheduler_hint: volcano
+node_port_range_hint: [30000, 32767]

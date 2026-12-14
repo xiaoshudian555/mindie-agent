@@ -238,7 +238,7 @@ def test_omp_gate_g4_detect_under_10ms_dry_run_link_and_rollback(
         t0 = time.perf_counter()
         dets = {hid: drv.detect() for hid, drv in drivers.items()}
         samples_ms.append((time.perf_counter() - t0) * 1000.0)
-        assert len(dets) == 8
+        assert len(dets) == len(ALL_HOST_IDS)
     median_ms = sorted(samples_ms)[len(samples_ms) // 2]
     assert median_ms < 10.0, f"8-host detect median {median_ms:.2f}ms >= 10ms"
 
@@ -398,8 +398,11 @@ def test_zero_hook_7_hosts_codex_1_hook_skill_purity_and_zero_drift(tmp_path: Pa
             "seed.pyz",
             "uv.lock",
             "harness-compatibility.json",
-            "references",
         ), f"Forbidden legacy artifact in plugins/generated: {path}"
+        if path.name == "references":
+            assert path.parent.name.startswith("motor-"), (
+                f"Forbidden legacy references directory outside on-demand motor skills: {path}"
+            )
 
     # Verify all 8 hosts individually.
     for hid in ALL_HOST_IDS:
@@ -448,7 +451,7 @@ def test_zero_hook_7_hosts_codex_1_hook_skill_purity_and_zero_drift(tmp_path: Pa
         # All 3 skills (mindie-agent + on-demand mindie-optimize & mindie-workflows) compiled per host.
         skill_files = sorted(host_dir.rglob("SKILL.md"))
         skill_names = {p.parent.name for p in skill_files}
-        assert skill_names == {"mindie-agent", "mindie-optimize", "mindie-workflows"}, (
+        assert skill_names == set(plugins_gen.ALL_SKILL_NAMES), (
             f"{hid} missing required skills: got {skill_names}"
         )
         resident_skill = next(p for p in skill_files if p.parent.name == "mindie-agent")
@@ -1007,7 +1010,7 @@ def test_cli_end_to_end_install_update_sharing_and_lazy_exports(
     assert cli_main(["doctor", "--json"]) == 0
     doc_out = json.loads(capsys.readouterr().out)
     assert doc_out["ok"] is True
-    assert len(doc_out["hosts"]) == 8
+    assert len(doc_out["hosts"]) == len(ALL_HOST_IDS)
     assert {h["host_id"] for h in doc_out["hosts"]} == set(ALL_HOST_IDS)
 
 

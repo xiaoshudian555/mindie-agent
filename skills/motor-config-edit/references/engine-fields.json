@@ -1,0 +1,17 @@
+{
+  "description": "Literal vllm serve arguments supported by this converter; unsupported fields block conversion rather than disappear.",
+  "fields": {
+    "tensor-parallel-size": "int", "data-parallel-size": "int", "pipeline-parallel-size": "int",
+    "max-model-len": "int", "max-num-seqs": "int", "max-num-batched-tokens": "int",
+    "gpu-memory-utilization": "float", "seed": "int", "block-size": "int",
+    "quantization": "str", "dtype": "str", "kv-cache-dtype": "str",
+    "distributed-executor-backend": "str", "load-format": "str",
+    "compilation-config": "json", "additional-config": "json", "speculative-config": "json",
+    "trust-remote-code": "bool", "enforce-eager": "bool", "enable-expert-parallel": "bool",
+    "enable-prefix-caching": "bool", "no-enable-prefix-caching": "bool",
+    "enable-chunked-prefill": "bool", "async-scheduling": "bool"
+  },
+  "site_owned": ["port", "host", "served-model-name"],
+  "ignored_exports": ["ASCEND_RT_VISIBLE_DEVICES", "ASCEND_VISIBLE_DEVICES", "VLLM_USE_MODELSCOPE"],
+  "literal_exports": ["HCCL_OP_EXPANSION_MODE", "HCCL_BUFFSIZE", "PYTORCH_NPU_ALLOC_CONF", "OMP_NUM_THREADS", "OMP_PROC_BIND"]
+}

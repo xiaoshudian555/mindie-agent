@@ -1,0 +1,6 @@
+interface:
+  display_name: Motor 验收套组
+  short_description: 按目标选择验收用例，复用现有能力并逐项报告结果与还原状态
+  default_prompt: 使用 $motor-smoke-suite，按验收目标选择现有测试能力，明确范围、逐项验证并报告还原与未覆盖项。
+policy:
+  allow_implicit_invocation: true

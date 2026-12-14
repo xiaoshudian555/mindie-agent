@@ -60,6 +60,7 @@ __all__ = (
     "MAX_SKILL_LINES",
     "MAX_SKILL_TOKENS",
     "MINDIE_LOGO_SVG",
+    "MOTOR_SKILL_NAMES",
     "ON_DEMAND_SKILL_NAMES",
     "PLUGINS_MANIFEST_FILENAME",
     "PLUGINS_MANIFEST_SCHEMA",
@@ -79,10 +80,12 @@ __all__ = (
     "default_skills_root",
     "derive_family_skill_tokens",
     "estimate_tokens",
+    "load_motor_skills",
     "load_on_demand_skills",
     "load_ssot",
     "main",
     "render_codex_hooks_payload",
+    "render_motor_transport_surface",
     "render_skill_md",
     "render_ssot_compiled_py",
     "validate_mcp_command",
@@ -94,7 +97,95 @@ PLUGINS_MANIFEST_SCHEMA: Literal["mindie-plugins-manifest/1"] = "mindie-plugins-
 _PLUGINS_MANIFEST_GENERATOR: str = "mindie_agent.install.plugins_gen"
 CODEX_MCP_SERVER_KEY: str = "mindie_agent"
 ON_DEMAND_SKILL_NAMES: tuple[str, ...] = ("mindie-optimize", "mindie-workflows")
-ALL_SKILL_NAMES: tuple[str, ...] = ("mindie-agent", *ON_DEMAND_SKILL_NAMES)
+MOTOR_SKILL_NAMES: tuple[str, ...] = (
+    "motor-accuracy",
+    "motor-benchmark",
+    "motor-build-wheel",
+    "motor-config-edit",
+    "motor-deploy",
+    "motor-diagnose",
+    "motor-functional",
+    "motor-knowledge",
+    "motor-performance-analysis",
+    "motor-reliability",
+    "motor-resources",
+    "motor-scale",
+    "motor-smoke-suite",
+    "motor-validate",
+)
+ALL_SKILL_NAMES: tuple[str, ...] = ("mindie-agent", *ON_DEMAND_SKILL_NAMES, *MOTOR_SKILL_NAMES)
+_MOTOR_CODEX_OPENAI_META: Mapping[str, tuple[str, str, str]] = {
+    "motor-accuracy": (
+        "Motor 精度评测",
+        "使用现有评测器运行指定数据集，核验评分方式与原始精度结果",
+        "使用 $motor-accuracy，根据指定数据集和评分方式运行现有评测器，核验原始结果与适用阈值。",
+    ),
+    "motor-benchmark": (
+        "Motor 性能测量",
+        "运行指定服务负载，核验原始性能数据、实际打流与结果可比性",
+        "使用 $motor-benchmark，按指定负载运行现有压测工具，核验原始指标与可比性并归档证据。",
+    ),
+    "motor-build-wheel": (
+        "Motor 包构建",
+        "使用兼容的运行环境构建可追溯的 Motor wheel 并核验产物",
+        "使用 $motor-build-wheel，检查源码和目标运行时，使用原生构建流程产出可追溯的 Motor wheel。",
+    ),
+    "motor-config-edit": (
+        "Motor 原生配置",
+        "检索两仓典配并转换为原生配置，按需求组合 MMC 等特性并报告来源",
+        "使用 $motor-config-edit，优先检索 Motor 典配，必要时转换 vLLM-Ascend 典配并组合指定特性。",
+    ),
+    "motor-deploy": (
+        "Motor 部署",
+        "按部署目标准备原生配置、选择必要步骤并验证服务最终状态",
+        "使用 $motor-deploy，按部署目标准备原生配置、选择必要步骤并验证服务最终状态。",
+    ),
+    "motor-diagnose": (
+        "Motor 诊断",
+        "从现场或离线证据形成候选原因，逐步定位并说明可验证的结论",
+        "使用 $motor-diagnose，从现场或离线证据形成候选原因，逐步定位并说明可验证的结论。",
+    ),
+    "motor-functional": (
+        "Motor 功能验证",
+        "依据当前接口与实现定义断言，验证指定功能并保留完整证据",
+        "使用 $motor-functional，依据当前接口和实现定义断言，验证选定功能并保留请求与服务证据。",
+    ),
+    "motor-knowledge": (
+        "Motor 私有知识库",
+        "检索适用的 Motor 私有经验，将经过核实的发现沉淀到私仓",
+        "使用 $motor-knowledge，检索适用的 Motor 私有经验，将经过核实的发现沉淀到私仓。",
+    ),
+    "motor-performance-analysis": (
+        "Motor 性能归因",
+        "对齐负载与指标证据，区分 Motor、引擎和环境的性能影响",
+        "使用 $motor-performance-analysis，对齐负载与指标证据，区分 Motor、引擎和环境的影响并给出下一项测量。",
+    ),
+    "motor-reliability": (
+        "Motor 可靠性验证",
+        "明确故障目标与还原方案，验证检测、恢复及最终服务状态",
+        "使用 $motor-reliability，先确定故障模型、目标、恢复和还原方案，再执行已授权的可靠性验证。",
+    ),
+    "motor-resources": (
+        "Motor 资源与排队",
+        "查询机器与集群资源，并按明确请求进入负责人绑定的共享环境队列",
+        "使用 $motor-resources，查询机器与集群资源，并按明确请求进入负责人绑定的共享环境队列。",
+    ),
+    "motor-scale": (
+        "Motor 在线扩缩容",
+        "核实当前版本能力，执行指定在线拓扑变更并验证收敛与推理",
+        "使用 $motor-scale，核实当前版本的扩缩容能力，执行指定拓扑变更并验证收敛与推理。",
+    ),
+    "motor-smoke-suite": (
+        "Motor 验收套组",
+        "按目标选择验收用例，复用现有能力并逐项报告结果与还原状态",
+        "使用 $motor-smoke-suite，按验收目标选择现有测试能力，明确范围、逐项验证并报告还原与未覆盖项。",
+    ),
+    "motor-validate": (
+        "Motor 基础验证",
+        "区分连接、就绪和基本推理，验证实际服务并报告各项检查证据",
+        "使用 $motor-validate，区分连接、就绪和基本推理，验证实际服务并报告各项检查证据。",
+    ),
+}
 _ACCEPTED_SSOT_SCHEMAS: frozenset[str] = frozenset({"mindie-plugins-ssot/1", "mindie-plugins-ssot/2"})
 EXPECTED_TOOL_TIMEOUT_MS: int = 660_000
 EXPECTED_TOOL_TIMEOUT_S: int = 660
@@ -330,6 +421,126 @@ def load_on_demand_skills(skills_root: Path | None = None) -> dict[str, str]:
             norm += "\n"
         loaded[skill_name] = norm
     return loaded
+
+
+def load_motor_skills(skills_root: Path | None = None) -> dict[str, dict[str, str]]:
+    """Load all 14 host-agnostic Motor skill trees (`SKILL.md`, `references/`, `scripts/`) normalized to LF."""
+    root = default_skills_root() if skills_root is None else Path(skills_root)
+    loaded: dict[str, dict[str, str]] = {}
+    for skill_name in MOTOR_SKILL_NAMES:
+        skill_dir = root / skill_name
+        if not (skill_dir / "SKILL.md").is_file():
+            raise PreconditionError(
+                "MOTOR_SKILL_MISSING",
+                f"Cannot read Motor skill {skill_name!r} under {skill_dir}",
+                "Ensure all 14 skills/motor-*/SKILL.md directories are present.",
+            )
+        files: dict[str, str] = {}
+        for path in sorted(skill_dir.rglob("*")):
+            if not path.is_file() or path.is_symlink():
+                continue
+            rel = path.relative_to(skill_dir).as_posix()
+            parts = PurePosixPath(rel).parts
+            if "__pycache__" in parts or parts[0] == "agents" or path.suffix == ".pyc":
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except TimeoutError:
+                raise
+            except OSError as exc:
+                raise PreconditionError(
+                    "MOTOR_SKILL_READ_FAILED",
+                    f"Cannot read Motor skill asset {path}: {exc}",
+                    "Check file permissions under skills/motor-*/.",
+                ) from exc
+            norm = text.replace("\r\n", "\n")
+            if not norm.endswith("\n"):
+                norm += "\n"
+            files[rel] = norm
+        loaded[skill_name] = files
+    return loaded
+
+
+def render_motor_transport_surface(family: AdapterFamily, ssot: PluginsSsot) -> str:
+    """Render per-family `motor-deploy/references/transport-surface.md` synchronized with SSOT tool tokens."""
+    remote_io, remote_exec = ssot.family_skill_tokens[family]
+    if family == "codex":
+        rows = (
+            ("| Remote command execution (kubectl, HTTP, deploy.py) | `remote_exec_command` |",
+             "| Continue command / consume incremental output | `remote_write_stdin` (preserve exact returned handle type) |",
+             f"| Remote file read / write / edit / patch / search | {remote_io} |",
+             "| Ascend / Motor knowledge lookup | `kb_query` (`node_prefix: \"motor\"`), `kb_explain` |",
+             "| Host auth, probe, artifact transfer, cluster & diagnostics | `mindie-agent {host,probe,container,lease,diag,check,debug} ... --json` |")
+        )
+    elif family == "agy":
+        rows = (
+            ("| Remote command execution (kubectl, HTTP, deploy.py) | `remote_run_command` |",
+             "| Background job status / output / stdin / cancellation | `remote_manage_task` (pass exact `TaskId`) |",
+             f"| Remote file read / write / edit / patch / search | {remote_io} |",
+             "| Ascend / Motor knowledge lookup | `kb_query` (`node_prefix: \"motor\"`), `kb_explain` |",
+             "| Host auth, probe, artifact transfer, cluster & diagnostics | `mindie-agent {host,probe,container,lease,diag,check,debug} ... --json` |")
+        )
+    elif family in ("claude_wb", "kimi"):
+        rows = (
+            ("| Remote command execution (kubectl, HTTP, deploy.py) | `remote_Bash` |",
+             "| Background job status / output / stdin / cancellation | `remote_Task` |",
+             f"| Remote file read / write / edit / patch / search | {remote_io} |",
+             "| Ascend / Motor knowledge lookup | `kb_query` (`node_prefix: \"motor\"`), `kb_explain` |",
+             "| Host auth, probe, artifact transfer, cluster & diagnostics | `mindie-agent {host,probe,container,lease,diag,check,debug} ... --json` |")
+        )
+    else:
+        rows = (
+            ("| Remote command execution (kubectl, HTTP, deploy.py) | `remote_bash` |",
+             "| Job status, incremental output, stdin, explicit cancellation | `remote_job` |",
+             f"| Remote file read / write / edit / patch / search | {remote_io} |",
+             "| Ascend / Motor knowledge lookup | `kb_query` (`node_prefix: \"motor\"`), `kb_explain` |",
+             "| Host auth, probe, artifact transfer, cluster & diagnostics | `mindie-agent {host,probe,container,lease,diag,check,debug} ... --json` |")
+        )
+    body_rows = "\n".join(rows)
+    return (
+        f"# Host remote-dev transport surface (`{family}`)\n\n"
+        f"This host uses the `{family}` MindIE Agent MCP tool surface (`{ssot.mcp.server_name}`; exec: {remote_exec}):\n\n"
+        "| Operation | Tool |\n"
+        "| --- | --- |\n"
+        f"{body_rows}\n\n"
+        "Keep returned job/session handles exact; check pending jobs before retrying; "
+        "pass `confirm=true` only for explicitly authorized destructive actions.\n"
+    )
+
+
+def _render_codex_motor_openai_yaml(skill_name: str) -> str:
+    display_name, short_desc, default_prompt = _MOTOR_CODEX_OPENAI_META[skill_name]
+    return yaml.safe_dump(
+        {
+            "interface": {
+                "display_name": display_name,
+                "short_description": short_desc,
+                "default_prompt": default_prompt,
+            },
+            "policy": {"allow_implicit_invocation": True},
+        },
+        sort_keys=False,
+        allow_unicode=True,
+    )
+
+
+def _attach_motor_skills(
+    bundle: dict[str, str],
+    *,
+    skills_prefix: str,
+    host_spec: HostPluginSpec,
+    ssot: PluginsSsot,
+    motor_skills: Mapping[str, Mapping[str, str]],
+) -> None:
+    transport_md = render_motor_transport_surface(host_spec.family, ssot)
+    emit_openai = host_spec.host_id == "codex"
+    for sname, files in motor_skills.items():
+        for rel_path, content in files.items():
+            if sname == "motor-deploy" and rel_path == "references/transport-surface.md":
+                content = transport_md
+            bundle[f"{skills_prefix}{sname}/{rel_path}"] = content
+        if emit_openai and sname in _MOTOR_CODEX_OPENAI_META:
+            bundle[f"{skills_prefix}{sname}/agents/openai.yaml"] = _render_codex_motor_openai_yaml(sname)
 
 
 def _load_host_js_bundle(host_js_dir: Path | None = None) -> dict[str, str]:
@@ -601,7 +812,7 @@ def load_ssot(ssot_path: Path | None = None) -> PluginsSsot:
             "SSOT_HOSTS_MISMATCH",
             f"ssot.yaml hosts mismatch (missing={sorted(expected_set - actual_set)}, "
             f"extra={sorted(actual_set - expected_set)})",
-            "Define all 8 hosts: codex, cc, agy, dsh, kimi, wb, oc, omp.",
+            f"Define all {len(ALL_HOST_IDS)} hosts: {', '.join(ALL_HOST_IDS)}.",
         )
 
     hosts: dict[HostId, HostPluginSpec] = {}
@@ -1249,6 +1460,7 @@ def compile_host_plugin(
 
     skill_md = render_skill_md(host_spec, cfg, template_path=template_path)
     on_demand_skills = load_on_demand_skills()
+    motor_skills = load_motor_skills()
     skill_rel_dirs = [f"./skills/{name}" for name in ALL_SKILL_NAMES]
     if len(MINDIE_LOGO_SVG.encode("utf-8")) >= MAX_LOGO_SVG_BYTES:
         raise PreconditionError("LOGO_TOO_LARGE", "Embedded SVG logo exceeds 20 KB.", "Shrink SVG.")
@@ -1318,6 +1530,13 @@ def compile_host_plugin(
         }
         for sname, scontent in on_demand_skills.items():
             bundle[f"plugins/mindie-agent/skills/{sname}/SKILL.md"] = scontent
+        _attach_motor_skills(
+            bundle,
+            skills_prefix="plugins/mindie-agent/skills/",
+            host_spec=host_spec,
+            ssot=cfg,
+            motor_skills=motor_skills,
+        )
         return bundle
 
     if host_id == "cc":
@@ -1361,6 +1580,13 @@ def compile_host_plugin(
         }
         for sname, scontent in on_demand_skills.items():
             bundle[f"skills/{sname}/SKILL.md"] = scontent
+        _attach_motor_skills(
+            bundle,
+            skills_prefix="skills/",
+            host_spec=host_spec,
+            ssot=cfg,
+            motor_skills=motor_skills,
+        )
         return bundle
 
     if host_id == "agy":
@@ -1398,6 +1624,13 @@ def compile_host_plugin(
         }
         for sname, scontent in on_demand_skills.items():
             bundle[f"plugins/mindie-agent/skills/{sname}/SKILL.md"] = scontent
+        _attach_motor_skills(
+            bundle,
+            skills_prefix="plugins/mindie-agent/skills/",
+            host_spec=host_spec,
+            ssot=cfg,
+            motor_skills=motor_skills,
+        )
         return bundle
 
     if host_id == "dsh":
@@ -1418,6 +1651,13 @@ def compile_host_plugin(
         }
         for sname, scontent in on_demand_skills.items():
             bundle[f"skills/{sname}/SKILL.md"] = scontent
+        _attach_motor_skills(
+            bundle,
+            skills_prefix="skills/",
+            host_spec=host_spec,
+            ssot=cfg,
+            motor_skills=motor_skills,
+        )
         return bundle
 
     if host_id == "kimi":
@@ -1447,10 +1687,25 @@ def compile_host_plugin(
         }
         for sname, scontent in on_demand_skills.items():
             bundle[f"skills/{sname}/SKILL.md"] = scontent
+        _attach_motor_skills(
+            bundle,
+            skills_prefix="skills/",
+            host_spec=host_spec,
+            ssot=cfg,
+            motor_skills=motor_skills,
+        )
         return bundle
 
     if host_id == "wb":
-        return _compile_wb_bundle(cfg, host_spec, cmd, args, skill_md, env, on_demand_skills)
+        wb_bundle = _compile_wb_bundle(cfg, host_spec, cmd, args, skill_md, env, on_demand_skills)
+        _attach_motor_skills(
+            wb_bundle,
+            skills_prefix="plugins/mindie-agent/skills/",
+            host_spec=host_spec,
+            ssot=cfg,
+            motor_skills=motor_skills,
+        )
+        return wb_bundle
 
     if host_id == "oc":
         bundle = {
@@ -1470,6 +1725,13 @@ def compile_host_plugin(
         }
         for sname, scontent in on_demand_skills.items():
             bundle[f"skills/{sname}/SKILL.md"] = scontent
+        _attach_motor_skills(
+            bundle,
+            skills_prefix="skills/",
+            host_spec=host_spec,
+            ssot=cfg,
+            motor_skills=motor_skills,
+        )
         return bundle
 
     if host_id == "omp":
@@ -1511,6 +1773,57 @@ def compile_host_plugin(
         }
         for sname, scontent in on_demand_skills.items():
             bundle[f"skills/{sname}/SKILL.md"] = scontent
+        _attach_motor_skills(
+            bundle,
+            skills_prefix="skills/",
+            host_spec=host_spec,
+            ssot=cfg,
+            motor_skills=motor_skills,
+        )
+        return bundle
+
+    if host_id == "cursor":
+        bundle = {
+            ".cursor-plugin/plugin.json": _dump_json(
+                {
+                    "name": cfg.package.name,
+                    "displayName": cfg.package.display_name,
+                    "version": cfg.package.version,
+                    "description": cfg.package.description,
+                    "license": cfg.package.license,
+                    "homepage": cfg.package.homepage,
+                    "repository": cfg.package.repository,
+                    "author": {"name": "Ascend MindIE"},
+                    "icon": "assets/logo.svg",
+                    "mcpServers": "./mcp.json",
+                    "skills": skill_rel_dirs,
+                }
+            ),
+            "mcp.json": _dump_json(
+                {
+                    "mcpServers": {
+                        cfg.mcp.server_name: {
+                            "command": cmd,
+                            "args": args,
+                            "timeout": cfg.mcp.tool_timeout_ms,
+                            "env": env,
+                            "envVars": list(cfg.mcp.passthrough_env_vars),
+                        }
+                    }
+                }
+            ),
+            "assets/logo.svg": MINDIE_LOGO_SVG,
+            "skills/mindie-agent/SKILL.md": skill_md,
+        }
+        for sname, scontent in on_demand_skills.items():
+            bundle[f"skills/{sname}/SKILL.md"] = scontent
+        _attach_motor_skills(
+            bundle,
+            skills_prefix="skills/",
+            host_spec=host_spec,
+            ssot=cfg,
+            motor_skills=motor_skills,
+        )
         return bundle
 
     raise PreconditionError("UNKNOWN_HOST", f"Unsupported host_id: {host_id!r}", "Use ALL_HOST_IDS.")

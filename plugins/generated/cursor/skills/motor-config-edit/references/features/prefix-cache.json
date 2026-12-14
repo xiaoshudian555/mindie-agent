@@ -1,0 +1,9 @@
+{
+  "id": "prefix-cache",
+  "aliases": ["prefix caching", "前缀缓存"],
+  "handler": "engine_flag",
+  "key": "enable-prefix-caching",
+  "opposite": "no-enable-prefix-caching",
+  "evidence": ["examples/features/config_sample.json"],
+  "runtime_checks": ["Verify target engine support and actual cache hit evidence; configuration alone is not runtime success"]
+}

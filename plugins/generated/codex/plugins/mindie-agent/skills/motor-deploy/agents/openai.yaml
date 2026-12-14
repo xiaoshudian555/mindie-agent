@@ -1,0 +1,6 @@
+interface:
+  display_name: Motor 部署
+  short_description: 按部署目标准备原生配置、选择必要步骤并验证服务最终状态
+  default_prompt: 使用 $motor-deploy，按部署目标准备原生配置、选择必要步骤并验证服务最终状态。
+policy:
+  allow_implicit_invocation: true

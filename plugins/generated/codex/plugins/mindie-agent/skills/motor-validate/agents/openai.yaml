@@ -1,0 +1,6 @@
+interface:
+  display_name: Motor 基础验证
+  short_description: 区分连接、就绪和基本推理，验证实际服务并报告各项检查证据
+  default_prompt: 使用 $motor-validate，区分连接、就绪和基本推理，验证实际服务并报告各项检查证据。
+policy:
+  allow_implicit_invocation: true

@@ -1,0 +1,6 @@
+interface:
+  display_name: Motor 可靠性验证
+  short_description: 明确故障目标与还原方案，验证检测、恢复及最终服务状态
+  default_prompt: 使用 $motor-reliability，先确定故障模型、目标、恢复和还原方案，再执行已授权的可靠性验证。
+policy:
+  allow_implicit_invocation: true

@@ -1,0 +1,6 @@
+interface:
+  display_name: Motor 功能验证
+  short_description: 依据当前接口与实现定义断言，验证指定功能并保留完整证据
+  default_prompt: 使用 $motor-functional，依据当前接口和实现定义断言，验证选定功能并保留请求与服务证据。
+policy:
+  allow_implicit_invocation: true

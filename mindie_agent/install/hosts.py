@@ -85,7 +85,25 @@ from mindie_agent.install.shim import (
     shim_path_for,
 )
 
-_ALL_SKILL_NAMES: tuple[str, ...] = ("mindie-agent", "mindie-optimize", "mindie-workflows")
+_ALL_SKILL_NAMES: tuple[str, ...] = (
+    "mindie-agent",
+    "mindie-optimize",
+    "mindie-workflows",
+    "motor-accuracy",
+    "motor-benchmark",
+    "motor-build-wheel",
+    "motor-config-edit",
+    "motor-deploy",
+    "motor-diagnose",
+    "motor-functional",
+    "motor-knowledge",
+    "motor-performance-analysis",
+    "motor-reliability",
+    "motor-resources",
+    "motor-scale",
+    "motor-smoke-suite",
+    "motor-validate",
+)
 _CODEX_MCP_KEY: str = "mindie_agent"
 _CODEX_TOML_START: str = "# mindie-agent:start"
 _CODEX_TOML_END: str = "# mindie-agent:end"
@@ -153,6 +171,7 @@ __all__ = (
     "AntigravityHostInstaller",
     "ClaudeCodeHostInstaller",
     "CodexHostInstaller",
+    "CursorHostInstaller",
     "DshHostInstaller",
     "KimiHostInstaller",
     "OmpHostInstaller",
@@ -360,13 +379,16 @@ def _copy_native_skills(
     skills_dir: Path,
     writer: _TransactionalWriter,
 ) -> None:
-    """Copy all compiled skills (`mindie-agent`, `mindie-optimize`, `mindie-workflows`) into native host skills dir."""
+    """Copy all compiled skill trees (SKILL.md, references/, scripts/, agents/) into native host skills dir."""
     for sname in _ALL_SKILL_NAMES:
-        suffix = f"skills/{sname}/SKILL.md"
+        marker = f"skills/{sname}/"
         for rel_key, content in bundle.items():
-            if rel_key.replace("\\", "/").endswith(suffix):
-                writer.write_text(skills_dir / sname / "SKILL.md", content)
-                break
+            norm_key = rel_key.replace("\\", "/")
+            idx = norm_key.find(marker)
+            if idx != -1 and (idx == 0 or norm_key[idx - 1] == "/"):
+                sub_rel = norm_key[idx + len(marker) :]
+                if sub_rel:
+                    writer.write_text(skills_dir / sname / sub_rel, content)
 
 
 def _is_junction_target(target: str) -> bool:
@@ -1181,7 +1203,7 @@ def register_kimi_via_loopback(
 
 
 _MAC_APPLICATIONS_DIR = Path("/Applications")
-_MAC_HOST_BUNDLES = {"agy": "Antigravity.app", "wb": "WorkBuddy.app"}
+_MAC_HOST_BUNDLES = {"agy": "Antigravity.app", "wb": "WorkBuddy.app", "cursor": "Cursor.app"}
 
 
 def _mac_host_binary(host_id: HostId) -> Path | None:
@@ -3976,6 +3998,8 @@ def read_registered_surface(
                 if not linked:
                     raise ValueError(detail)
                 path = plugin_dir / ".mcp.json"
+            case "cursor":
+                path = cfg / "mcp.json"
         if path is not None:
             server = _registered_server(_required_native_json(path).get("mcpServers"), "mindie-agent")
             command, args = server.get("command"), server.get("args")
@@ -3992,6 +4016,149 @@ def read_registered_surface(
         ) from exc
 
 
+class CursorHostInstaller(_BaseHostInstaller):
+    """Cursor IDE / CLI driver: `<CURSOR_CONFIG_DIR>/mcp.json` + `.cursor-plugin` bundle + all skills (0 hooks)."""
+
+    _host_id: HostId = "cursor"
+    _hooks_count: int = 0
+
+    def _plugin_dir(self) -> Path:
+        return resolve_data_home() / "plugins" / "cursor"
+
+    def plan(
+        self,
+        detection: HostDetection,
+        *,
+        shim_path: Path,
+        signed_python: Path,
+        surface: str = "all",
+    ) -> HostInstallPlan:
+        cmd = self._build_mcp_command(
+            shim_path=shim_path,
+            signed_python=signed_python,
+            surface=surface,
+            force_abs=True,
+        )
+        cfg_dir = detection.config_dir if detection.config_dir is not None else self._config_dir()
+        mcp_json_path = cfg_dir / "mcp.json"
+        skill_path = cfg_dir / "skills" / "mindie-agent" / "SKILL.md"
+        return HostInstallPlan(
+            host_id=self._host_id,
+            target_paths=(mcp_json_path, skill_path),
+            mcp_command=cmd,
+            hooks_count=0,
+            skill_path=skill_path,
+            actions=(
+                f"merge_cursor_mcp_json:{mcp_json_path}",
+                f"write_cursor_plugin:{self._plugin_dir()}",
+                f"write_cursor_skills:{cfg_dir / 'skills'}",
+            ),
+        )
+
+    def apply(self, plan: HostInstallPlan, *, deadline: Deadline) -> HostInstallReceipt:
+        if deadline.is_expired():
+            return HostInstallReceipt(self._host_id, OutcomeState.FAILED, (), False, "Deadline expired.")
+        cfg_dir = self._config_dir()
+        mcp_json_path = cfg_dir / "mcp.json"
+        plugin_dir = self._plugin_dir()
+        writer = _TransactionalWriter()
+        try:
+            ssot = load_ssot()
+            bundle = compile_host_plugin(self._host_id, ssot=ssot, mcp_command=plan.mcp_command)
+            _write_compiled_bundle(bundle, plugin_dir, writer)
+            mcp_doc = json.loads(bundle["mcp.json"])
+            srv_entry = dict(mcp_doc["mcpServers"][ssot.mcp.server_name])
+            srv_entry.pop("envVars", None)
+            srv_entry.pop("env_vars", None)
+            _merge_mcp_json(mcp_json_path, ssot.mcp.server_name, srv_entry, writer)
+            _copy_native_skills(bundle, cfg_dir / "skills", writer)
+            health = self._verify_installed_readonly(self.detect())
+            if health.status != "healthy":
+                writer.rollback()
+                return HostInstallReceipt(self._host_id, OutcomeState.FAILED, (), False, health.details)
+            return HostInstallReceipt(
+                self._host_id,
+                OutcomeState.SUCCEEDED,
+                writer.written_paths,
+                True,
+                f"Registered Cursor MCP in {mcp_json_path} and {len(_ALL_SKILL_NAMES)} skills in {cfg_dir / 'skills'} (0 hooks).",
+            )
+        except TimeoutError:
+            writer.rollback()
+            raise
+        except (OSError, PreconditionError, ValueError, KeyError) as exc:
+            writer.rollback()
+            return HostInstallReceipt(self._host_id, OutcomeState.FAILED, (), False, str(exc))
+
+    def uninstall(self, detection: HostDetection, *, dry_run: bool = False) -> HostInstallReceipt:
+        cfg_dir = detection.config_dir if detection.config_dir is not None else self._config_dir()
+        touched: list[Path] = []
+        try:
+            touched.extend(_unmerge_mcp_json(cfg_dir / "mcp.json", dry_run=dry_run))
+            touched.extend(_remove_native_skills(cfg_dir / "skills", dry_run=dry_run))
+            touched.extend(_remove_tree_safe(self._plugin_dir(), dry_run=dry_run))
+            return HostInstallReceipt(
+                self._host_id,
+                OutcomeState.SUCCEEDED,
+                tuple(touched),
+                True,
+                f"Uninstalled Cursor MindIE integration ({len(touched)} path(s)).",
+            )
+        except TimeoutError:
+            raise
+        except (OSError, PreconditionError) as exc:
+            return HostInstallReceipt(self._host_id, OutcomeState.FAILED, tuple(touched), False, str(exc))
+
+    def _verify_installed_readonly(self, detection: HostDetection) -> HostHealthItem:
+        cfg_dir = detection.config_dir if detection.config_dir is not None else self._config_dir()
+        mcp_json_path = cfg_dir / "mcp.json"
+        plugin_dir = self._plugin_dir()
+        doc, err = _read_json_safe(mcp_json_path)
+        servers = _json_object((doc or {}).get("mcpServers"))
+        has_native = "mindie-agent" in servers
+        has_artifacts = os.path.lexists(to_win_extended_path(plugin_dir)) or _has_any_native_skill(cfg_dir / "skills")
+        if not has_native and not has_artifacts and err in (None, "missing"):
+            return HostHealthItem(
+                self._host_id,
+                "not_installed",
+                "Cursor MindIE registration is absent.",
+                remediation="Run `mindie-agent install --host cursor`.",
+            )
+        srv = servers.get("mindie-agent")
+        if not isinstance(srv, dict):
+            return HostHealthItem(
+                self._host_id,
+                "misconfigured",
+                f"Cursor partial install: native registration missing or invalid at {mcp_json_path} ({err or 'no MindIE server object'}).",
+                remediation="Re-run `mindie-agent install --host cursor`.",
+            )
+        manifest, _merr = _read_json_safe(plugin_dir / ".cursor-plugin" / "plugin.json")
+        if manifest is None or manifest.get("name") != "mindie-agent":
+            return HostHealthItem(
+                self._host_id,
+                "misconfigured",
+                f"Cursor plugin manifest missing or invalid under {plugin_dir}",
+                remediation="Re-run `mindie-agent install --host cursor`.",
+            )
+        if not all((cfg_dir / "skills" / name / "SKILL.md").is_file() for name in _ALL_SKILL_NAMES):
+            return HostHealthItem(
+                self._host_id,
+                "misconfigured",
+                f"Cursor skills directory missing required MindIE/Motor skills under {cfg_dir / 'skills'}",
+                remediation="Re-run `mindie-agent install --host cursor`.",
+            )
+        status, detail = _check_command_health(
+            srv.get("command"), srv.get("args"), host_id="cursor", platform_kind=self._platform()
+        )
+        if status != "healthy":
+            return HostHealthItem(self._host_id, status, detail)
+        return HostHealthItem(
+            self._host_id,
+            "healthy",
+            f"cursor configured at {mcp_json_path} ({len(_ALL_SKILL_NAMES)} skills, 0 hooks).",
+        )
+
+
 def _build_default_installers(
     *,
     platform_kind: PlatformKind | None = None,
@@ -4005,6 +4172,7 @@ def _build_default_installers(
         WorkBuddyHostInstaller(platform_kind=platform_kind),
         OpenCodeHostInstaller(platform_kind=platform_kind),
         OmpHostInstaller(platform_kind=platform_kind),
+        CursorHostInstaller(platform_kind=platform_kind),
     ]
     return {drv.host_id: drv for drv in drivers}
 

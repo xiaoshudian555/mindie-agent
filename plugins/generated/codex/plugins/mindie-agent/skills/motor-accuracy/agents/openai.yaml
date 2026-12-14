@@ -1,0 +1,6 @@
+interface:
+  display_name: Motor 精度评测
+  short_description: 使用现有评测器运行指定数据集，核验评分方式与原始精度结果
+  default_prompt: 使用 $motor-accuracy，根据指定数据集和评分方式运行现有评测器，核验原始结果与适用阈值。
+policy:
+  allow_implicit_invocation: true

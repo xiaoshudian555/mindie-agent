@@ -1,0 +1,6 @@
+interface:
+  display_name: Motor 性能归因
+  short_description: 对齐负载与指标证据，区分 Motor、引擎和环境的性能影响
+  default_prompt: 使用 $motor-performance-analysis，对齐负载与指标证据，区分 Motor、引擎和环境的影响并给出下一项测量。
+policy:
+  allow_implicit_invocation: true

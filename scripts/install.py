@@ -41,7 +41,7 @@ import time
 from pathlib import Path
 from typing import Any, NamedTuple
 
-ALL_HOST_IDS: tuple[str, ...] = ("codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp")
+ALL_HOST_IDS: tuple[str, ...] = ("codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp", "cursor")
 _VALID_HOSTS: frozenset[str] = frozenset(ALL_HOST_IDS)
 _VALID_PRIVACY: frozenset[str] = frozenset(
     {"local-only", "local-assist", "diag-only", "contribute-kb", "contribute-all"}
@@ -72,9 +72,10 @@ _HOST_BINARIES: dict[str, tuple[str, ...]] = {
     "wb": ("workbuddy", "codebuddy", "wb"),
     "oc": ("opencode", "oc"),
     "omp": ("omp",),
+    "cursor": ("cursor", "cursor-agent"),
 }
 _MAC_APPLICATIONS_DIR = Path("/Applications")
-_MAC_HOST_BUNDLES = {"agy": "Antigravity.app", "wb": "WorkBuddy.app"}
+_MAC_HOST_BUNDLES = {"agy": "Antigravity.app", "wb": "WorkBuddy.app", "cursor": "Cursor.app"}
 _SHIM_TEMPLATE: str = """#!/usr/bin/env python3
 import contextlib, ctypes, json, os, pathlib, subprocess, sys
 WIN, Path, _SELF, _MISSING = os.name == "nt", pathlib.Path, pathlib.Path(__file__).resolve(), object(); PLAT = "win32" if WIN else ("darwin" if sys.platform == "darwin" else ("wsl2" if os.environ.get("WSL_DISTRO_NAME") else "linux"))

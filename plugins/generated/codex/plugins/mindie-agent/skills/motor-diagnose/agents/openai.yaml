@@ -1,0 +1,6 @@
+interface:
+  display_name: Motor 诊断
+  short_description: 从现场或离线证据形成候选原因，逐步定位并说明可验证的结论
+  default_prompt: 使用 $motor-diagnose，从现场或离线证据形成候选原因，逐步定位并说明可验证的结论。
+policy:
+  allow_implicit_invocation: true

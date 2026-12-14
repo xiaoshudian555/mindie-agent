@@ -1,0 +1,52 @@
+{
+  "id": "mmc",
+  "aliases": [
+    "MMC",
+    "mmc池化",
+    "memcache",
+    "MemCache池化"
+  ],
+  "handler": "mmc",
+  "requires": [
+    "pd",
+    "vllm"
+  ],
+  "evidence": [
+    "docs/zh/user_guide/features/inference_scheduling/kv_cache_store/README.md",
+    "docs/zh/user_guide/features/inference_scheduling/kv_cache_store/memcache.md",
+    "examples/deployer/startup/roles/kv_store_backends/memcache/mmc-local-inprocess.conf",
+    "examples/deployer/startup/roles/kv_store_backends/memcache/mmc-local-standalone.conf"
+  ],
+  "hardware_modes": {
+    "800I_A2": [
+      "inprocess"
+    ],
+    "800I_A3": [
+      "inprocess",
+      "standalone"
+    ],
+    "Ascend950": [
+      "inprocess"
+    ]
+  },
+  "default_mode": "inprocess",
+  "runtime_checks": [
+    "Verify matching memcache_hybrid/memfabric_hybrid in the selected image",
+    "Confirm DRAM capacity, NIC/protocol and MetaService reachability",
+    "Verify generated kv-store, LocalService and controlled reuse evidence; Pod Ready is insufficient"
+  ],
+  "protocols": {
+    "800I_A2": [
+      "device_rdma"
+    ],
+    "800I_A3": [
+      "device_sdma"
+    ],
+    "Ascend950": [
+      "device_rdma",
+      "device_ub_rtp",
+      "device_uboe",
+      "device_urma"
+    ]
+  }
+}

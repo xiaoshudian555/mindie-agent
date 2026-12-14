@@ -1,0 +1,6 @@
+interface:
+  display_name: Motor 原生配置
+  short_description: 检索两仓典配并转换为原生配置，按需求组合 MMC 等特性并报告来源
+  default_prompt: 使用 $motor-config-edit，优先检索 Motor 典配，必要时转换 vLLM-Ascend 典配并组合指定特性。
+policy:
+  allow_implicit_invocation: true

@@ -74,6 +74,7 @@ _JOB_CALLS = (
     ("kimi", "kimi", "remote_Bash", "remote_Task", "action", "task_id"),
     ("oc", "canonical", "remote_bash", "remote_job", "action", "job_id"),
     ("omp", "canonical", "remote_bash", "remote_job", "action", "job_id"),
+    ("cursor", "canonical", "remote_bash", "remote_job", "action", "job_id"),
 )
 
 

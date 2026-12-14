@@ -1,0 +1,6 @@
+interface:
+  display_name: Motor 私有知识库
+  short_description: 检索适用的 Motor 私有经验，将经过核实的发现沉淀到私仓
+  default_prompt: 使用 $motor-knowledge，检索适用的 Motor 私有经验，将经过核实的发现沉淀到私仓。
+policy:
+  allow_implicit_invocation: true

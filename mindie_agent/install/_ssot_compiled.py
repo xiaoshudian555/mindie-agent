@@ -152,6 +152,22 @@ HOST_PROFILES: MappingProxyType[str, MappingProxyType[str, object]] = MappingPro
                 'posix_uses_xdg_config': False,
             }
         ),
+        'cursor': MappingProxyType(
+            {
+                'host_id': 'cursor',
+                'family': 'canonical',
+                'tier': 2,
+                'semver_range': '>=0.40.0,<5.0.0',
+                'mcp_transport': 'static_json',
+                'hooks_count': 0,
+                'binary_names': ('cursor', 'cursor-agent'),
+                'config_env_vars': ('CURSOR_CONFIG_DIR',),
+                'default_config_rel_posix': ('.cursor',),
+                'default_config_rel_win': ('.cursor',),
+                'win_uses_appdata': False,
+                'posix_uses_xdg_config': False,
+            }
+        ),
     }
 )
 

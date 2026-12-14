@@ -306,7 +306,7 @@ foreach ($arg in $ForwardArgs) {
 
 if ($showHelp) {
     Write-Output @'
-usage: install.ps1 [--host auto|codex|cc|agy|dsh|kimi|wb|oc|omp] [--dry-run|--dry]
+usage: install.ps1 [--host auto|codex|cc|agy|dsh|kimi|wb|oc|omp|cursor] [--dry-run|--dry]
                    [--check-env] [--airgap] [--bundle-dir DIR] [--wheelhouse DIR]
                    [--corpora FILE] [--ca-bundle PEM] [--index-url URL]
                    [--channel-url URL] [--no-uv] [--skip-corpora]

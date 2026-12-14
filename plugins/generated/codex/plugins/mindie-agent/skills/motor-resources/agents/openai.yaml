@@ -1,0 +1,6 @@
+interface:
+  display_name: Motor 资源与排队
+  short_description: 查询机器与集群资源，并按明确请求进入负责人绑定的共享环境队列
+  default_prompt: 使用 $motor-resources，查询机器与集群资源，并按明确请求进入负责人绑定的共享环境队列。
+policy:
+  allow_implicit_invocation: true

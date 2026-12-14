@@ -232,3 +232,16 @@ hosts:
       default_config_rel_posix: [".omp"]
       default_config_rel_win: [".omp"]
       win_uses_appdata: false
+  cursor:
+    family: canonical
+    tier: 2
+    semver_range: ">=0.40.0,<5.0.0"
+    mcp_transport: static_json
+    skill_frontmatter: {}
+    hooks: []
+    extra:
+      binary_names: ["cursor", "cursor-agent"]
+      config_env_vars: ["CURSOR_CONFIG_DIR"]
+      default_config_rel_posix: [".cursor"]
+      default_config_rel_win: [".cursor"]
+      win_uses_appdata: false

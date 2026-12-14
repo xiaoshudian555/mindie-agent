@@ -1051,21 +1051,15 @@ def render_release_channel_json(
 
     compat = load_ssot_host_compat() if host_compat is None else dict(host_compat)
     if set(compat.keys()) != set(ALL_HOST_IDS):
-        raise ReleaseBuildError(f"host_compat must match exact 8 hosts: {ALL_HOST_IDS}")
+        raise ReleaseBuildError(f"host_compat must match exact {len(ALL_HOST_IDS)} hosts: {ALL_HOST_IDS}")
 
-    pairs = [
-        ("codex", "cc"),
-        ("agy", "dsh"),
-        ("kimi", "wb"),
-        ("oc", "omp"),
-    ]
     compat_lines = []
-    for idx, (left, right) in enumerate(pairs):
-        comma = "," if idx < len(pairs) - 1 else ""
-        compat_lines.append(
-            f'    {json.dumps(left)}: {json.dumps(compat[left])}, '
-            f'{json.dumps(right)}: {json.dumps(compat[right])}{comma}'
-        )
+    chunk_size = 3
+    chunks = [ALL_HOST_IDS[i : i + chunk_size] for i in range(0, len(ALL_HOST_IDS), chunk_size)]
+    for idx, chunk in enumerate(chunks):
+        comma = "," if idx < len(chunks) - 1 else ""
+        items = ", ".join(f"{json.dumps(hid)}: {json.dumps(compat[hid])}" for hid in chunk)
+        compat_lines.append(f"    {items}{comma}")
     eff_tag = corpora_tag if corpora_tag is not None else f"v{version}"
     bundle_url = corpora_url or (
         f"https://gitcode.com/{corpora_repo}/releases/download/{eff_tag}/mindie-corpora-{version}.tar.gz"

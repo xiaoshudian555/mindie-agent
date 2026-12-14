@@ -40,16 +40,16 @@ from mindie_agent.core.api import (
 # ---------------------------------------------------------------------------
 
 ExplicitHostId: TypeAlias = Literal[
-    "codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp"
+    "codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp", "cursor"
 ]
 HostId: TypeAlias = Literal[
-    "codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp", "unknown"
+    "codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp", "cursor", "unknown"
 ]
 AdapterFamily: TypeAlias = Literal[
     "canonical", "claude_wb", "agy", "codex", "kimi"
 ]
 DialectVariant: TypeAlias = Literal[
-    "canonical", "opencode", "dsh", "omp", "cc", "wb", "agy", "codex", "kimi"
+    "canonical", "opencode", "dsh", "omp", "cursor", "cc", "wb", "agy", "codex", "kimi"
 ]
 SurfaceMode: TypeAlias = Literal[
     "all",
