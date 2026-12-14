@@ -27,6 +27,7 @@ from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import DTypeFlops, PortName, SymbolName
 from mindie_agent.sim.ir.leaf_linkage import StorageFormat
 from mindie_agent.sim.ir.leaf_specs import SparseIndexerKernelSpec
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract
 from mindie_agent.sim.ir.op_domain_contracts import (
     AttentionIndexGeometry,
@@ -61,16 +62,18 @@ from mindie_agent.sim.prediction.frontend.indexer_call_geometry import (
     align,
     ceil_div,
 )
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.json_wire import WireEncoder
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.stack import (
     expand_manager_block_ids,
     validate_index_cache_page_geometry,
 )
+from mindie_agent.sim.schema.tensors import TensorLayout
 
 if TYPE_CHECKING:
+    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.workload import RequestView
 
 QLI_V2_ABI = cann_symbols.QuantLightningIndexerV2
@@ -613,7 +616,20 @@ def _kernel_spec(contract: SparseIndexerContract) -> SparseIndexerKernelSpec:
         layout_key=_index_layout(contract.layout_key, "PA_BSND"),
         return_values=contract.return_values or contract.return_choice == MSA_RETURN_INDICES_VALUES,
         sparse_mode=Slot.of(contract.effective_sparse_mode), invalid_sentinel=contract.invalid_sentinel,
+        sort_dtype=Slot.of(parse_dtype_code(contract.output_dtype)) if contract.abi == LIGHTNING_ABI else EMPTY_SLOT,
     )
+
+
+def _logical_role(phase: str) -> LogicalRole:
+    match phase:
+        case "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify":
+            return phase
+        case "draft_prefill":
+            return "draft"
+        case "denoise_step":
+            return "denoise"
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
 
 
 def make_op(
@@ -737,18 +753,55 @@ def make_op(
             kv_lengths=tuple(kv for _, kv in contract.request_spans),
         )))
     hbm_bytes, mte2_bytes, mte3_bytes, vector_ops = _minimum_indexer_io(contract, value_item_bytes)
-    return OpSpec(
-        op_id=op_id, deps=deps, family="indexer", recipe=recipe or FAMILY,
+    spec = _kernel_spec(contract)
+    out_dt = DTypeCode.INT32 if contract.fused_topk else DTypeCode.FP32
+    ssa = LogicalGraphBuilder(
+        layer_idx=layer, role=_logical_role(phase), stage=stage, requests=requests,
+    )
+    q_val = ssa.input(
+        "q", (contract.query_tokens, contract.index_heads, contract.index_dim),
+        parse_dtype_code(contract.effective_query_dtype),
+    )
+    k_val = ssa.input(
+        "k", (contract.scanned_rows, 1, contract.index_dim),
+        parse_dtype_code(contract.cache_dtype),
+    )
+    msa_tensor_layout = (
+        Slot.of(replace(TensorLayout.contiguous(shape), storage_shape=padded_shape))
+        if contract.abi in MSA_ABIS else EMPTY_SLOT
+    )
+    ssa.sparse_indexer(
+        q_val, k_val, kind="indexer", spec=spec, output_dtype=Slot.of(out_dt),
+        output_layout=msa_tensor_layout, return_values=contract.return_values,
+        values_dtype=(
+            parse_dtype_code(sparse_values_dtype(contract.abi))
+            if contract.return_values else DTypeCode.FP32
+        ),
+        msa_head_major=contract.abi in MSA_ABIS,
+        name=op_id, recipe=recipe or FAMILY,
+    )
+    (bridged,) = ssa.emit_op_spec_bridge()
+    return replace(
+        bridged,
+        deps=deps,
         precision_abi=EMPTY_SLOT,
-        phase=phase, stage=stage, layer=layer, requests=requests,
-        semantic_shape=shape, local_shape=shape, padded_shape=padded_shape, launch_shape=padded_shape,
-        dtype="int32" if contract.fused_topk else "fp32", flops=contract.matrix_flops,
+        phase=phase,
+        dtype="int32" if contract.fused_topk else "fp32",
+        layout="contiguous",
+        flops=contract.matrix_flops,
         matrix_flops_typed=(DTypeFlops(DTypeCode(contract.matrix_dtype), contract.matrix_flops),),
-        vector_ops=vector_ops, hbm_bytes=hbm_bytes, mte2_bytes=mte2_bytes, mte3_bytes=mte3_bytes,
-        source_boundary="kernel", returns=returns, provenance=provenance,
-        ports=ports, quant=quant,
+        vector_ops=vector_ops,
+        hbm_bytes=hbm_bytes,
+        mte2_bytes=mte2_bytes,
+        mte3_bytes=mte3_bytes,
+        source_boundary="kernel",
+        returns=returns,
+        provenance=provenance,
+        semantics=EMPTY_SLOT,
+        ports=ports,
+        quant=quant,
         execution=OpExecutionContract(
             attention=attention, lowering=lowering, fusion=fusion,
-            kernels=Slot.of(KernelExecutionDeclarations(sparse_indexer=Slot.of(_kernel_spec(contract)))),
+            kernels=Slot.of(KernelExecutionDeclarations(sparse_indexer=Slot.of(spec))),
         ),
     )

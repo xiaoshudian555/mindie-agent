@@ -29,7 +29,6 @@ from mindie_agent.sim.ir.leaf_linkage import StreamOverlapContract, TensorPortCo
 from mindie_agent.sim.ir.leaf_program import (
     LeafExecutionProgram,
     LowerBoundFloor,
-    ResourceWorkTerms,
 )
 from mindie_agent.sim.ir.leaf_specs import MatrixKernelSpec
 from mindie_agent.sim.ir.logical_graph import logical_boundary_sha256
@@ -312,9 +311,7 @@ def _standalone_plan(context: PhysicalKernelPlan, op: PhysicalKernelOp) -> Physi
     spec = op.spec
     assert isinstance(spec, MatrixKernelSpec)
     flops = 2 * spec.m * spec.n * spec.k
-    kernels = ((0, (replace(op, declared_work=ResourceWorkTerms(
-        aic_flops=(("bf16", flops),),
-    )),)),)
+    kernels = ((0, (op,)),)
     demand = SubgraphDemandLedger.from_entries((SubgraphDemandEntry(
         *op.occurrence_key, "gemm:compute", required_aic_flops=flops,
         semantic_work=(SemanticWorkItem("gemm:matrix_mac:bf16", "matrix_mac", DTypeCode.BF16, flops, ("cube",)),),

@@ -38,7 +38,7 @@ from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 from mindie_agent.sim.prediction.frontend.context_parallel_builders import (
     pcp_uniform_peer_rows as pcp_uniform_peer_rows,
 )
-from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder, SsaShardingFactor
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
@@ -674,15 +674,19 @@ def rewrite_quantized_allreduce(
         row_shape = (rows, hidden)
         vec_shape = (hidden,)
         quant_sharding = OpShardingContract(quantized_allreduce=Slot.of(True))
-        out.append(OpSpec(
-            op_id=amax_id, family="vector", recipe="quant_allreduce_amax",
-            deps=op.deps, semantic_shape=row_shape, local_shape=row_shape,
-            padded_shape=row_shape, launch_shape=row_shape, dtype="fp32",
+        role = _ssa_role(op.phase)
+        amax_builder = LogicalGraphBuilder(layer_idx=op.layer, role=role, stage=op.stage, requests=op.requests)
+        amax_in = amax_builder.input("x", row_shape, DTypeCode.BF16, producer=NodeId(op.deps[0]) if op.deps else None)
+        amax_builder.native_vector(
+            ((PortName("x"), amax_in),), family=OpFamilyId("vector"), output_dtype=Slot.of(DTypeCode.FP32),
+            extra_deps=tuple(NodeId(d) for d in op.deps), name=amax_id, recipe="quant_allreduce_amax", stream=op.stream,
+        )
+        (bridged_amax,) = amax_builder.emit_op_spec_bridge()
+        out.append(replace(
+            bridged_amax, phase=op.phase, deps=op.deps,
             vector_ops=float(2 * numel), mte2_bytes=bf16_bytes, mte3_bytes=scale_bytes,
-            hbm_bytes=bf16_bytes + scale_bytes,
-            sharding=quant_sharding,
-            phase=op.phase, stage=op.stage, layer=op.layer, requests=op.requests, stream=op.stream,
-            precision_abi=EMPTY_SLOT,
+            hbm_bytes=bf16_bytes + scale_bytes, sharding=quant_sharding,
+            ports=replace(bridged_amax.ports, input_bindings=EMPTY_SLOT),
         ))
         axis = group_axis.value
         comm_axis = op.sharding.comm_axis.value_or(AxisName(_COMM_AXIS_BY_GROUP_AXIS.get(axis, axis)))
@@ -701,13 +705,10 @@ def rewrite_quantized_allreduce(
             ),
             stream=op.stream,
         ))
-        role = _ssa_role(op.phase)
-        q_builder = LogicalGraphBuilder(
-            layer_idx=op.layer, role=role, stage=op.stage, requests=op.requests,
-        )
+        q_builder = LogicalGraphBuilder(layer_idx=op.layer, role=role, stage=op.stage, requests=op.requests)
         q_x = q_builder.input("x", row_shape, DTypeCode.BF16, producer=NodeId(sync_id))
         q_scale = q_builder.input("scale", vec_shape, DTypeCode.FP32, producer=NodeId(sync_id))
-        q_builder.vector_ssa(
+        q_out = q_builder.vector_ssa(
             (
                 VectorTermBinding("scaled", "binary", "div", ("x", "scale"), row_shape, DTypeCode.BF16),
                 vector_cast("y", "scaled", row_shape, DTypeCode.BF16, DTypeCode.INT8),
@@ -716,20 +717,31 @@ def rewrite_quantized_allreduce(
             name=quant_id, recipe="quant_allreduce_quantize", family=OpFamilyId("quantize"),
             stream=op.stream,
         )
-        (bridged_quant,) = q_builder.emit_op_spec_bridge()
+        q_builder.collective(
+            q_out, kind="allreduce", axis="tp", group_size=group_size,
+            name=int8_id, recipe=op.recipe, stream=op.stream,
+        )
+        bridged_quant, bridged_int8 = q_builder.emit_op_spec_bridge()
         out.append(replace(
             bridged_quant, phase=op.phase, sharding=quant_sharding,
             ports=replace(bridged_quant.ports, input_bindings=EMPTY_SLOT),
         ))
         out.append(replace(
-            op, op_id=int8_id, deps=(quant_id,), dtype="int8",
-            semantic_shape=row_shape, local_shape=row_shape,
-            padded_shape=row_shape, launch_shape=row_shape,
-            link_bytes=float(op.link_bytes) * 0.5, sharding=sharding,
+            bridged_int8, phase=op.phase, link_bytes=float(op.link_bytes) * 0.5, sharding=sharding,
+            notes=op.notes, precision_abi=op.precision_abi, execution=op.execution,
+            semantics=op.semantics, capture=op.capture, provenance=op.provenance,
+            ports=replace(bridged_int8.ports, input_bindings=EMPTY_SLOT),
         ))
-        dq_builder = LogicalGraphBuilder(
-            layer_idx=op.layer, role=role, stage=op.stage, requests=op.requests,
-        )
+        sharding_factor: Slot[SsaShardingFactor] = EMPTY_SLOT
+        if op.semantic_shape != raw_shape and len(op.semantic_shape) == len(raw_shape):
+            diffs = [
+                (ax, sem // loc)
+                for ax, (sem, loc) in enumerate(zip(op.semantic_shape, raw_shape, strict=True))
+                if loc > 0 and sem != loc and sem % loc == 0
+            ]
+            if len(diffs) == 1:
+                sharding_factor = Slot.of(SsaShardingFactor(diffs[0][0], diffs[0][1]))
+        dq_builder = LogicalGraphBuilder(layer_idx=op.layer, role=role, stage=op.stage, requests=op.requests)
         dq_in = dq_builder.input("q", raw_shape, DTypeCode.INT8, producer=NodeId(int8_id))
         dq_scale = dq_builder.input("scale", vec_shape, DTypeCode.FP32, producer=NodeId(int8_id))
         dq_builder.vector_ssa(
@@ -738,14 +750,13 @@ def rewrite_quantized_allreduce(
                 VectorTermBinding("y", "binary", "mul", ("q_bf16", "scale"), raw_shape, DTypeCode.BF16),
             ),
             {PortName("q"): dq_in, PortName("scale"): dq_scale},
+            sharding_spec=sharding_factor,
             name=op.op_id, recipe="quant_allreduce_dequantize", family=OpFamilyId("vector"),
             stream=op.stream,
         )
         (bridged_dequant,) = dq_builder.emit_op_spec_bridge()
         dequant = replace(
-            bridged_dequant,
-            phase=op.phase,
-            sharding=quant_sharding,
+            bridged_dequant, phase=op.phase, sharding=quant_sharding,
             execution=OpExecutionContract(
                 lowering=OpLoweringContract(
                     source=Slot.of(DeclarationSource("quantized_all_reduce.py:npu_anti_quant"))
@@ -754,8 +765,6 @@ def rewrite_quantized_allreduce(
             precision_abi=op.precision_abi,
             ports=replace(bridged_dequant.ports, input_bindings=EMPTY_SLOT),
         )
-        if op.semantic_shape != raw_shape:
-            dequant = replace(dequant, semantic_shape=op.semantic_shape)
         out.append(dequant)
     return out
 

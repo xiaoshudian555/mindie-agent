@@ -13,17 +13,20 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
+from mindie_agent.sim.backends.abi_registry import ProbedAbiRegistry, default_abi_registry
 from mindie_agent.sim.catalog.ops import vector_op
-from mindie_agent.sim.ir.bindings import DTypeCode, PortName, parse_dtype_code
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import DTypeFlops, SymbolName
 from mindie_agent.sim.ir.leaf_specs import (
     SparseIndexerKernelSpec,
     index_score_selection_work,
     sort32_topk_work,
 )
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract, SequenceLengthPair
 from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
 from mindie_agent.sim.ir.op_execution_contracts import (
@@ -45,16 +48,31 @@ from mindie_agent.sim.prediction.frontend.gqa_indexer_geometry import (
 )
 from mindie_agent.sim.prediction.frontend.indexer_prefix_reads import apply_indexer_prefix_reads
 from mindie_agent.sim.prediction.program.primitive_lowering import plan_sort32_mrgsort4
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.common import ModelingError, align_up, dtype_bytes
 from mindie_agent.sim.schema.json_codec import declared_field
-from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.schema.tensors import TensorLayout
 
 if TYPE_CHECKING:
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.model_types import LayerPlan, QuantSpec
+    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.workload import RequestView
 
 FP32_SCORE_BYTES: int = 4
+FLOPS_PER_MAC: int = 2
+
+
+def _logical_role(phase: str) -> LogicalRole:
+    match phase:
+        case "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify":
+            return phase
+        case "draft_prefill":
+            return "draft"
+        case "denoise_step":
+            return "denoise"
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
 
 
 def sort32_mrgsort4_topk_work(
@@ -80,6 +98,35 @@ def sort32_mrgsort4_topk_work(
         ("sort_sub_32b_aligned", str(plan.sub_32b_aligned)),
         ("sort_aligned_row_bytes", str(plan.aligned_row_bytes or 0)),
     ))
+
+
+def _msa_int32_output_admitted(
+    runtime: Software | None, *, registry: ProbedAbiRegistry | None = None,
+) -> bool:
+    """True when the sealed ABI snapshot admits INT32 output on ``MsaIndexScore``."""
+    entries = runtime.metadata if runtime is not None else ()
+    raw_arch = ""
+    for key in ("arch_family", "device_arch"):
+        raw_arch = str(declared_field(entries, key).value_or("") or "").strip().upper()
+        if raw_arch in {"A2", "A3", "A5"}:
+            break
+    archs = (raw_arch,) if raw_arch in {"A2", "A3", "A5"} else ("A3", "A5")
+    reg = registry if registry is not None else default_abi_registry()
+    for arch in archs:
+        snapshot = reg.get_snapshot(arch)
+        admitted = any(
+            cann_symbols.MsaIndexScore in {entry.abi_id, entry.symbol_or_kernel}
+            and any(
+                port.split(":", 2)[1].strip().lower() == "int32"
+                for tup in entry.allowed_output_tuples
+                for port in tup
+                if ":" in port
+            )
+            for entry in snapshot.entries
+        )
+        if not admitted:
+            return False
+    return True
 
 
 def _resolve_minimax_abi(runtime: Software | None, mode: str) -> str:
@@ -126,8 +173,9 @@ def _build_msa_phase_pair(
     phase_rows_by_view: list[int], phase_shared_by_view: list[int],
     phase_scored_rows: int, idx_wq_id: str, idx_ready: str, idx_ratio: int,
     sel_topk: int, user_pinned_idx: bool, runtime: Software | None,
-) -> tuple[OpSpec, OpSpec, OpSpec]:
+) -> tuple[OpSpec, ...]:
     abi = _resolve_minimax_abi(runtime, phase_mode)
+    fused_ascendc = abi == "ascendc"
     cand_blk = max(1, int((plan.candidate_block_size if plan is not None else 1) or 1))
     alloc_elems, topk_read_elems, w_alloc, launch_q, valid_q = _msa_block_score_sizing(
         phase_views, cand_blk=cand_blk, sel_topk=sel_topk,
@@ -139,31 +187,69 @@ def _build_msa_phase_pair(
     l2_bounded_read = float(min(phase_scored_rows, unique_idx_rows)) * row_bytes
     score_bytes = float(alloc_elems * FP32_SCORE_BYTES)
     topk_read_bytes = float(topk_read_elems * FP32_SCORE_BYTES)
-    shape = (phase_scored_rows, idx_heads, idx_dim)
+    topk_row_count = idx_heads * valid_q
+    topk_row_width = (topk_read_elems // topk_row_count) if topk_row_count > 0 else 0
+    topk_vec_ops, sort_provenance = sort32_mrgsort4_topk_work(
+        row_count=topk_row_count, row_width=topk_row_width, elem_bytes=FP32_SCORE_BYTES,
+    )
+    selected_shape = (idx_heads, valid_q, sel_topk)
+    selected_elements = topk_row_count * sel_topk
+    index_bytes_int32 = float(selected_elements * INT32_INDEX_BYTES)
+    fused_out_bytes = float((selected_elements + topk_row_count) * INT32_INDEX_BYTES)
+    idx_dtype = parse_dtype_code(quant.index_dtype)
     score_geometry = SparseIndexerKernelSpec(
         variant="minimax_indexer", batch_size=len(phase_views),
         query_tokens=valid_q, scanned_rows=phase_scored_rows,
         index_heads=idx_heads, index_dim=idx_dim, block_size=cand_blk,
-        topk_items=sel_topk, compress_ratio=idx_ratio,
-        query_dtype=parse_dtype_code(quant.index_dtype), cache_dtype=parse_dtype_code(quant.index_dtype),
-        output_dtype=DTypeCode.FP32,
+        topk_items=sel_topk, fused_topk=fused_ascendc, compress_ratio=idx_ratio,
+        query_dtype=idx_dtype, cache_dtype=idx_dtype, output_dtype=DTypeCode.FP32,
         request_spans=tuple((view.q_len, view.kv_len) for view in phase_views),
     )
-    idx_scores = OpSpec(
-        op_id=f"{prefix}.index_scores{op_suffix}",
-        family="indexer", phase=phase_mode, stage=stage, layer=plan.index,
-        requests=reqs, semantic_shape=shape, local_shape=shape,
-        padded_shape=shape, launch_shape=shape,
-        flops=float(2 * phase_scored_rows * idx_heads * idx_dim),
-        vector_ops=score_geometry.block_max_work(*score_geometry.block_max_visibility()),
-        hbm_bytes=float(l2_bounded_read + q_idx_bytes + score_bytes),
+    out_bytes = fused_out_bytes if fused_ascendc else score_bytes
+    msa_out_dtype = (
+        DTypeCode.INT32 if (fused_ascendc and _msa_int32_output_admitted(runtime)) else DTypeCode.FP32
+    )
+    ssa = LogicalGraphBuilder(
+        layer_idx=plan.index, role=_logical_role(phase_mode),
+        stage=stage, requests=reqs,
+    )
+    q_val = ssa.input("q", (launch_q, idx_heads, idx_dim), idx_dtype)
+    k_val = ssa.input("k", (phase_scored_rows, idx_heads, idx_dim), idx_dtype)
+    msa_out_layout = (
+        Slot.of(replace(
+            TensorLayout.contiguous((idx_heads, valid_q, sel_topk)),
+            storage_shape=(idx_heads, launch_q, sel_topk),
+        ))
+        if fused_ascendc else EMPTY_SLOT
+    )
+    ssa.sparse_indexer(
+        q_val, k_val, kind="indexer", spec=score_geometry,
+        output_dtype=Slot.of(msa_out_dtype), output_layout=msa_out_layout,
+        msa_head_major=fused_ascendc,
+        name=f"{prefix}.index_scores{op_suffix}", recipe="index_scores",
+    )
+    (bridged_msa,) = ssa.emit_op_spec_bridge()
+    msa_out_geom = TensorGeometry(
+        PortName("sparse_indices" if fused_ascendc else "scores"),
+        Slot.of(msa_out_dtype),
+        Slot.of((idx_heads, launch_q, sel_topk) if fused_ascendc else (idx_heads, launch_q, w_alloc)),
+    )
+    idx_scores = replace(
+        bridged_msa,
+        phase=phase_mode,
+        layout="contiguous",
+        flops=float(FLOPS_PER_MAC * phase_scored_rows * idx_heads * idx_dim),
+        vector_ops=score_geometry.block_max_work(*score_geometry.block_max_visibility()) + (topk_vec_ops if fused_ascendc else 0.0),
+        hbm_bytes=float(l2_bounded_read + q_idx_bytes + out_bytes),
         mte2_bytes=float(phase_scored_rows * row_bytes + q_idx_bytes),
-        mte3_bytes=score_bytes,
-        deps=(idx_wq_id, idx_ready), recipe="index_scores",
-        dtype=quant.index_dtype, precision_abi=EMPTY_SLOT,
+        mte3_bytes=out_bytes,
+        deps=(idx_wq_id, idx_ready),
+        dtype=quant.index_dtype,
+        precision_abi=EMPTY_SLOT,
+        semantics=EMPTY_SLOT,
         execution=OpExecutionContract(
             lowering=OpLoweringContract(
-                native_kind=Slot.of(SymbolName(cann_symbols.MsaIndexScore if abi == "ascendc" else abi)),
+                native_kind=Slot.of(SymbolName(cann_symbols.MsaIndexScore if fused_ascendc else abi)),
                 implementation=Slot.of(abi),
             ),
             attention=OpAttentionContract(query_rows=Slot.of(valid_q), physical_query_rows=Slot.of(launch_q)),
@@ -172,8 +258,15 @@ def _build_msa_phase_pair(
                 workspace_bytes=Slot.of(score_bytes), sparse_indexer=Slot.of(score_geometry),
             )),
         ),
-        ports=OpPortContract(output_shape=Slot.of((idx_heads, launch_q, w_alloc))),
-        quant=OpQuantContract(output_dtype=Slot.of(DTypeCode.FP32)),
+        ports=OpPortContract(
+            tensor_inputs=bridged_msa.ports.tensor_inputs,
+            tensor_outputs=(msa_out_geom,),
+            output_layout=bridged_msa.ports.output_layout,
+        ),
+        quant=OpQuantContract(
+            output_dtype=Slot.of(msa_out_dtype),
+            selection_output_dtype=Slot.of(DTypeCode.INT32) if fused_ascendc else EMPTY_SLOT,
+        ),
     )
     idx_scores = apply_indexer_prefix_reads(
         idx_scores, views=phase_views, rows_by_view=phase_rows_by_view,
@@ -183,13 +276,8 @@ def _build_msa_phase_pair(
         allow_recipe_rebind=not user_pinned_idx,
         hbm_component=l2_bounded_read, mte2_component=float(phase_scored_rows) * row_bytes,
     )
-    topk_row_count = idx_heads * valid_q
-    topk_row_width = (topk_read_elems // topk_row_count) if topk_row_count > 0 else 0
-    topk_vec_ops, sort_provenance = sort32_mrgsort4_topk_work(
-        row_count=topk_row_count, row_width=topk_row_width, elem_bytes=FP32_SCORE_BYTES,
-    )
-    selected_shape = (idx_heads, valid_q, sel_topk)
-    selected_elements = topk_row_count * sel_topk
+    if fused_ascendc:
+        return (idx_scores,)
     index_bytes = float(selected_elements * dtype_bytes("int64"))
     idx_topk = vector_op(
         op_id=f"{prefix}.index_topk{op_suffix}",
@@ -206,7 +294,10 @@ def _build_msa_phase_pair(
             pointwise=OpPointwiseContract(reduction_width=Slot.of(topk_row_width)),
         ),
         ports=OpPortContract(
-            input_shape=Slot.of((idx_heads, launch_q, w_alloc)),
+            tensor_inputs=(TensorGeometry(
+                PortName("scores"), Slot.of(DTypeCode.FP32), Slot.of((idx_heads, launch_q, w_alloc)),
+                producer=Slot.of(NodeId(idx_scores.op_id)),
+            ),),
             tensor_outputs=(
                 TensorGeometry(PortName("values"), Slot.of(DTypeCode.FP32), Slot.of(selected_shape)),
                 TensorGeometry(PortName("indices"), Slot.of(DTypeCode.INT64), Slot.of(selected_shape)),
@@ -215,7 +306,6 @@ def _build_msa_phase_pair(
         provenance=sort_provenance,
     )
     # The sparse attention caller consumes INT32 block IDs.
-    index_bytes_int32 = float(selected_elements * INT32_INDEX_BYTES)
     cast_indices = vector_op(
         op_id=f"{idx_topk.op_id}_indices_cast", deps=(idx_topk.op_id,),
         stage=stage, layer=plan.index, requests=reqs, phase=phase_mode,
@@ -245,42 +335,51 @@ def _build_qsa_fused_indexer_op(
     # The issued score shape counts Q/K pairs. Prefill replay also needs the
     # query row partition and its uncompressed visible KV lengths.
     prefill_spans = tuple((view.q_len, view.kv_len) for view in views) if mode in {"prefill", "mixed"} else ()
-    idx_scores = OpSpec(
-        op_id=prefix + ".index_scores",
+    qsa_dtype = parse_dtype_code(quant.index_dtype)
+    qsa_spec = SparseIndexerKernelSpec(
+        variant="lightning_indexer_fused_topk", batch_size=len(views), query_tokens=valid,
+        scanned_rows=scored_rows, index_heads=idx_heads, index_dim=idx_dim, topk_items=sel_topk,
+        fused_topk=True, compress_ratio=idx_ratio, request_spans=prefill_spans,
+        selection_scan_rows=Slot.of(scored_rows),
+        query_dtype=qsa_dtype, cache_dtype=qsa_dtype, head_weight_dtype=DTypeCode.FP32,
+    )
+    ssa = LogicalGraphBuilder(
+        layer_idx=plan.index, role=_logical_role(mode), stage=stage, requests=requests,
+    )
+    q_val = ssa.input("q", (valid, idx_heads, idx_dim), qsa_dtype)
+    k_val = ssa.input("k", (scored_rows, idx_heads, idx_dim), qsa_dtype)
+    ssa.sparse_indexer(
+        q_val, k_val, kind="indexer", spec=qsa_spec, output_dtype=Slot.of(DTypeCode.INT32),
+        name=prefix + ".index_scores", recipe="index_scores",
+    )
+    (bridged_qsa,) = ssa.emit_op_spec_bridge()
+    idx_scores = replace(
+        bridged_qsa,
         precision_abi=EMPTY_SLOT,
-        family="indexer",
         phase=mode,
-        stage=stage,
-        layer=plan.index,
-        requests=requests,
-        semantic_shape=shape,
-        local_shape=shape,
-        padded_shape=shape,
-        launch_shape=shape,
-        flops=float(2 * scored_rows * idx_heads * idx_dim),
+        layout="contiguous",
+        flops=float(FLOPS_PER_MAC * scored_rows * idx_heads * idx_dim),
         vector_ops=float(index_score_selection_work(scored_rows, idx_heads, scored_rows)),
         hbm_bytes=float(l2_bounded_index_read + q_idx_bytes + weights_read_bytes + id_write_bytes),
         mte2_bytes=float(scored_rows * row_bytes + q_idx_bytes + weights_read_bytes),
         mte3_bytes=id_write_bytes,
         deps=(idx_wq_id, idx_ready),
-        recipe="index_scores",
         dtype=quant.index_dtype,
+        semantics=EMPTY_SLOT,
+        ports=OpPortContract(
+            tensor_inputs=bridged_qsa.ports.tensor_inputs,
+            tensor_outputs=bridged_qsa.ports.tensor_outputs,
+        ),
         execution=OpExecutionContract(
             lowering=OpLoweringContract(native_kind=Slot.of(SymbolName(cann_symbols.LightningIndexerV2))),
             attention=OpAttentionContract(
                 sel_topk=Slot.of(sel_topk), compress_ratio=Slot.of(idx_ratio),
+                query_rows=Slot.of(valid), heads=Slot.of(idx_heads), head_dim=Slot.of(idx_dim),
                 sequences=tuple(SequenceLengthPair(query, max(0, kv - query)) for query, kv in prefill_spans),
             ),
             kernels=Slot.of(KernelExecutionDeclarations(
                 indexer_kind=Slot.of("qsa_lightning_indexer_v2"),
-                sparse_indexer=Slot.of(SparseIndexerKernelSpec(
-                    variant="lightning_indexer_fused_topk", batch_size=len(views), query_tokens=valid,
-                    scanned_rows=scored_rows, index_heads=idx_heads, index_dim=idx_dim, topk_items=sel_topk,
-                    fused_topk=True, compress_ratio=idx_ratio, request_spans=prefill_spans,
-                    selection_scan_rows=Slot.of(scored_rows),
-                    query_dtype=parse_dtype_code(quant.index_dtype), cache_dtype=parse_dtype_code(quant.index_dtype),
-                    head_weight_dtype=DTypeCode.FP32,
-                )),
+                sparse_indexer=Slot.of(qsa_spec),
             )),
         ),
         quant=OpQuantContract(selection_output_dtype=Slot.of(DTypeCode("int32"))),
@@ -347,7 +446,7 @@ def _build_msa_score_and_topk_ops(
                 pre_views, ratio=idx_ratio, dcp=1, interleave=1, rank=0,
                 noncausal=bool(plan.noncausal_attention), cand_cap=cand_cap,
             )
-        dec_s, dec_t, dec_ids = _build_msa_phase_pair(
+        dec_ops = _build_msa_phase_pair(
             op_suffix=".decode", prefix=prefix, plan=plan, phase_views=dec_views,
             stage=stage, quant=quant, phase_mode="decode", phys_q=dec_phys,
             idx_heads=idx_heads, idx_dim=idx_dim, row_bytes=row_bytes,
@@ -357,7 +456,7 @@ def _build_msa_score_and_topk_ops(
             idx_ratio=idx_ratio, sel_topk=sel_topk,
             user_pinned_idx=user_pinned_idx, runtime=runtime,
         )
-        pre_s, pre_t, pre_ids = _build_msa_phase_pair(
+        pre_ops = _build_msa_phase_pair(
             op_suffix=".prefill", prefix=prefix, plan=plan, phase_views=pre_views,
             stage=stage, quant=quant, phase_mode="prefill", phys_q=pre_phys,
             idx_heads=idx_heads, idx_dim=idx_dim, row_bytes=row_bytes,
@@ -369,17 +468,17 @@ def _build_msa_score_and_topk_ops(
         )
         join = vector_op(
             op_id=f"{prefix}.index_topk",
-            deps=(dec_ids.op_id, pre_ids.op_id), stage=stage, layer=plan.index,
+            deps=(dec_ops[-1].op_id, pre_ops[-1].op_id), stage=stage, layer=plan.index,
             requests=requests, elements=0, ops_per_element=0, dtype="int32",
             family="tensor_view", phase=mode, recipe="index_topk_merge",
             read_bytes_override=Slot.of(0.0), write_bytes_override=Slot.of(0.0),
             shape=Slot.of((idx_heads, valid, sel_topk)),
             quant_contract=OpQuantContract(selection_output_dtype=Slot.of(DTypeCode('int32'))),
         )
-        return (dec_s, dec_t, dec_ids, pre_s, pre_t, pre_ids, join), dec_s.op_id, join.op_id, False
+        return (*dec_ops, *pre_ops, join), dec_ops[0].op_id, join.op_id, len(dec_ops) == 1 and len(pre_ops) == 1
     phase_mode = "prefill" if (pre_idx and not dec_idx) else ("decode" if dec_idx else mode)
     phys_q = max(sum(v.physical_q_len for v in views), int(padded_tokens))
-    idx_s, idx_t, index_ids = _build_msa_phase_pair(
+    phase_ops = _build_msa_phase_pair(
         op_suffix="", prefix=prefix, plan=plan, phase_views=views,
         stage=stage, quant=quant, phase_mode=phase_mode, phys_q=phys_q,
         idx_heads=idx_heads, idx_dim=idx_dim, row_bytes=row_bytes,
@@ -388,7 +487,7 @@ def _build_msa_score_and_topk_ops(
         idx_ratio=idx_ratio, sel_topk=sel_topk,
         user_pinned_idx=user_pinned_idx, runtime=runtime,
     )
-    return (idx_s, idx_t, index_ids), idx_s.op_id, index_ids.op_id, False
+    return phase_ops, phase_ops[0].op_id, phase_ops[-1].op_id, len(phase_ops) == 1
 
 
 def _build_region_csa_score_op(
@@ -433,11 +532,29 @@ def _build_region_csa_score_op(
     score_reload_bytes = float(reload_score_rows * FP32_SCORE_BYTES)
     score_flops = float(2 * scored_rows * idx_heads * idx_dim)
     score_deps = tuple(dep for dep in (idx_wq_id, idx_weights_id, idx_ready) if dep)
-    idx_scores = OpSpec(
-        op_id=prefix + ".index_scores", family="indexer", phase=mode, stage=stage,
+    region_code = parse_dtype_code(region_dtype)
+    region_spec = SparseIndexerKernelSpec(
+        variant="lightning_indexer_fused_topk", batch_size=len(views), query_tokens=valid,
+        scanned_rows=scored_rows, index_heads=idx_heads, index_dim=idx_dim,
+        topk_items=sel_topk, fused_topk=True, compress_ratio=idx_ratio,
+        selection_scan_rows=Slot.of(reload_score_rows),
+        query_dtype=region_code, cache_dtype=region_code, head_weight_dtype=DTypeCode.FP32,
+    )
+    ssa = LogicalGraphBuilder(
+        layer_idx=plan.index, role=_logical_role(mode), stage=stage, requests=requests,
+    )
+    q_val = ssa.input("q", (valid, idx_heads, idx_dim), region_code)
+    k_val = ssa.input("k", (scored_rows, idx_heads, idx_dim), region_code)
+    ssa.sparse_indexer(
+        q_val, k_val, kind="indexer", spec=region_spec, output_dtype=Slot.of(DTypeCode.INT32),
+        name=prefix + ".index_scores", recipe="index_scores",
+    )
+    (bridged_region,) = ssa.emit_op_spec_bridge()
+    idx_scores = replace(
+        bridged_region,
+        phase=mode,
+        layout="contiguous",
         precision_abi=EMPTY_SLOT,
-        layer=plan.index, requests=requests, semantic_shape=shape, local_shape=shape,
-        padded_shape=shape, launch_shape=shape,
         flops=score_flops,
         matrix_flops_typed=(DTypeFlops(DTypeCode(region_dtype), score_flops),) if score_flops else (),
         vector_ops=float(index_score_selection_work(scored_rows, idx_heads, reload_score_rows)),
@@ -449,30 +566,27 @@ def _build_region_csa_score_op(
             scored_rows * row_bytes + region_q_bytes + weights_read_bytes + score_reload_bytes
         ),
         mte3_bytes=float(score_write_bytes + topk_write_bytes),
-        deps=score_deps, recipe="index_scores",
+        deps=score_deps,
         dtype=region_dtype,
+        semantics=EMPTY_SLOT,
         execution=OpExecutionContract(
             lowering=OpLoweringContract(
                 native_kind=Slot.of(SymbolName("npu_indexer_region_score")) if native_region_supported else EMPTY_SLOT,
             ),
-            attention=OpAttentionContract(region_csa=Slot.of(True), sel_topk=Slot.of(sel_topk)),
+            attention=OpAttentionContract(
+                region_csa=Slot.of(True), sel_topk=Slot.of(sel_topk),
+                query_rows=Slot.of(valid), heads=Slot.of(idx_heads), head_dim=Slot.of(idx_dim),
+            ),
             kernels=Slot.of(KernelExecutionDeclarations(
                 indexer_kind=Slot.of("region_csa_score"), workspace_bytes=Slot.of(score_ws_capacity),
-                sparse_indexer=Slot.of(SparseIndexerKernelSpec(
-                    variant="lightning_indexer_fused_topk", batch_size=len(views), query_tokens=valid,
-                    scanned_rows=scored_rows, index_heads=idx_heads, index_dim=idx_dim,
-                    topk_items=sel_topk, fused_topk=True, compress_ratio=idx_ratio,
-                    selection_scan_rows=Slot.of(reload_score_rows),
-                    query_dtype=parse_dtype_code(region_dtype), cache_dtype=parse_dtype_code(region_dtype),
-                    head_weight_dtype=DTypeCode.FP32,
-                )),
+                sparse_indexer=Slot.of(region_spec),
             )),
         ),
         quant=OpQuantContract(
             selection_output_dtype=Slot.of(DTypeCode("int32")),
             output_format=Slot.of("int32") if native_region_supported else EMPTY_SLOT,
         ),
-        ports=OpPortContract(output_shape=Slot.of((valid, sel_topk))) if native_region_supported else OpPortContract(),
+        ports=bridged_region.ports if native_region_supported else OpPortContract(),
     )
     idx_scores = apply_indexer_prefix_reads(
         idx_scores, views=views, rows_by_view=rows_by_view,
@@ -593,16 +707,38 @@ def _build_index_score_and_topk_ops(
         )
     score_bytes = float(scored_rows * FP32_SCORE_BYTES)
     topk_read_bytes = score_bytes
-    idx_scores = OpSpec(
-        op_id=prefix + ".index_scores", family="indexer", phase=mode, stage=stage,
-        layer=plan.index, requests=requests, semantic_shape=shape, local_shape=shape,
-        padded_shape=shape, launch_shape=shape,
-        flops=float(2 * scored_rows * idx_heads * idx_dim),
+    idx_code = parse_dtype_code(quant.index_dtype)
+    dense_spec = SparseIndexerKernelSpec(
+        variant="lightning_indexer_score", batch_size=len(views), query_tokens=valid,
+        scanned_rows=scored_rows, index_heads=idx_heads, index_dim=idx_dim,
+        topk_items=sel_topk, fused_topk=False, compress_ratio=idx_ratio,
+        query_dtype=idx_code, cache_dtype=idx_code, output_dtype=DTypeCode.FP32,
+    )
+    ssa = LogicalGraphBuilder(
+        layer_idx=plan.index, role=_logical_role(mode), stage=stage, requests=requests,
+    )
+    q_val = ssa.input("q", (valid, idx_heads, idx_dim), idx_code)
+    k_val = ssa.input("k", (scored_rows, idx_heads, idx_dim), idx_code)
+    ssa.sparse_indexer(
+        q_val, k_val, kind="indexer", spec=dense_spec, output_dtype=Slot.of(DTypeCode.FP32),
+        msa_head_major=False, name=prefix + ".index_scores", recipe="index_scores",
+    )
+    (bridged_dense,) = ssa.emit_op_spec_bridge()
+    idx_scores = replace(
+        bridged_dense,
+        phase=mode,
+        layout="contiguous",
+        flops=float(FLOPS_PER_MAC * scored_rows * idx_heads * idx_dim),
         vector_ops=float(INDEX_SCORE_VECTOR_OPS_PER_ROW * scored_rows * idx_heads),
         hbm_bytes=float(l2_bounded_index_read + q_idx_bytes + score_bytes),
         mte2_bytes=float(scored_rows * row_bytes + q_idx_bytes),
-        mte3_bytes=score_bytes, deps=(idx_wq_id, idx_ready), recipe="index_scores",
-        dtype=quant.index_dtype, precision_abi=EMPTY_SLOT,
+        mte3_bytes=score_bytes,
+        deps=(idx_wq_id, idx_ready),
+        dtype=quant.index_dtype,
+        precision_abi=EMPTY_SLOT,
+        semantics=EMPTY_SLOT,
+        ports=OpPortContract(),
+        quant=OpQuantContract(),
         execution=OpExecutionContract(kernels=Slot.of(KernelExecutionDeclarations(score_dtype=Slot.of("fp32")))),
     )
     idx_scores = apply_indexer_prefix_reads(

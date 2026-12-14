@@ -476,6 +476,7 @@ def _mhc_stream_collapse_ops(
         elements=tokens * hc_mult, ops_per_element=_HC_COLLAPSE_SIGMOID_OPS,
         dtype="fp32", family="sigmoid", phase=mode, recipe="hc_final_collapse_sigmoid",
         shape=Slot.of((tokens, hc_mult)),
+        execution=OpExecutionContract(pointwise=OpPointwiseContract(hc_role=Slot.of("final_collapse_sigmoid"))),
     )
     mix = vector_op(
         op_id=prefix + "hc_head_mix", deps=(ready, sig.op_id), stage=stage,
@@ -487,7 +488,7 @@ def _mhc_stream_collapse_ops(
                              + tokens * hc_mult * _HC_COLLAPSE_FP32_BYTES)),
         write_bytes_override=Slot.of(tokens * h * act_bytes),
         execution=OpExecutionContract(
-            pointwise=OpPointwiseContract(hc_mult=Slot.of(hc_mult)),
+            pointwise=OpPointwiseContract(hc_mult=Slot.of(hc_mult), hc_role=Slot.of("final_collapse_mix")),
         ),
     )
     return [proj, sig, mix], mix.op_id
@@ -816,6 +817,7 @@ class _FrontendBody:
         dcp_local_pos: int, has_dcp_decode: bool, rank_ledger: RankLedger | None,
         physical_rank: int | None, explicit_physical_rank: bool, machine: Hardware | None,
         replica: int | None = None, gbsa_metadata_cache: _GbsaCache | None = None,
+        enter_sp_at_output: bool = False,
     ) -> tuple[str, str, str | None]:
         """[Cohesive-Pipeline] Lower the residual, attention and context-parallel edges for one body layer."""
         saved = None
@@ -847,47 +849,38 @@ class _FrontendBody:
                     hidden = normalization.op_id
             attention_ready = hidden
             sp_attn = sp if sp and sp.applies_to_attention else None
-            if sp_attn:
+            if sp_attn and not enter_sp_at_output:
                 gathered = sequence_parallel.allgather(
-                    plan=sp_attn, op_id=name + ".attention.sp_gather",
-                    deps=(attention_ready,), stage=stage, layer=index,
-                    requests=requests, phase=mode, width=model.hidden_size,
-                    dtype=model.activation_dtype)
+                    plan=sp_attn, op_id=name + ".attention.sp_gather", deps=(attention_ready,),
+                    stage=stage, layer=index, requests=requests, phase=mode,
+                    width=model.hidden_size, dtype=model.activation_dtype)
                 ops.extend(_scope((gathered,), "attention"))
                 attention_ready = gathered.op_id
-                physical_rows: int = sp_attn.physical_global
-                if physical_rows != sp_attn.attention_tokens:
+                if sp_attn.physical_global != sp_attn.attention_tokens:
                     sliced = sequence_parallel.attention_input(
-                        plan=sp_attn, op_id=name + ".attention.sp_input_view",
-                        deps=(attention_ready,), stage=stage, layer=index,
-                        requests=requests, phase=mode, width=model.hidden_size,
-                        dtype=model.activation_dtype)
+                        plan=sp_attn, op_id=name + ".attention.sp_input_view", deps=(attention_ready,),
+                        stage=stage, layer=index, requests=requests, phase=mode,
+                        width=model.hidden_size, dtype=model.activation_dtype)
                     ops.extend(_scope((sliced,), "attention"))
                     attention_ready = sliced.op_id
             selection_kwargs: _AttentionOptions = {}
             if reuse_index_selection and layer.attention == "mla":
-                selection_kwargs["reuse_index_selection"] = True
-                selection_kwargs["shared_topk"] = topks
+                selection_kwargs.update(reuse_index_selection=True, shared_topk=topks)
             if dcp_cohort_views is not None and layer.attention in {"gqa", "mla"}:
-                selection_kwargs["dcp_cohort_views_by_member"] = dcp_cohort_views
-                selection_kwargs["dcp_local_pos"] = dcp_local_pos
+                selection_kwargs.update(dcp_cohort_views_by_member=dcp_cohort_views, dcp_local_pos=dcp_local_pos)
             if layer.attention in {"gqa", "mla", "gdn", "kda"}:
-                selection_kwargs["physical_rank"] = (
-                    physical_rank if physical_rank is not None
-                    else (rank_ledger.owner if rank_ledger is not None else None)
-                )
+                selection_kwargs["physical_rank"] = physical_rank if physical_rank is not None else (
+                    rank_ledger.owner if rank_ledger is not None else None)
                 selection_kwargs["explicit_physical_rank"] = bool(explicit_physical_rank)
             if layer.attention == "gqa":
                 selection_kwargs["gbsa_metadata_cache"] = gbsa_metadata_cache
             attention = self.attention[layer.attention](
-                prefix=name, plan=layer, views=views, stage=stage, deps=attention_ready,
-                model=model, parallel=p, quant=(model.quant.value if model.quant.present else None), mode=mode,
-                padded_tokens=sp_attn.attention_tokens if sp_attn else tokens,
-                cache_ids=caches, topk_ids=topks, index_cache_ids=indices,
-                candidate_ids=candidates, stage_of=lambda layer: stages[layer],
-                cp_interleave_size=cp_interleave(Slot.of(runtime) if runtime is not None else EMPTY_SLOT), runtime=runtime,
-                policy=self.attention_policy, machine=machine,
-                **selection_kwargs,
+                prefix=name, plan=layer, views=views, stage=stage, deps=attention_ready, model=model, parallel=p,
+                quant=(model.quant.value if model.quant.present else None), mode=mode,
+                padded_tokens=sp_attn.attention_tokens if sp_attn else tokens, cache_ids=caches, topk_ids=topks,
+                index_cache_ids=indices, candidate_ids=candidates, stage_of=lambda layer: stages[layer],
+                cp_interleave_size=cp_interleave(Slot.of(runtime) if runtime is not None else EMPTY_SLOT),
+                runtime=runtime, policy=self.attention_policy, machine=machine, **selection_kwargs,
             )
             if sp_attn:
                 attention_ops, attention_last = sequence_parallel.close_output(
@@ -907,33 +900,37 @@ class _FrontendBody:
                     mapping[layer.index] = result.value
             if attention.index_store_id.present:
                 caches["index", layer.index] = attention.index_store_id.value
+            if enter_sp_at_output and sp_attn is not None:
+                tokens = sp_attn.tokens_local
+                common = {**common, "tokens": tokens}
+                if saved is not None:
+                    shard = sequence_parallel.input_shard(
+                        plan=sp_attn, op_id=name + ".sp_shard", deps=(saved,), stage=stage, layer=index,
+                        requests=requests, phase=mode, width=model.hidden_size, dtype=model.activation_dtype)
+                    if shard.family != "barrier":
+                        ops.extend(_scope((shard,), "attention"))
+                        saved = shard.op_id
             if attn_state is not None:
                 attn_res = attn_state.attention_added(
-                    prefix=name + ".ffn", layer=layer, stage=stage,
-                    attention_id=attention.last)
+                    prefix=name + ".ffn", layer=layer, stage=stage, attention_id=attention.last)
                 ops.extend(_scope(attn_res.ops, "ffn", "residual"))
             else:
                 attn_out = attention.last
                 if _has_sandwich_norm(layer, model):
                     post_attn = norm(
-                        name=name + ".post_attn_norm", deps=(attn_out,), stage=stage,
-                        layer=index, requests=requests, tokens=tokens,
-                        width=model.hidden_size, model=model, mode=mode,
-                    )
+                        name=name + ".post_attn_norm", deps=(attn_out,), stage=stage, layer=index,
+                        requests=requests, tokens=tokens, width=model.hidden_size, model=model, mode=mode)
                     ops.extend(_scope((post_attn,), "attention"))
                     attn_out = post_attn.op_id
-                post, previous = residual.after({**common, "prefix": name + ".attention",
-                                                "structure_block": "attention"},
-                                                attn_out, saved)
+                post, previous = residual.after(
+                    {**common, "prefix": name + ".attention", "structure_block": "attention"}, attn_out, saved)
                 ops.extend(_scope(_sandwich_residual_ops(post, layer, model), "attention", "residual"))
             if layer.engram and not is_qwen4_exp_ple(model.engram):
                 if attn_state is not None:
                     raise ModelingError("attn_res_selected_with_engram_unsupported")
                 extra, previous = lower_engram(
-                    prefix=name, plan=layer, stage=stage, deps=previous,
-                    model=model, parallel=p, quant=model.quant.value, mode=mode,
-                    padded_tokens=tokens, views=views, runtime=runtime,
-                )
+                    prefix=name, plan=layer, stage=stage, deps=previous, model=model, parallel=p,
+                    quant=model.quant.value, mode=mode, padded_tokens=tokens, views=views, runtime=runtime)
                 ops.extend(extra)
             if attn_state is not None:
                 hidden = attn_res.hidden_id
@@ -943,9 +940,8 @@ class _FrontendBody:
                 ops.extend(_scope(pre, "ffn", "residual"))
                 if layer.hc_lowrank <= 0:
                     normalization = norm(
-                        name=name + ".norm2", deps=(hidden,), stage=stage, layer=index,
-                        requests=requests, tokens=tokens, width=model.hidden_size, model=model, mode=mode,
-                    )
+                        name=name + ".norm2", deps=(hidden,), stage=stage, layer=index, requests=requests,
+                        tokens=tokens, width=model.hidden_size, model=model, mode=mode)
                     ops.extend(_scope((_pre_ffn_norm_boundary(normalization, layer, model),), "ffn"))
                     hidden = normalization.op_id
         elif has_dcp_decode and layer.attention in {"gqa", "mla"}:
@@ -1276,82 +1272,87 @@ class _FrontendBody:
             else SequenceParallelPolicy()
         )
         sp_entry = sp if sp and sp.stage_entry_active else None
+        spine_meta = declared_field(runtime.metadata, "single_spine").value_or({})
+        spine_ci = spine_meta.get("contract_inputs") if isinstance(spine_meta, dict) else None
+        spine_req = spine_ci.get("requested_options") if isinstance(spine_ci, dict) else None
+        superkernel_on = bool(isinstance(spine_req, dict) and (spine_req.get("enable_npugraph_ex") or spine_req.get("enable_super_kernel")))
+        first_moe = next((i for i, lp in enumerate(model.layer_plans) if lp.ffn == "moe"), 0)
+        deferred_sp_layer = first_moe if (
+            sp_entry and first_moe > 0 and p.pp == 1 and not superkernel_on
+            and all(lp.attention == "mla" for lp in model.layer_plans)
+            and all(lp.ffn == "dense" for lp in model.layer_plans[:first_moe])
+            and not any(lp.hyper_connections or lp.hc_mult > 1 or lp.hc_lowrank > 0 or lp.residual_block_size for lp in model.layer_plans)
+        ) else 0
         if sp_entry:
             if runtime.moe_recipe not in {"allgather", "alltoall"}:
                 raise ValueError("sequence_parallel_requires_unchunked_alltoall")
-            tokens, global_tokens = sp_entry.tokens_local, sp_entry.cohort_tokens
-            if tokens:
-                shard = sequence_parallel.input_shard(
-                    plan=sp_entry, op_id=prefix + "sp_shard", deps=(previous,),
-                    stage=stages[0] if stages else 0, layer=-1, requests=requests, phase=mode,
-                    width=model.hidden_size, dtype=model.activation_dtype)
-                ops.append(shard)
-                previous = shard.op_id
+            global_tokens = sp_entry.cohort_tokens
+            if not deferred_sp_layer:
+                tokens = sp_entry.tokens_local
+                if tokens:
+                    shard = sequence_parallel.input_shard(
+                        plan=sp_entry, op_id=prefix + "sp_shard", deps=(previous,), stage=stages[0] if stages else 0,
+                        layer=-1, requests=requests, phase=mode, width=model.hidden_size, dtype=model.activation_dtype)
+                    ops.append(shard)
+                    previous = shard.op_id
         caches: _CacheIds = {}
         indices: _LayerIds = {}
         topks: _LayerIds = {}
         candidates: _LayerIds = {}
         gbsa_metadata_cache: _GbsaCache = {}
         if topk_scope is not None:
-            # Reuse a TopK selection produced by an earlier proposal step.
             topks = topk_scope
         residual_sources: list[str] = []
         select_attnres: _SelectAttnRes = attnres_builders.selection
-        attnres = (select_attnres(
-            runtime, model=model, phase=mode, machine=machine)
-            if (tokens and mode not in {"draft", "draft_prefill"}) else None)
+        attnres = (select_attnres(runtime, model=model, phase=mode, machine=machine)
+                   if (tokens and mode not in {"draft", "draft_prefill"}) else None)
         attn_state: _AttnResState | None = None
         if attnres is not None:
             if len(set(stages)) != 1 and runtime.parallel.pp == 1:
                 raise ModelingError("attn_res_source_caller_requires_pp1")
             state_factory: _AttnResFactory = attnres_builders.AttnResFrontendState
             attn_state = state_factory.start(
-                model=model, runtime=runtime, ready=previous, tokens=tokens,
-                mode=mode, requests=requests,
-                optimize_prefill=attnres["optimize_prefill"])
+                model=model, runtime=runtime, ready=previous, tokens=tokens, mode=mode,
+                requests=requests, optimize_prefill=attnres["optimize_prefill"])
         dcp_cohort_views, dcp_local_pos, has_dcp_decode = _dcp_cohort_context(
             p, replica, views, target_cohort_views, include_spec_tokens=include_spec_tokens)
-        # With a native fused residual norm and quantizer, the next stage
-        # consumes the unfused FFN output and the accumulated residual.
         carry_plain_residual = (
-            p.pp > 1 and attn_state is None and tokens > 0
-            and runtime.enable_torch_compile
-            and "norm_quant" in runtime.lowering_passes
-            and "residual_norm" in runtime.lowering_passes
-            and not is_raw_eager(runtime)
-            and _ascend_native_norm_quant_scopes(runtime.kernels)[1]
+            p.pp > 1 and attn_state is None and tokens > 0 and runtime.enable_torch_compile
+            and "norm_quant" in runtime.lowering_passes and "residual_norm" in runtime.lowering_passes
+            and not is_raw_eager(runtime) and _ascend_native_norm_quant_scopes(runtime.kernels)[1]
         )
         current_stage = stages[0] if stages else 0
         for index, layer in enumerate(model.layer_plans):
-            stage = stages[index]
-            current_stage = stage
+            stage = current_stage = stages[index]
             name = f"{prefix}s{stage}.l{index}"
-            common: _BodyContext = dict(prefix=name, plan=layer, stage=stage, requests=requests,
-                          tokens=tokens, model=model, mode=mode,
-                          residual_sources=tuple(residual_sources),
-                          features=features,
-                          source_rows_by_replica=source_rows_by_replica)
+            layer_sp = None if index < deferred_sp_layer else sp
+            enter_sp_here = bool(deferred_sp_layer and index == deferred_sp_layer)
+            common: _BodyContext = dict(
+                prefix=name, plan=layer, stage=stage, requests=requests, tokens=tokens, model=model, mode=mode,
+                residual_sources=tuple(residual_sources), features=features, source_rows_by_replica=source_rows_by_replica,
+            )
             residual = self.residuals["lowrank_hyper" if layer.hc_lowrank > 0 else
                                       "hyper" if layer.hyper_connections else
                                       "attention" if layer.residual_block_size else "plain"]
             previous, hidden, saved = self._lower_body_attention(
-                ops, previous, common=common, name=name, layer=layer, stage=stage,
-                index=index, model=model, runtime=runtime, views=views, mode=mode,
-                tokens=tokens, requests=requests, p=p, sp=sp, attn_state=attn_state,
-                residual=residual, caches=caches, indices=indices, topks=topks,
+                ops, previous, common=common, name=name, layer=layer, stage=stage, index=index, model=model,
+                runtime=runtime, views=views, mode=mode, tokens=tokens, requests=requests, p=p, sp=layer_sp,
+                attn_state=attn_state, residual=residual, caches=caches, indices=indices, topks=topks,
                 candidates=candidates, stages=stages, reuse_index_selection=reuse_index_selection,
-                dcp_cohort_views=dcp_cohort_views, dcp_local_pos=dcp_local_pos,
-                has_dcp_decode=has_dcp_decode, rank_ledger=rank_ledger,
-                physical_rank=physical_rank, explicit_physical_rank=explicit_physical_rank,
+                dcp_cohort_views=dcp_cohort_views, dcp_local_pos=dcp_local_pos, has_dcp_decode=has_dcp_decode,
+                rank_ledger=rank_ledger, physical_rank=physical_rank, explicit_physical_rank=explicit_physical_rank,
                 machine=machine, replica=replica, gbsa_metadata_cache=gbsa_metadata_cache,
+                enter_sp_at_output=enter_sp_here,
             )
+            if enter_sp_here and sp_entry is not None and tokens:
+                tokens = sp_entry.tokens_local
+                common["tokens"] = tokens
             previous = self._lower_body_ffn(
-                ops, previous, hidden, saved, common=common, name=name, layer=layer,
-                stage=stage, index=index, model=model, runtime=runtime, views=views,
-                mode=mode, tokens=tokens, requests=requests, p=p, sp=sp, sequence_policy=sequence_policy,
-                attn_state=attn_state, residual=residual, routing_global_tokens=routing_global_tokens,
-                global_tokens=global_tokens, routing_views=routing_views, rank_ledger=rank_ledger,
-                physical_rank=physical_rank, replica=replica, query_position=query_position,
+                ops, previous, hidden, saved, common=common, name=name, layer=layer, stage=stage, index=index,
+                model=model, runtime=runtime, views=views, mode=mode, tokens=tokens, requests=requests, p=p,
+                sp=layer_sp, sequence_policy=sequence_policy, attn_state=attn_state, residual=residual,
+                routing_global_tokens=routing_global_tokens, global_tokens=global_tokens, routing_views=routing_views,
+                rank_ledger=rank_ledger, physical_rank=physical_rank, replica=replica, query_position=query_position,
                 explicit_physical_rank=explicit_physical_rank,
                 multi_replica_ep=bool(target_cohort_views and len(target_cohort_views) > 1 and p.ep_spans_dp),
                 machine=machine,

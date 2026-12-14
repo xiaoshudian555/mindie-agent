@@ -19,9 +19,15 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, TypeAlias
 
 from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
+from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.leaf_specs import CausalConvParams, GdnParams, RecurrentKernelSpec
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import OpPortContract
-from mindie_agent.sim.ir.op_domain_contracts import DeclarationSource, TensorGeometry
+from mindie_agent.sim.ir.op_domain_contracts import (
+    DeclarationSource,
+    TensorGeometry,
+    TensorLayoutDeclaration,
+)
 from mindie_agent.sim.ir.op_execution_contracts import (
     OpExecutionContract,
     OpFusionContract,
@@ -37,6 +43,7 @@ from mindie_agent.sim.prediction.operators.linear_attention.leaf import (
     GDN_HEAD_DIM_K,
 )
 from mindie_agent.sim.prediction.program.implementation_audit import add_input_ports
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder, SsaBridgePhase
 from mindie_agent.sim.schema.abi import AbiQueryKey, OperandPortSig
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.operators import OpSpec
@@ -48,6 +55,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from mindie_agent.sim.prediction.lowering import Builder
+    from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.workload import RequestView
 
     _LedgerValue: TypeAlias = (
@@ -66,6 +74,88 @@ GATING_ELEMENT_OPS = 13
 GDN_VERIFY_KERNEL = "_gdn_recoverssm_verify_kernel"
 
 
+def ascend_fused_gdn_decode(runtime: Software | None) -> bool:
+    """Return True when the Ascend stack activates fused GDN decode recurrence."""
+    if runtime is None or runtime.stack_impl in {"raw_eager", "raw-eager"}:
+        return False
+    report: JsonValue | None = None
+    for key, value in runtime.metadata:
+        if key == "feature_track_report":
+            report = value
+            break
+    if not isinstance(report, Mapping):
+        return False
+    excluded = report.get("explicit_excluded")
+    if isinstance(excluded, (list, tuple)) and "recurrent_decode_native_kernels" in excluded:
+        return False
+    active = report.get("active_mechanisms")
+    if not isinstance(active, (list, tuple)):
+        return False
+    return any(
+        isinstance(entry, Mapping) and entry.get("id") == "recurrent_decode_native_kernels"
+        for entry in active
+    )
+
+
+def ascend_fused_gdn_prepare(runtime: Software | None) -> bool:
+    """Return True when Ascend nightly activates ``fused_gdn_prepare_kernel`` on A3/A5."""
+    if runtime is None or runtime.stack_impl in {"raw_eager", "raw-eager"}:
+        return False
+    if "nightly" not in str(runtime.stack_version or "").strip().lower():
+        return False
+    return any(
+        key == "arch_family" and str(value).strip().lower() in {"a3", "a5"}
+        for key, value in runtime.metadata
+    )
+
+
+def emit_gdn_projection_split(
+    b: Builder, conv: TensorValue, gate: TensorValue, beta: TensorValue, alpha: TensorValue, *,
+    tokens: int, channels: int, value_width: int, heads: int,
+    caller: str, decode_caller: OpLoweringContract, runtime: Software | None = None,
+) -> tuple[TensorValue, TensorValue, TensorValue, TensorValue]:
+    """Emit interleaved QKVZBA split or nightly ``fused_gdn_prepare_kernel``."""
+    interleaved = b.plan.gdn_layout == "interleaved"
+    prepare = (
+        not interleaved and b.plan.gdn_layout == "standard"
+        and b.model.activation_dtype in {"bf16", "fp16", "fp32"}
+        and ascend_fused_gdn_prepare(runtime)
+    )
+    if caller == "prefill" or not (interleaved or prepare):
+        return conv, gate, beta, alpha
+    widths = (channels, value_width, heads, heads)
+    names = ("mixed_qkv", "z", "beta", "alpha")
+    act_dt = DTypeCode(b.model.activation_dtype)
+    item = dtype_bytes(b.model.activation_dtype)
+    elems = tokens * sum(widths)
+    split_name = "fused_qkvzba_split_reshape_cat" if interleaved else "fused_gdn_prepare"
+    native_symbol = split_name if interleaved else "fused_gdn_prepare_kernel"
+    base_lowering = decode_caller if caller == "decode" else OpLoweringContract()
+    split = b.vector(
+        split_name, tuple({value.producer: None for value in (conv, gate, beta, alpha)}),
+        elems, 1, family="tensor_copy", shape=Slot.of((tokens, sum(widths))),
+        read_bytes_override=Slot.of(elems * item), write_bytes_override=Slot.of(elems * item),
+        returns=names,
+        execution=OpExecutionContract(
+            lowering=replace(base_lowering, native_kind=Slot.of(SymbolName(native_symbol))),
+            kernels=Slot.of(KernelExecutionDeclarations(interleaved_qkvzba=Slot.of(True))) if interleaved else EMPTY_SLOT,
+        ),
+        ports=OpPortContract(output_count=Slot.of(len(names)), tensor_outputs=tuple(
+            TensorGeometry(PortName(name), dtype=Slot.of(act_dt),
+                           shape=Slot.of((tokens, width)), storage_bytes=Slot.of(int(tokens * width * item)))
+            for name, width in zip(names, widths, strict=True)
+        )),
+    )
+    if prepare:
+        b.ops[-1] = replace(b.ops[-1], source_boundary="kernel")
+    return (
+        TensorValue(split, act_dt, TensorLayout.contiguous((tokens, channels)), output="mixed_qkv"),
+        TensorValue(split, act_dt, TensorLayout.contiguous((tokens, value_width)), output="z"),
+        TensorValue(split, act_dt, TensorLayout.contiguous((tokens, heads)), output="beta"),
+        TensorValue(split, act_dt, TensorLayout.contiguous((tokens, heads)), output="alpha"),
+    )
+
+
 def emit_decode_qk_norm(
     b: Builder, values: tuple[TensorValue, ...], rows: int, keys: int, dk: int,
     caller: OpLoweringContract, prefix: str,
@@ -77,18 +167,31 @@ def emit_decode_qk_norm(
             prefix + recipe, (value.producer,), rows * keys * dk, GDN_L2_NORM_OPS,
             shape=Slot.of((1, rows, keys, dk)),
             ports=OpPortContract(source_layout=Slot.of(_tensor_layout(value.layout))),
-            execution=OpExecutionContract(lowering=caller),
+            execution=OpExecutionContract(lowering=replace(caller, native_kind=Slot.of(SymbolName("l2norm_fwd")))),
         ))
         b.ops[-1] = replace(b.ops[-1], recipe=recipe)
     return tuple(normalized)
 
 
+def gdn_ssa_phase(phase: str) -> tuple[LogicalRole, SsaBridgePhase]:
+    if phase == "draft_prefill":
+        return "draft", "draft_prefill"
+    if phase == "denoise_step":
+        return "denoise", "denoise_step"
+    match phase:
+        case "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify":
+            return phase, phase
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
+
+
 def gdn_verify_outputs(tokens: int, rows: int, heads: int, dk: int, dv: int) -> OpPortContract:
+    out_shape = (tokens, heads, dv)
     return OpPortContract(
         primary_output=Slot.of(PortName("out")),
-        output_shape=Slot.of((tokens, heads, dv)),
+        output_layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of(out_shape))),
         tensor_outputs=(
-            _gdn_chunk_tensor("out", DTypeCode.BF16, (tokens, heads, dv)),
+            _gdn_chunk_tensor("out", DTypeCode.BF16, out_shape),
             _gdn_chunk_tensor("replay", DTypeCode.FP32, (rows, heads, dk + dv + 1)),
         ),
     )
@@ -262,18 +365,28 @@ def _gating(params: Mapping[str, JsonValue]) -> GDNCall:
     phase = params.get("phase", "prefill")
     if not isinstance(phase, str):
         raise ModelingError("gdn_gating_call_phase_requires_text")
+    role, bridge_phase = gdn_ssa_phase(phase)
     shape = (rows, heads)
     fp32_bytes = dtype_bytes("fp32")
     reads = GATING_INPUTS * fp32_bytes * (rows * heads + heads)
     writes = GATING_OUTPUTS * fp32_bytes * rows * heads
-    op = OpSpec(
-        "gating", "gdn_gating", phase, 0, 0, (), shape, shape, shape, shape,
+    builder = LogicalGraphBuilder(layer_idx=0, role=role, stage=0, requests=())
+    alpha_val = builder.input("alpha", shape, DTypeCode.FP32)
+    beta_val = builder.input("beta", shape, DTypeCode.FP32)
+    builder.recurrent(
+        alpha_val, kind="gdn_gating", output_dtype=Slot.of(DTypeCode.FP32),
+        output_ports=(PortName("g"), PortName("beta")),
+        extra_inputs=((PortName("alpha"), alpha_val), (PortName("beta"), beta_val)),
+        name="gating", recipe=GATING_RECIPE,
+    )
+    (bridged,) = builder.emit_op_spec_bridge(phase=bridge_phase)
+    gate_inputs = tuple(g for g in bridged.ports.tensor_inputs if g.port.value in {"alpha", "beta"})
+    op = replace(
+        bridged,
         vector_ops=rows * heads * GATING_ELEMENT_OPS, hbm_bytes=reads + writes,
-        mte2_bytes=reads, mte3_bytes=writes, dtype="fp32", recipe=GATING_RECIPE,
-        returns=("g", "beta"),
-        ports=OpPortContract(outputs=(PortName("g"), PortName("beta"))),
+        mte2_bytes=reads, mte3_bytes=writes, returns=("g", "beta"),
+        ports=replace(bridged.ports, outputs=(PortName("g"), PortName("beta")), tensor_inputs=gate_inputs),
         execution=OpExecutionContract(lowering=OpLoweringContract(source=Slot.of(GATING_SOURCE))),
-        precision_abi=EMPTY_SLOT,
     )
     ledger: dict[str, _LedgerValue] = {
         "call": "triton_fused_gdn_gating",
@@ -335,7 +448,6 @@ def _conv_prefill(params: Mapping[str, JsonValue]) -> GDNCall:
             null_block_id=Slot.of(0), seq_lengths=lengths,
         )),
     )
-    shape = (tokens, dim)
     active_states = sum(
         length > 0 and (indices is None or indices[index] != 0)
         for index, length in enumerate(lengths)
@@ -343,9 +455,15 @@ def _conv_prefill(params: Mapping[str, JsonValue]) -> GDNCall:
     item = dtype_bytes("bf16")
     reads = (tokens + width + int(bias)) * dim * item
     writes = (tokens + active_states * history) * dim * item
-    op = OpSpec(
-        "convolution", "conv1d", "prefill", 0, 0, (), shape, shape, shape, shape,
-        dtype="bf16", recipe="causal_conv1d_arch35_fn",
+    builder = LogicalGraphBuilder(layer_idx=0, role="prefill", stage=0, requests=())
+    x_val = builder.input("x", (tokens, dim), DTypeCode.BF16)
+    builder.recurrent(
+        x_val, kind="conv1d", recurrent_spec=Slot.of(kernel),
+        output_dtype=Slot.of(DTypeCode.BF16), name="convolution", recipe="causal_conv1d_arch35_fn",
+    )
+    (bridged,) = builder.emit_op_spec_bridge(phase="prefill")
+    op = replace(
+        bridged,
         execution=OpExecutionContract(
             recurrent=OpRecurrentContract(
                 kernel_width=Slot.of(width), state_history_slots=Slot.of(history),
@@ -355,7 +473,7 @@ def _conv_prefill(params: Mapping[str, JsonValue]) -> GDNCall:
             kernels=Slot.of(KernelExecutionDeclarations(recurrent=Slot.of(kernel))),
         ),
         vector_ops=tokens * dim * (CONV_OPS_PER_TAP * width + SILU_OPS_PER_ELEMENT + int(bias)),
-        hbm_bytes=reads + writes, mte2_bytes=reads, mte3_bytes=writes, precision_abi=EMPTY_SLOT,
+        hbm_bytes=reads + writes, mte2_bytes=reads, mte3_bytes=writes,
     )
     ledger: dict[str, _LedgerValue] = {
         "call": "fla_npu.ops.ascendc.causal_conv1d_fn",
@@ -411,7 +529,6 @@ def _scan_prefill(params: Mapping[str, JsonValue]) -> GDNCall:
             continue
         if value != expected or (isinstance(expected, bool) and value is not expected):
             raise ModelingError(f"gdn_scan_prefill_argument_not_selected:{name}")
-    shape = (tokens, heads, dk, dv)
     chunks = sum((length + chunk - 1) // chunk for length in lengths)
     kernel = RecurrentKernelSpec(
         variant="gdn_prefill_chunk64", lengths=lengths,
@@ -426,10 +543,16 @@ def _scan_prefill(params: Mapping[str, JsonValue]) -> GDNCall:
     exports = qk_bytes + QK_PLANES * tokens * keys * fp32 + tokens * heads * chunk * bf16 + gate_bytes
     reads = qk_bytes + value_bytes + gate_bytes + beta_bytes + state_bytes
     writes = value_bytes + state_bytes + exports
-    op = OpSpec(
-        "gdn_scan_prefill", "recurrent_scan", "prefill", 0, 0, (), shape, shape, shape, shape,
-        dtype="bf16", recipe="gdn_prefill_fla_chunk64_external_qk_kv",
-        ports=OpPortContract(output_shape=Slot.of((tokens, heads, dv))),
+    builder = LogicalGraphBuilder(layer_idx=0, role="prefill", stage=0, requests=())
+    q_val = builder.input("q", (tokens, keys, dk), DTypeCode.BF16)
+    builder.recurrent(
+        q_val, kind="recurrent_scan", recurrent_spec=Slot.of(kernel),
+        output_dtype=Slot.of(DTypeCode.BF16),
+        name="gdn_scan_prefill", recipe="gdn_prefill_fla_chunk64_external_qk_kv",
+    )
+    (bridged,) = builder.emit_op_spec_bridge(phase="prefill")
+    op = replace(
+        bridged,
         execution=OpExecutionContract(
             recurrent=OpRecurrentContract(
                 recurrent_attention_kind=Slot.of("gdn"), chunk=Slot.of(chunk),
@@ -441,7 +564,7 @@ def _scan_prefill(params: Mapping[str, JsonValue]) -> GDNCall:
             )),
         ),
         vector_ops=PREFILL_OPS_PER_STATE_ELEMENT * tokens * heads * dk * dv,
-        hbm_bytes=reads + writes, mte2_bytes=reads, mte3_bytes=writes, precision_abi=EMPTY_SLOT,
+        hbm_bytes=reads + writes, mte2_bytes=reads, mte3_bytes=writes,
     )
     chunk_indices = [
         value

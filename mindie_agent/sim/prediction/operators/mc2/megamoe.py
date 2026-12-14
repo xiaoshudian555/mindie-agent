@@ -138,6 +138,7 @@ _FUSED_MC2_MAX_INTER: Final[int] = 4096
 _FUSED_MC2_INTER_ALIGN: Final[int] = 128
 _SWIGLU_CORE_OPS_PER_ELEMENT: Final[int] = 5
 _CLAMPED_SWIGLU_EXTRA_OPS_PER_ELEMENT: Final[int] = 3
+_OAI_SWIGLU_ALPHA_BETA_EXTRA_OPS: Final[int] = 2
 _BF16_SWIGLU_OPS_PER_ELEMENT: Final[int] = 8
 _BF16_TAIL_BANK_EXPERTS: Final[int] = 2
 _FIXPIPE_FP32_BYTES: Final[int] = 4
@@ -235,13 +236,20 @@ def _validate_fused_expert_geometry(
     routed_g2 = sum(p.physical_bytes + p.scale_bytes for p in routed_wt if p.port_name == "weight2")
     shared_g1 = sum(p.physical_bytes + p.scale_bytes for p in shared_wt if p.port_name == "shared_weight1") if shared_rows else 0
     shared_g2 = sum(p.physical_bytes + p.scale_bytes for p in shared_wt if p.port_name == "shared_weight2") if shared_rows else 0
-    clamp = (
-        _CLAMPED_SWIGLU_EXTRA_OPS_PER_ELEMENT
-        if (op.semantics.present and isinstance(op.semantics.value, NormPointwiseSemantics)
-            and op.semantics.value.activation.clamp_limit.value_or(0.0) > 0.0)
-        or op.logical_attrs.activation_kind.text_or("") == "swiglu_clamped"
-        else 0
-    )
+    act_kind = op.logical_attrs.activation_kind.text_or("")
+    if op.semantics.present and isinstance(op.semantics.value, NormPointwiseSemantics):
+        act = op.semantics.value.activation
+        clamp = (
+            (_CLAMPED_SWIGLU_EXTRA_OPS_PER_ELEMENT if act.clamp_limit.value_or(0.0) > 0.0 else 0)
+            + int(act.alpha != 1.0)
+            + int(act.beta != 0.0)
+        )
+    elif act_kind == "swigluoai":
+        clamp = _CLAMPED_SWIGLU_EXTRA_OPS_PER_ELEMENT + _OAI_SWIGLU_ALPHA_BETA_EXTRA_OPS
+    elif act_kind == "swiglu_clamped":
+        clamp = _CLAMPED_SWIGLU_EXTRA_OPS_PER_ELEMENT
+    else:
+        clamp = 0
     sync_ms = hw.primitive_band("P13_crosscore_sync", "mode0_aiv_barrier_ns").value_or(0.0) / NS_PER_MS
     return _FusedExpertGeometry(
         rows, width, inter, routed_prec, shared_rows, shared_prec,

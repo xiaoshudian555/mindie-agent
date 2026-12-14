@@ -27,6 +27,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from enum import StrEnum
 from fractions import Fraction
 from itertools import pairwise
 from pathlib import Path
@@ -297,19 +298,38 @@ def resolve_barrier_predecessors(
     return kept
 
 
-CANONICAL_STAGE_IDS: tuple[str, ...] = (
-    "before_merged",
-    "stage1_ops_config",
-    "stage2_unmerged_pr",
-    "stage3_target_after",
+class CanonicalStepStage(StrEnum):
+    """Frozen canonical 4-stage engine waterfall identifier."""
+
+    BEFORE_MERGED = "before_merged"
+    STAGE1_OPS_CONFIG = "stage1_ops_config"
+    STAGE2_UNMERGED_PR = "stage2_unmerged_pr"
+    STAGE3_TARGET_AFTER = "stage3_target_after"
+
+
+CANONICAL_STAGE_IDS: tuple[CanonicalStepStage, ...] = tuple(CanonicalStepStage)
+_CANONICAL_STAGE_ORDER: Mapping[CanonicalStepStage, int] = MappingProxyType(
+    {stage: index for index, stage in enumerate(CANONICAL_STAGE_IDS)},
+)
+_CANONICAL_STAGE_BY_VALUE: Mapping[str, CanonicalStepStage] = MappingProxyType(
+    {stage.value: stage for stage in CANONICAL_STAGE_IDS},
 )
 CANONICAL_STAGE_DELTA_COUNT = len(CANONICAL_STAGE_IDS) - 1
-StageId = Literal[
+StageId: TypeAlias = CanonicalStepStage | Literal[
     "before_merged",
     "stage1_ops_config",
     "stage2_unmerged_pr",
     "stage3_target_after",
 ]
+
+
+def _coerce_canonical_stage(value: StageId) -> CanonicalStepStage:
+    if isinstance(value, CanonicalStepStage):
+        return value
+    parsed = _CANONICAL_STAGE_BY_VALUE.get(value)
+    if parsed is not None:
+        return parsed
+    raise ModelingError(f"stage_receipt_stage_id_invalid:{value!r}")
 STAGE_COMMIT_STATUSES: frozenset[str] = frozenset({
     "committed", "infeasible", "rejected_by_policy", "skipped",
 })
@@ -577,12 +597,15 @@ def _decode_profile_step(
     )
 
 
+_DEFAULT_PROFILE_STEP_EVIDENCE = ProfileStepEvidence()
+
+
 def resolve_step_request(
     case: Case, *, phase: Slot[Phase] = EMPTY_SLOT, tokens: Slot[int] = EMPTY_SLOT,
     context: Slot[int] = EMPTY_SLOT, sequences: Slot[int] = EMPTY_SLOT, scope: Slot[Scope] = EMPTY_SLOT,
     step_id: Slot[str] = EMPTY_SLOT, media_tokens_per_sequence: Slot[int] = EMPTY_SLOT,
     draft_prepare: bool = False, allow_diagnostic: bool = False,
-    evidence: ProfileStepEvidence = ProfileStepEvidence(),
+    evidence: ProfileStepEvidence = _DEFAULT_PROFILE_STEP_EVIDENCE,
 ) -> ResolvedStepRequest:
     """Resolve explicit geometry or decode a saved profiler step."""
     production = evidence.production
@@ -1348,8 +1371,9 @@ class StageReceipt(_StageReceiptFields):
              _exact_int(ns, "stage_receipt_occ_ns_invalid", minimum=Slot.of(0)))
             for occ_id, ns in exposed_ns_by_occ
         )
+        canonical_stage = _coerce_canonical_stage(stage_id)
         _StageReceiptFields.__init__(
-            self, stage_id, stack_track, start_tick_ns, end_tick_ns, span_ns, l_star_ns,
+            self, canonical_stage, stack_track, start_tick_ns, end_tick_ns, span_ns, l_star_ns,
             l_star_valid, execution_key_sha256, plan_sha256, idle_or_wait_ns, occ_rows,
             committed_case_digest, status, primitive_table_digest, step_eval, memory_receipt,
             tuple(sub_stage_receipts), rejection_reason, bound_scope,
@@ -1359,7 +1383,7 @@ class StageReceipt(_StageReceiptFields):
     def _validate(self) -> None:
         if self.bound_scope not in BOUND_SCOPES:
             raise ModelingError(f"stage_receipt_bound_scope_invalid:{self.bound_scope!r}")
-        if self.stage_id not in CANONICAL_STAGE_IDS:
+        if not isinstance(self.stage_id, CanonicalStepStage):
             raise ModelingError(f"stage_receipt_stage_id_invalid:{self.stage_id!r}")
         if self.stack_track not in STACK_TRACKS:
             raise ModelingError(f"stage_receipt_stack_track_invalid:{self.stack_track!r}")
@@ -1410,6 +1434,10 @@ class StageReceipt(_StageReceiptFields):
                 raise ModelingError("stage_receipt_primitive_table_digest_mismatch")
             if not isinstance(self.rejection_reason, str) or not self.rejection_reason.strip():
                 raise ModelingError(f"stage_receipt_non_committed_requires_reason:{self.stage_id}:{self.status}")
+
+    @property
+    def canonical_stage(self) -> CanonicalStepStage:
+        return _coerce_canonical_stage(self.stage_id)
 
     @property
     def span_ms(self) -> float:
@@ -1485,11 +1513,11 @@ def _validate_engine_stages(
 ) -> None:
     if not stages or not all(isinstance(stage, StageReceipt) for stage in stages):
         raise ModelingError("engine_receipt_stages_invalid")
-    stage_ids = [stage.stage_id for stage in stages]
+    stage_ids = [stage.canonical_stage for stage in stages]
     if len(set(stage_ids)) != len(stage_ids):
         raise ModelingError("engine_receipt_duplicate_stage_id")
-    order_indices = [CANONICAL_STAGE_IDS.index(stage_id) for stage_id in stage_ids]
-    if order_indices != sorted(order_indices) or stage_ids[0] != CANONICAL_STAGE_IDS[0]:
+    order_indices = [_CANONICAL_STAGE_ORDER[stage_id] for stage_id in stage_ids]
+    if order_indices != sorted(order_indices) or stage_ids[0] is not CanonicalStepStage.BEFORE_MERGED:
         raise ModelingError(f"engine_receipt_stage_order_invalid:{stage_ids!r}")
     for stage in stages:
         committed = stage.status == "committed"
@@ -1499,7 +1527,7 @@ def _validate_engine_stages(
             actual = stage.step_eval.value.primitive_table_digest
             if (committed or actual) and actual != primitive_digest:
                 raise ModelingError(f"engine_receipt_step_eval_primitive_table_violated:{stage.stage_id}")
-        if policy == "simulation_only" and committed and stage.stage_id == "stage3_target_after":
+        if policy == "simulation_only" and committed and stage.canonical_stage is CanonicalStepStage.STAGE3_TARGET_AFTER:
             raise ModelingError("engine_receipt_simulation_forbids_committed_stage3_target")
 
 
@@ -1510,11 +1538,11 @@ def _engine_endpoints(
     base = stages[0]
     if base.status != "committed":
         raise ModelingError("engine_receipt_before_merged_must_be_committed")
-    by_id: dict[str, StageReceipt] = {stage.stage_id: stage for stage in stages}
+    by_id: dict[CanonicalStepStage, StageReceipt] = {stage.canonical_stage: stage for stage in stages}
     spans = [base.span_ns]
     last_committed = base
-    for stage_id in CANONICAL_STAGE_IDS[1:]:
-        stage = by_id.get(stage_id)
+    for stage_key in CANONICAL_STAGE_IDS[1:]:
+        stage = by_id.get(stage_key)
         if stage is not None and stage.status == "committed":
             last_committed = stage
         spans.append(last_committed.span_ns)
@@ -1595,8 +1623,11 @@ class EngineStepReceipt(_EngineStepReceiptFields):
             self.assert_stage_monotonicity()
 
     def stage_for(self, stage_id: StageId) -> LookupResult[StageReceipt]:
+        target = stage_id if isinstance(stage_id, CanonicalStepStage) else _CANONICAL_STAGE_BY_VALUE.get(stage_id)
+        if target is None:
+            return LookupResult.miss()
         for stage in self.stages:
-            if stage.stage_id == stage_id:
+            if stage.canonical_stage is target:
                 return LookupResult.hit(stage)
         return LookupResult.miss()
 
@@ -1660,6 +1691,7 @@ __all__ = (
     "CANONICAL_STAGE_DELTA_COUNT",
     "CANONICAL_STAGE_IDS",
     "COMPARISON_POLICIES",
+    "CanonicalStepStage",
     "CaseInput",
     "ComparisonPolicy",
     "EngineStepReceipt",

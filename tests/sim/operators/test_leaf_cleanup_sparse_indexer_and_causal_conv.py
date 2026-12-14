@@ -26,7 +26,7 @@ from mindie_agent.sim.ir.bindings import (
     parse_dtype_code,
 )
 from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
-from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram, ResourceWorkTerms
+from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram
 from mindie_agent.sim.ir.leaf_specs import (
     CacheCommitKernelSpec,
     CandidateMergeParams,
@@ -78,7 +78,7 @@ def _op(
     abi = ResolvedAbiCapability(impl, symbol, True, EMPTY_SLOT, launch, "caller", EMPTY_SLOT)
     return PhysicalKernelOp(
         (0, 0, 0, family), (family,), family, abi, (), (), spec, 0, EMPTY_SLOT, 0, "eager", (), (),
-        input_ports=inputs, output_ports=outputs, declared_work=ResourceWorkTerms(), logical_attrs=attrs,
+        input_ports=inputs, output_ports=outputs, logical_attrs=attrs,
     )
 
 
@@ -214,7 +214,7 @@ def test_sparse_indexer_sharded_pack_and_cache_writers_emit_physical_stages() ->
     ):
         bf16_op = _op(
             "sparse_indexer", impl, impl,
-            VectorNormKernelSpec(variant="elementwise_generic", rows=4, width=2048,
+            VectorNormKernelSpec(variant="pointwise_alu", rows=4, width=2048,
                                  input_dtype=DTypeCode.BF16, output_dtype=DTypeCode.INT32),
             launch="triton",
             inputs=(_port("indices", (4, 2048), "int32"), _port("candidate_scores", (4, 2048), "bf16")),
@@ -260,7 +260,7 @@ def test_sparse_indexer_sharded_pack_and_cache_writers_emit_physical_stages() ->
 
     bad_op = _op(
         "sparse_indexer", symbols.LightningIndexer, symbols.LightningIndexer,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=4, width=64),
+        VectorNormKernelSpec(variant="pointwise_alu", rows=4, width=64),
     )
     with pytest.raises(ValueError, match="sparse_indexer_unsupported_binding"):
         SPARSE_INDEXER_LEAF.kernel.build_program(bad_op, hw)
@@ -277,7 +277,7 @@ def test_causal_conv_vector_spec_lowers_to_physical_rolling_waves() -> None:
     fn_outputs = (_port("y", (tokens, channels), "bf16"),)
     vec_fn = _op(
         "causal_conv", symbols.CausalConv1dFn, symbols.CausalConv1dFn,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=tokens, width=channels,
+        VectorNormKernelSpec(variant="pointwise_activation", rows=tokens, width=channels,
                              input_dtype=DTypeCode.BF16, output_dtype=DTypeCode.BF16, is_sfu=True),
         inputs=fn_inputs, outputs=fn_outputs,
     )
@@ -390,7 +390,7 @@ def test_sparse_indexer_a5_pr_falls_back_to_certified_upper_capacity() -> None:
 
     pack_op = _op(
         "sparse_indexer", "_pack_sorted_candidates", "_pack_sorted_candidates",
-        VectorNormKernelSpec(variant="elementwise_generic", rows=4, width=2048,
+        VectorNormKernelSpec(variant="pointwise_alu", rows=4, width=2048,
                              input_dtype=DTypeCode.BF16, output_dtype=DTypeCode.INT32),
         launch="triton",
         inputs=(_port("indices", (4, 2048), "int32"), _port("candidate_scores", (4, 2048), "bf16")),
@@ -406,7 +406,7 @@ def test_sparse_indexer_qsa_pack_does_not_double_count_bound_output_port() -> No
     hw = resolve_hardware_env(_A5)
     op = _op(
         "sparse_indexer", "_pack_indices_kernel", "_pack_qsa_group_indices_kernel",
-        VectorNormKernelSpec(variant="elementwise_generic", rows=2, width=515,
+        VectorNormKernelSpec(variant="pointwise_alu", rows=2, width=515,
                              input_dtype=DTypeCode.INT32, output_dtype=DTypeCode.INT32),
         launch="triton",
         inputs=(_port("output", (2, 512), "int32"),),

@@ -240,6 +240,8 @@ def test_legalize_affine_edge_strided_cast_two_stage_collapse_and_fail_closed() 
     assert verdict_explicit_slice.reason == "unsupported_affine_strided_cast"
 
 
+# Eight full A3/A5 decode, MTP, and FP32-indexer compiles exceed 30s tier1 budget on ARM workers.
+@pytest.mark.case_timeout(90)
 def test_glm53_flash_a3_and_a5_kda_mla_mtp_and_indexer_weight_guards() -> None:
     a3_opts = {"layers": _LAYERS_4, "tp": 2, "ep": 2, "dp": 1, "quant": "w8a8", "kv_cache_dtype": "bf16"}
     a5_opts = {"layers": _LAYERS_4, "tp": 4, "ep": 4, "dp": 1, "quant": "w8a8_mxfp8", "kv_cache_dtype": "int8"}
@@ -398,7 +400,7 @@ def test_kimi_k31_a3_bf16_and_a5_mxfp_guards_and_vector_physics() -> None:
 
 def test_quantized_indexer_guard7_and_keypool_rollback_fp32_output() -> None:
     ds_opts = {
-        "layers": _LAYERS_4, "tp": 2, "dp": 2, "ep": 4, "quant": "w8a8",
+        "layers": _LAYERS_4, "tp": 2, "dp": 2, "ep": 4, "quant": "w8a8", "indexer_kv_dtype": "int8",
         "sp": False, "graph_capture_mode": "decode_only_graph_capture",
     }
     _, ds_bs1 = _evaluate_and_verify_vector_physics(

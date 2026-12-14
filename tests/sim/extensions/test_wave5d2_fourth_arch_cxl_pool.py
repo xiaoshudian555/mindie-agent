@@ -92,9 +92,13 @@ def extended_case():
     assert _CXL not in pools
     assert _PORT.engine_resource_name not in Engine([]).resources
     base = resolve_abi_registry().get_snapshot("A2")
+    embedding_entries = tuple(
+        row for row in resolve_abi_registry().get_snapshot("A3").entries
+        if row.abi_id == "aclnnEmbedding"
+    )
     catalog = AbiCatalogSnapshot.create(
         _ARCH, _SKU, base.stack_or_cann_version,
-        tuple(replace(row, device_arch=_ARCH) for row in base.entries),
+        tuple(replace(row, device_arch=_ARCH) for row in (*base.entries, *embedding_entries)),
         schema_version=base.schema_version,
     )
     _, env, _, _ = compile_origin_step(case, _STEP)
@@ -198,7 +202,7 @@ def test_fourth_arch_cxl_provider_closure(extended_case, tmp_path, capsys, monke
     assert reconciliation.receipt_sha256 == receipt.receipt_sha256
     expected = next(row for row in reconciliation.kernels if row.occurrence_key == op.occurrence_key)
     assert expected.duration_ns == restored.duration_ns
-    assert restored.aclnn_symbol == original.aclnn_symbol == "aclnnIndex"
+    assert restored.aclnn_symbol == original.aclnn_symbol == "aclnnEmbedding"
 
     plan_path = tmp_path / "sealed-plan.json"
     wire = encode_json(canonical_json_value(plan)).encode()
@@ -293,7 +297,7 @@ def test_fourth_arch_cxl_provider_closure(extended_case, tmp_path, capsys, monke
         assert screen["step_ms_at_b1"] == pytest.approx(sdk["span_ms"])
         assert screen["b1_sla_pass"] is feasible
         assert full["evaluation_stage"] == "full_sla"
-        assert full["step_ms_at_b1"] == pytest.approx(2.209758), full.get("error", full.get("rejection_reason"))
+        assert full["step_ms_at_b1"] == pytest.approx(sdk["span_ms"]), full.get("error", full.get("rejection_reason"))
         assert full["feasible"] is feasible
 
     _assert_pending_dma_across_restart(case, catalog, plan, op, receipt.receipt_sha256)

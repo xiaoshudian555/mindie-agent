@@ -24,6 +24,7 @@ from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.ir.bindings import (
     DTypeCode,
     DTypePeakEntry,
+    PortName,
     ResolvedAbiCapability,
     ResolvedHardwareEnv,
     ResourceKey,
@@ -41,7 +42,8 @@ from mindie_agent.sim.ir.leaf_specs import (
     PagedAttentionParams,
     RecurrentKernelSpec,
 )
-from mindie_agent.sim.ir.op_contracts import OpQuantContract
+from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract
+from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.model_catalog import load_model
@@ -140,6 +142,10 @@ def _logical(op_id: str, family: str, shape: tuple[int, ...]) -> OpSpec:
     return OpSpec(
         op_id=op_id, family=family, phase="decode", stage=0, layer=0, requests=(), dtype="bf16",
         semantic_shape=shape, local_shape=shape, padded_shape=shape, launch_shape=shape,
+        ports=OpPortContract(
+            tensor_inputs=(TensorGeometry(port=PortName("x"), dtype=Slot.of(DTypeCode.BF16), shape=Slot.of(shape)),),
+            output_shape=Slot.of(shape),
+        ),
     )
 
 

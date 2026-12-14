@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from types import MappingProxyType
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code
@@ -23,6 +23,8 @@ from mindie_agent.sim.ir.leaf_specs import (
     ContextParallelParams,
     PagedAttentionParams,
 )
+from mindie_agent.sim.ir.logical_graph import LogicalRole
+from mindie_agent.sim.ir.op_contracts import EMPTY_OP_PORT_CONTRACT, EMPTY_OP_QUANT_CONTRACT
 from mindie_agent.sim.ir.op_domain_contracts import FragmentRequestSpans, IntSpan
 from mindie_agent.sim.ir.op_execution_contracts import (
     NativeAttentionContract,
@@ -52,8 +54,11 @@ from mindie_agent.sim.prediction.operators.attention.leaf import (
     SFA_V1_ABI,
     AttentionContract,
 )
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
-from mindie_agent.sim.schema.operators import OpSpec
+
+if TYPE_CHECKING:
+    from mindie_agent.sim.schema.operators import OpSpec
 
 FIA_RECIPE = "fused_infer_attention_score"
 
@@ -245,6 +250,18 @@ def _native_attention(
     )
 
 
+def _logical_role(phase: str) -> LogicalRole:
+    match phase:
+        case "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify":
+            return phase
+        case "draft_prefill":
+            return "draft"
+        case "denoise_step":
+            return "denoise"
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
+
+
 def make_attention_op(
     contract: AttentionContract, *, op_id: str, deps: tuple[str, ...] = (), stage: int = 0,
     layer: int = 0, requests: tuple[str, ...] = (), dtype: str = "bf16",
@@ -253,7 +270,9 @@ def make_attention_op(
     return_lse = contract.return_lse
     contract = history_decode_contract(contract)
     shape = history_output_shape(contract)
-    family = "mla" if contract.abi in {C8_ABI, C8_V1_ABI, C8_CANN_OPERATOR_ABI, NOPE_ABI} else "attention"
+    family: Literal["mla", "attention"] = (
+        "mla" if contract.abi in {C8_ABI, C8_V1_ABI, C8_CANN_OPERATOR_ABI, NOPE_ABI} else "attention"
+    )
     matrix_dtype = dtype
     if contract.quant_mode == QUANT_MODE_MXFP8 or _is_gbsa_fp8_quant(contract) or (
         contract.abi in MINDIE_ABIS and contract.quant_mode == QUANT_MODE_MINDIE_FP8
@@ -262,21 +281,44 @@ def make_attention_op(
     if contract.abi == MINDIE_V3_ABI and contract.quant_mode in {QUANT_MODE_MXFP4_OCP, QUANT_MODE_MXFP4_CX}:
         matrix_dtype = "mxfp4"
     hbm_bytes, mte2_bytes, mte3_bytes, vector_ops = _minimum_contract_io(contract, dtype)
-    return OpSpec(
-        op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests,
-        family=family, phase=contract.phase, recipe=RECIPE_BY_ABI[contract.abi],
-        semantic_shape=shape, local_shape=shape, padded_shape=shape, launch_shape=shape,
-        dtype=dtype, layout=contract.kv_layout, precision_abi=EMPTY_SLOT,
+    native_attn = _native_attention(
+        contract, family=family, dtype=dtype, matrix_dtype=matrix_dtype,
+    )
+    kv_layout = op_enums.parse_tensor_layout(contract.kv_layout)
+    local_q, local_heads, _ = shape
+    ssa = LogicalGraphBuilder(
+        layer_idx=layer, role=_logical_role(contract.phase),
+        stage=stage, requests=requests,
+    )
+    q_val = ssa.input("q", (local_q, local_heads, contract.head_dim), parse_dtype_code(matrix_dtype))
+    ssa.attention(
+        q_val, kind=family, v_head_dim=contract.v_head_dim,
+        output_dtype=Slot.of(parse_dtype_code(dtype)), return_lse=return_lse,
+        kv_layout=kv_layout, attention_contract=Slot.of(native_attn),
+        name=op_id, recipe=RECIPE_BY_ABI[contract.abi],
+    )
+    (bridged,) = ssa.emit_op_spec_bridge()
+    return replace(
+        bridged,
+        deps=deps,
+        phase=contract.phase,
+        dtype=dtype,
+        layout=contract.kv_layout,
+        precision_abi=EMPTY_SLOT,
         source_boundary="call" if contract.cp_plan else "kernel",
-        flops=contract.useful_flops, matrix_flops_typed=(DTypeFlops(DTypeCode(matrix_dtype), contract.useful_flops),),
-        vector_ops=vector_ops, hbm_bytes=hbm_bytes, mte2_bytes=mte2_bytes, mte3_bytes=mte3_bytes,
+        flops=contract.useful_flops,
+        matrix_flops_typed=(DTypeFlops(DTypeCode(matrix_dtype), contract.useful_flops),),
+        vector_ops=vector_ops,
+        hbm_bytes=hbm_bytes,
+        mte2_bytes=mte2_bytes,
+        mte3_bytes=mte3_bytes,
         returns=("lse",) if return_lse else (),
+        ports=EMPTY_OP_PORT_CONTRACT,
+        quant=EMPTY_OP_QUANT_CONTRACT,
         execution=OpExecutionContract(
             attention=OpAttentionContract(
-                attention_contract=Slot.of(_native_attention(
-                    contract, family=family, dtype=dtype, matrix_dtype=matrix_dtype,
-                )),
-                kv_layout=Slot.of(op_enums.parse_tensor_layout(contract.kv_layout)),
+                attention_contract=Slot.of(native_attn),
+                kv_layout=Slot.of(kv_layout),
             ),
             lowering=OpLoweringContract(native_kind=Slot.of(SymbolName(contract.abi))),
         ),

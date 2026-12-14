@@ -18,8 +18,9 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict
 
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, NodeId
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
     MoeTransportGeometry,
@@ -40,6 +41,7 @@ from mindie_agent.sim.prediction.operators.mc2.leaf import (
     mx32_work,
 )
 from mindie_agent.sim.prediction.sharding.routing import ExplicitTokenRouting, SourceForceEplb
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.operators import OpSpec, operator_choice
@@ -56,6 +58,19 @@ if TYPE_CHECKING:
 
 _SourceRouting = ExplicitTokenRouting | SourceForceEplb | _MaskedSourceTraffic
 _DispatchQuant = Literal["none", "mx", "per_token_int8"]
+
+
+def _ssa_role(phase: str) -> LogicalRole:
+    match phase:
+        case ("prefill" | "decode" | "mixed" | "denoise"
+              | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify"):
+            return phase
+        case "draft_prefill":
+            return "draft"
+        case "denoise_step":
+            return "denoise"
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
 
 
 class _FullmeshSelection(TypedDict, total=False):
@@ -220,6 +235,15 @@ def lower_fullmesh(
         source_partitions,
         pack_quant=pack_quant, ep_rank=ep_rank,
     )
+    capacity = _fullmesh_receive_capacity(forward, ep, experts, top_k, received_assignments)
+    if capacity > 0:
+        if received_quant is not None and len(received_quant.local_shape) >= 2:
+            received_quant = _with_capacity_layout(received_quant, capacity, received_quant.local_shape[-1])
+        for suffix in (".expert_up", ".expert_act", ".expert_down.quantize", ".expert_down"):
+            member = by_id.get(prefix + suffix)
+            if member is not None and len(member.local_shape) >= 2:
+                cols = width if suffix == ".expert_down" else (member.local_shape[1] if suffix == ".expert_up" else member.local_shape[-1])
+                by_id[member.op_id] = _with_capacity_layout(member, capacity, cols)
     return _replace_protocol_ops(
         ops, by_id, pack, dispatch, combine, unpack, pack_quant,
         dispatch_op, combine_op, received_quant,
@@ -464,6 +488,21 @@ def _routing_contracts(
     return raw_contract("dispatch", send, received_assignments), raw_contract("combine", received_assignments, send)
 
 
+def _with_capacity_layout(op: OpSpec, capacity: int, cols: int) -> OpSpec:
+    layout = TensorLayoutDeclaration(shape=Slot.of((op.local_shape[0], cols)), storage_shape=Slot.of((capacity, cols)))
+    return replace(op, ports=replace(op.ports, output_layout=Slot.of(layout)))
+
+
+def _fullmesh_receive_capacity(
+    forward: Mc2RoutingDeclaration, ep: int, experts: int, top_k: int, received_assignments: float,
+) -> int:
+    rows = math.ceil(received_assignments)
+    if ep < 1 or experts < 1 or top_k < 1:
+        return rows
+    gbs = forward.global_bs.value if forward.global_bs.present and forward.global_bs.value > 0 else math.ceil(forward.source_tokens.value) * ep
+    return max(rows, gbs * min(max(1, experts // ep), top_k))
+
+
 def _native_dispatch_combine(
     pack: OpSpec, dispatch: OpSpec, combine: OpSpec, unpack: OpSpec, dtype: str,
     width: int, ep: int, selected: _FullmeshSelection, quant: _DispatchQuant,
@@ -474,10 +513,11 @@ def _native_dispatch_combine(
     dispatch_returns = tuple(name for name in dispatch.returns if name != "activation_scales")
     rows = math.ceil(received_assignments)
     dispatch_dims = (rows, width)
+    capacity = _fullmesh_receive_capacity(forward, ep, forward.experts.value_or(0), forward.top_k.value_or(0), received_assignments)
     view = dispatch.ports.native_tensor_view
     dispatch_ports = replace(
         dispatch.ports,
-        output_layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of(dispatch_dims))),
+        output_layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of(dispatch_dims), storage_shape=Slot.of((capacity, width)))),
         native_tensor_view=Slot.of(replace(view.value, dtype=Slot.of(DTypeCode(payload_dtype))))
         if view.present else EMPTY_SLOT,
     )
@@ -557,6 +597,31 @@ def _native_dispatch_combine(
     )
     final_deps = (dispatch.op_id,) + tuple(d for d in unpack.deps if d not in {pack.op_id, combine.op_id})
     bound_combine = bind(combine, backward, "MoeDistributeCombineV3", forward_phase=False)
+    combine_deps = tuple(dict.fromkeys(combine.deps + final_deps, False))
+    dtype_code = parse_dtype_code(dtype)
+    builder = LogicalGraphBuilder(
+        layer_idx=bound_combine.layer, role=_ssa_role(bound_combine.phase),
+        stage=bound_combine.stage, requests=bound_combine.requests,
+    )
+    combine_src = builder.input(
+        "x", (rows, width), dtype_code,
+        producer=NodeId(combine_deps[0]) if combine_deps else None,
+    )
+    builder.moe_transport(
+        combine_src,
+        kind="mc2_protocol",
+        axis="ep",
+        world_size=ep,
+        stage="combine",
+        output_rows=Slot.of(logical_rows),
+        capacity_rows=Slot.of(physical_rows),
+        output_dtype=Slot.of(dtype_code),
+        name=unpack.op_id,
+        recipe=RECIPE,
+        stream=bound_combine.stream,
+        capture=bound_combine.capture,
+    )
+    (bridged_combine,) = builder.emit_op_spec_bridge()
     combine_ports = replace(
         combine.ports,
         output_layout=Slot.of(
@@ -565,14 +630,28 @@ def _native_dispatch_combine(
                 storage_shape=Slot.of(combine_physical_shape),
             ),
         ),
+        tensor_inputs=combine.ports.tensor_inputs or bridged_combine.ports.tensor_inputs,
     )
     combine_op = replace(
-        bound_combine,
-        op_id=unpack.op_id, deps=tuple(dict.fromkeys(combine.deps + final_deps, False)),
-        local_shape=combine_logical_shape, semantic_shape=combine_logical_shape,
-        padded_shape=combine_physical_shape, launch_shape=combine_physical_shape,
+        bridged_combine,
+        phase=bound_combine.phase,
+        deps=combine_deps,
+        dtype=dtype,
+        source_boundary="kernel",
+        hbm_bytes=bound_combine.hbm_bytes,
+        mte2_bytes=bound_combine.mte2_bytes,
+        mte3_bytes=bound_combine.mte3_bytes,
+        link_bytes=bound_combine.link_bytes,
+        vector_ops=bound_combine.vector_ops,
+        flops=bound_combine.flops,
+        layout=bound_combine.layout,
+        returns=bound_combine.returns,
+        notes=bound_combine.notes,
+        sharding=bound_combine.sharding,
+        execution=bound_combine.execution,
         quant=replace(combine.quant, output_format=Slot.of(op_enums.parse_numeric_format(dtype))),
         ports=combine_ports,
+        provenance=bound_combine.provenance,
     )
     return dispatch_op, combine_op
 

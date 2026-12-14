@@ -1209,6 +1209,52 @@ def _resolve_domain2_moe_route(
     return resolved_fused_mc2, resolved_mso, mso_src, moe_route
 
 
+def _resolve_structural_sp_override(
+    model_spec: ModelSpec,
+    axes: Mapping[str, int],
+    *,
+    raw_eager: bool,
+    sp: bool | None,
+    enable_flashcomm1: bool | None,
+    exclude_set: frozenset[str],
+) -> bool | None:
+    """Resolve effective explicit SP flag including FlashComm1 dense/PP and standalone Gemma MoE overrides."""
+    eff_sp = enable_flashcomm1 if sp is None else sp
+    if axes["tp"] == 1 and enable_flashcomm1:
+        return False
+    if raw_eager or axes["tp"] <= 1:
+        return eff_sp
+    has_moe = any(plan.ffn == "moe" for plan in model_spec.layer_plans)
+    has_gdn = any(plan.attention == "gdn" for plan in model_spec.layer_plans)
+    if enable_flashcomm1 is True:
+        if axes["ep"] == 1 and not has_moe and axes["pp"] == 1 and has_gdn:
+            return True
+        if axes["ep"] > 1 and axes["pp"] > 1 and has_moe:
+            from mindie_agent.sim.catalog.expert_slots import flashcomm1_pipeline_supported
+            kda_hc = any(plan.attention == "kda" and plan.hc_mult > 1 for plan in model_spec.layer_plans)
+            if flashcomm1_pipeline_supported(axes["pp"], True, kda_with_hyper_connections=kda_hc):
+                return True
+    raw_norm = _json_fields(model_spec.catalog_facts).get("normalization")
+    norm_facts = _json_object(raw_norm, "normalization") if isinstance(raw_norm, dict) else {}
+    if (
+        axes["ep"] > 1
+        and axes["pp"] == 1
+        and has_moe
+        and bool(norm_facts.get("standalone_gemma_rmsnorm"))
+        and "sequence_parallel" not in exclude_set
+    ):
+        return True
+    if (
+        axes["ep"] > 1
+        and axes["pp"] == 1
+        and any(plan.residual_block_size > 0 and plan.attention == "kda" for plan in model_spec.layer_plans)
+        and not any(plan.indexer for plan in model_spec.layer_plans)
+        and "sequence_parallel" not in exclude_set
+    ):
+        return True
+    return eff_sp
+
+
 def _resolve_domain2_policy(
     *,
     sku: str,
@@ -1238,9 +1284,10 @@ def _resolve_domain2_policy(
     prof_flags = _optional_record(prof.get("tutorial_flags"), "tutorial_flags")
     arch = _arch_key(sku) if hardware_backend == "ascend" else ""
     explicit_sp_flag = (sp is not None) or (enable_flashcomm1 is not None)
-    eff_sp = enable_flashcomm1 if sp is None else sp
-    if axes["tp"] == 1 and enable_flashcomm1:
-        eff_sp = False
+    eff_sp = _resolve_structural_sp_override(
+        model_spec, axes, raw_eager=raw_eager, sp=sp,
+        enable_flashcomm1=enable_flashcomm1, exclude_set=exclude_set,
+    )
     architectural_sp = (
         raw_eager and axes["pcp"] > 1 and axes["tp"] > 1
         and any(plan.attention == "kda" for plan in model_spec.layer_plans)
@@ -1385,9 +1432,17 @@ def _apply_va_profile_lowerings(
     if va_profile.get("shipping_collective_policy"):
         runtime_meta["shipping_collective_policy"] = deepcopy(va_profile["shipping_collective_policy"])
     runtime_meta["va_recommended_mtp_proposal_tokens"] = _integer(va_profile["mtp_proposal_tokens"])
+    raw_norm = _json_fields(model_spec.catalog_facts).get("normalization")
+    norm_facts = _json_object(raw_norm, "normalization") if isinstance(raw_norm, dict) else {}
+    has_unit_offset = ("norm_weight_offset" in norm_facts and bool(norm_facts["norm_weight_offset"])) or any(
+        bool(plan.norm_unit_offset) for plan in model_spec.layer_plans
+    )
     passes: tuple[str, ...] = ()
     if needs_activation_quantization(model_spec):
-        passes = ("activation_quantization", "norm_quant")
+        passes = (
+            ("activation_quantization",) if has_unit_offset
+            else ("activation_quantization", "norm_quant")
+        )
         runtime_dict["lowering_passes"] = list(passes)
     if excluded_passes:
         passes = tuple(name for name in passes if name not in excluded_passes)
@@ -1395,10 +1450,9 @@ def _apply_va_profile_lowerings(
             runtime_dict["lowering_passes"] = list(passes)
         else:
             runtime_dict.pop("lowering_passes", None)
-    norm_facts = _json_object(_json_fields(model_spec.catalog_facts).get("normalization", {}), "normalization")
     if (
         model_spec.activation_dtype == "bf16"
-        and not norm_facts.get("norm_weight_offset", 0.0)
+        and not has_unit_offset
         and "add_rmsnorm" not in excluded_selectors
         and "residual_norm" not in excluded_passes
         and "residual_norm" not in passes
@@ -1860,6 +1914,12 @@ def _apply_stack_and_lowerings(
                     ctx_opts[option] = runtime_meta[option]
             if _stack_phase:
                 ctx_opts["phase"] = _stack_phase
+            single_spine_rec = _optional_record(runtime_meta.get("single_spine"), "single_spine")
+            contract_in = _optional_record(single_spine_rec.get("contract_inputs"), "contract_inputs")
+            req_in = _optional_record(contract_in.get("requested_options"), "requested_options")
+            stack_ver = req_in.get("stack_version") or runtime_dict.get("stack_version")
+            if isinstance(stack_ver, str) and stack_ver:
+                ctx_opts["stack_version"] = stack_ver
             runtime_parallel = dict(_mapping(runtime_dict["parallel"], "parallel"))
             mechanism_ctx = _mechanism_context(
                 model=model_spec, sku=sku, arch=_arch_key(sku), parallel=runtime_parallel,
@@ -1874,6 +1934,17 @@ def _apply_stack_and_lowerings(
             )
             if axes["pp"] != 1 and not sp_enabled:
                 exclude_optimizations = (*exclude_optimizations, "sequence_parallel")
+            if mechanism_ctx.arch == "a5" and any(plan.ffn == "moe" for plan in model_spec.layer_plans):
+                act_dt = str(model_spec.activation_dtype or "").strip().lower()
+                o_cats = {
+                    "gdn.o" if attn == "gdn" else "mla.o" if attn == "mla" else "kda.o" if attn == "kda" else "attn.o"
+                    for p in model_spec.layer_plans for attn in (str(p.attention or "").lower(),)
+                }
+                if not model_spec.quant.present or not any(
+                    str(model_spec.quant.value.for_category(cat).activation_format or "").strip().lower() not in {"", act_dt}
+                    for cat in o_cats
+                ):
+                    exclude_optimizations = (*exclude_optimizations, "tp_mc2_overlap")
             resolved_track = resolve_stack_track(
                 stack_profile, capabilities=capabilities,
                 track=canonical_track,
@@ -2139,8 +2210,13 @@ def _build_runtime_dict(
                 for i in range(pp)
             ]
     if policy_out["sp"]:
+        from mindie_agent.sim.feature_mechanisms import is_moe_only_sp_model
         _sequence_parallel_topology(model_spec, tp=tp, ep=ep, pp=pp, pcp=pcp)
-        runtime_dict["kernels"] = {"sequence_parallel": right_padded_sequence_parallel()}
+        has_moe = any(layer.ffn == "moe" for layer in model_spec.layer_plans)
+        sp_decl: _CaseRecord = dict(right_padded_sequence_parallel(enable_expert_parallel=has_moe))
+        if is_moe_only_sp_model(model_spec):
+            sp_decl["sp_scope"] = "moe_flashcomm1_only"
+        runtime_dict["kernels"] = {"sequence_parallel": sp_decl}
     return runtime_dict
 
 
@@ -2299,6 +2375,45 @@ def _stage_e_quant_class(model: ModelSpec) -> str:
     return {"bfloat16": "bf16", "float16": "fp16", "float32": "fp32"}.get(weight) or weight
 
 
+def _match_curated_mixed_w8a8(
+    model_keys: tuple[str, ...],
+    *,
+    hw_family: str,
+) -> Slot[CheckpointQuantMap]:
+    """Match a cache-free mixed static/dynamic W8A8 curated checkpoint by requested or canonical key."""
+    from mindie_agent.sim.catalog.checkpoint_reader import (
+        curated_default_rows,
+        lookup_curated_checkpoint,
+    )
+
+    hw_low = hw_family.strip().lower()
+    all_rows = curated_default_rows()
+    for key in model_keys:
+        rows = [(hw.strip().lower(), repo, opts) for m, hw, repo, _, opts in all_rows if m.strip().lower() == key]
+        seen: set[str] = set()
+        for _, repo, opts in [r for r in rows if r[0] == hw_low] + [r for r in rows if r[0] != hw_low]:
+            cands = [repo]
+            if isinstance(opts.get("w8a8_repo_id"), str) and opts["w8a8_repo_id"]:
+                cands.append(str(opts["w8a8_repo_id"]))
+            raw_alts = opts.get("alternatives")
+            if isinstance(raw_alts, (list, tuple)):
+                cands.extend(str(a) for a in raw_alts if isinstance(a, str) and a)
+            for cand in cands:
+                if cand in seen:
+                    continue
+                seen.add(cand)
+                found = lookup_curated_checkpoint(cand)
+                if not found.present:
+                    continue
+                qmap = found.value
+                if qmap.source_format != "modelslim_description" or qmap.cache_rule.kv_tag or qmap.cache_rule.index_tag:
+                    continue
+                tags = frozenset(r.raw_tag.strip().lower() for r in qmap.rules if r.raw_tag.strip().lower() not in {"", "float"})
+                if qmap.model_quant_type.strip().lower() == "w8a8_dynamic" and "w8a8" in tags and tags <= {"w8a8", "w8a8_dynamic"}:
+                    return Slot.of(qmap)
+    return Slot()
+
+
 def _prepare_composed_model(
     *,
     model: _ModelInput,
@@ -2319,6 +2434,7 @@ def _prepare_composed_model(
     has_declared_workload: bool,
     context_tokens: int = DEFAULT_CONTEXT_TOKENS_FOR_QUANT,
     role: str | None = None,
+    prefer_mtp_checkpoint: bool = False,
 ) -> tuple[ModelSpec, int, _CaseRecord | None, bool, WorkloadDomain, WorkUnitKind, RuntimeStackAdapter, CheckpointQuantMap, str]:
     """[Cohesive-Pipeline] Resolve the model, stack, and checkpoint before applying model overrides."""
     hw_family = _arch_key(sku)
@@ -2364,16 +2480,52 @@ def _prepare_composed_model(
         quant=quant_input,
         context_tokens=int(context_tokens),
     )
-
     quant_text = quant_input.strip().lower() if isinstance(quant_input, str) else ""
     quant_fields = _plain_case_object(quant_input) if isinstance(quant_input, dict) else {}
+    curated_ckpt_swapped = False
+    model_req = model_input.strip().lower() if isinstance(model_input, str) else ""
+    model_canon = str(model_spec.name or "").strip().lower()
+    if (
+        hw_family in {"a2", "a3"}
+        and quant_text in {"w8a8_dynamic", "w8a8c8"}
+        and (checkpoint_map.provenance.origin == "explicit_synthetic_preset" or (model_req and model_req != model_canon))
+    ):
+        matched_mixed = _match_curated_mixed_w8a8(
+            tuple(dict.fromkeys(k for k in (model_req, model_canon) if k)), hw_family=hw_family,
+        )
+        if matched_mixed.present:
+            from mindie_agent.sim.catalog.checkpoint_reader import quant_spec_from_checkpoint_map
+
+            mixed_map = matched_mixed.value
+            if checkpoint_map.cache_rule.kv_tag or checkpoint_map.cache_rule.index_tag:
+                mixed_map = replace(mixed_map, cache_rule=checkpoint_map.cache_rule)
+            checkpoint_map = mixed_map
+            ckpt_qspec = quant_spec_from_checkpoint_map(checkpoint_map)
+            curated_ckpt_swapped = True
+    if (
+        prefer_mtp_checkpoint and quant_text
+        and checkpoint_map.provenance.origin == "verified_checkpoint_descriptor"
+        and not checkpoint_map.provenance.checkpoint_id.endswith("-mtp")
+    ):
+        from mindie_agent.sim.catalog.checkpoint_reader import (
+            lookup_curated_checkpoint,
+            quant_spec_from_checkpoint_map,
+        )
+
+        mtp_match = lookup_curated_checkpoint(f"{checkpoint_map.provenance.checkpoint_id}-mtp")
+        if (mtp_match.present and mtp_match.value.model_quant_type == checkpoint_map.model_quant_type
+                and not mtp_match.value.cache_rule.kv_tag):
+            checkpoint_map = mtp_match.value
+            ckpt_qspec = quant_spec_from_checkpoint_map(checkpoint_map)
+            curated_ckpt_swapped = True
+
     is_auto_va = quant_text in {"auto_va", "auto"}
     explicit_quant = quant is not None and not is_auto_va
     spec_meta = _json_fields(model_spec.metadata)
     checkpoint_quant_declared = bool(spec_meta.get("checkpoint_quant_declared"))
     va_profile: _CaseRecord | None = None
-    eff_quant: _QuantOverride | None = quant_input
-    used_curated_ckpt = False
+    eff_quant: _QuantOverride | None = ckpt_qspec if curated_ckpt_swapped else quant_input
+    used_curated_ckpt = curated_ckpt_swapped
     if is_auto_va:
         eff_quant = ckpt_qspec if ckpt_qspec is not None else (target_proj or None)
         used_curated_ckpt = ckpt_qspec is not None
@@ -2399,6 +2551,18 @@ def _prepare_composed_model(
             quant=Slot.of(_replace_q(model_spec.quant.value, index_dtype="bf16", index_scale_dtype="none")),
         )
     quant_override = normalize_json_object(eff_quant) if isinstance(eff_quant, Mapping) else eff_quant
+    if isinstance(quant_override, dict):
+        raw_excl = quant_override.get("exclusions")
+        excl_items = [str(item) for item in raw_excl] if isinstance(raw_excl, list) else []
+        excl_set = set(excl_items)
+        exp_fmt = str(quant_override.get("expert_weight_format") or "").strip().lower()
+        if {"gdn", "attention", "mla", "gqa"} <= excl_set and exp_fmt in {"int4", "w4a8"}:
+            extra_excl = [
+                key for key in ("attn", "indexer", "shared_expert", "engram", "ple", "dense_mlp")
+                if key not in excl_set
+            ]
+            if extra_excl:
+                quant_override = {**quant_override, "exclusions": [*excl_items, *extra_excl]}
     model_spec = _apply_quant_override(model_spec, quant_override, machine_input)
     if target_proj in {"w4a8", "w4a8_dynamic"}:
         # The stack's W4A8 projection quantizes routed experts to INT4 and
@@ -2646,6 +2810,12 @@ def _compose_explicit_case(
         raise ModelingError("raw_eager_conflicts_with_explicit_fusion")
     production = ascend_backend and va_recommended is not False and not raw_eager
 
+    raw_spec_method = mtp_options["spec_method"]
+    spec_method_norm = _present_value(normalize_speculative_method("" if raw_spec_method is None else raw_spec_method))
+    prefer_mtp_checkpoint = bool(
+        (spec_method_norm == "mtp" or (spec_method_norm is None and bool(mtp_options["mtp_proposal_tokens"])))
+        and (mtp_options["mtp_proposal_tokens"] is None or int(mtp_options["mtp_proposal_tokens"]) > 0)
+    )
     (
         model_spec, model_limit, va_profile, v41_structural,
         workload_domain, work_unit_kind, adapter, checkpoint_map, target_proj,
@@ -2655,7 +2825,7 @@ def _compose_explicit_case(
         context_tokens=int(scenario_options.get("prompt_tokens") or DEFAULT_CONTEXT_TOKENS_FOR_QUANT),
         has_declared_workload=scenario_options["prompt_tokens"] is not None
         and scenario_options["output_tokens"] is not None,
-        role=norm_role, **model_options,
+        role=norm_role, prefer_mtp_checkpoint=prefer_mtp_checkpoint, **model_options,
     )
     validate_expert_partition(model_spec, resolved_axes["ep"])
     stack_id = adapter.capabilities().stack_id
@@ -2668,8 +2838,6 @@ def _compose_explicit_case(
         production = False
     if workload_domain == "diffusion":
         production = False
-    raw_spec_method = mtp_options["spec_method"]
-    spec_method_norm = _present_value(normalize_speculative_method("" if raw_spec_method is None else raw_spec_method))
     mtp_tokens, mtp_source = _resolve_mtp_policy(
         raw_eager=raw_eager, production=production, va_profile=va_profile,
         model_spec=model_spec, model_limit=model_limit,

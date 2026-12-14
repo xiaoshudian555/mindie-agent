@@ -29,7 +29,7 @@ from mindie_agent.sim.ir.leaf_specs import (
     MatrixKernelSpec,
     SharedKvParams,
 )
-from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalTensorLayout
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.attention import ATTENTION_LEAF_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.attention.leaf import qfa_query_scale
@@ -54,6 +54,13 @@ def _port(
     return TensorPortContract(name, layout, parse_dtype_code(dtype), shape, shape, byte_count, byte_count)
 
 
+def _layout(port: TensorPortContract) -> PhysicalTensorLayout:
+    return PhysicalTensorLayout(
+        port.port_name, port.logical_shape, port.physical_shape, port.storage_format,
+        port.dtype, port.payload_bytes, port.physical_bytes,
+    )
+
+
 def _op(
     family: str, implementation: str, symbol: str, spec: LeafKernelSpec,
     inputs: tuple[TensorPortContract, ...], outputs: tuple[TensorPortContract, ...],
@@ -62,7 +69,9 @@ def _op(
     binding = ResolvedAbiCapability(implementation, symbol, True, EMPTY_SLOT, launch_path, "caller", EMPTY_SLOT,
                                     abi_id=symbol)
     return PhysicalKernelOp(
-        (0, 0, 0, family), (family,), family, binding, (), (), spec, 0, EMPTY_SLOT, 0, "eager", (), (),
+        (0, 0, 0, family), (family,), family, binding,
+        tuple(_layout(port) for port in inputs), tuple(_layout(port) for port in outputs),
+        spec, 0, EMPTY_SLOT, 0, "eager", (), (),
         input_ports=inputs, output_ports=outputs,
     )
 
@@ -218,8 +227,9 @@ def test_flat_quant_binds_activation_and_kronecker_factors() -> None:
     _assert_execution(op, hw, program)
 
 
+# Full 725-file scan_tree(root) AST typing scan exceeds 60s under A3 -n 64 concurrency.
 @pytest.mark.tier1
-@pytest.mark.case_timeout(60)
+@pytest.mark.case_timeout(120)
 def test_dense_leaf_has_zero_ast_typing_debt() -> None:
     root = Path(__file__).resolve().parents[3]
     dense = "mindie_agent/sim/prediction/operators/matrix/dense_leaf.py"

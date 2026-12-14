@@ -21,12 +21,13 @@ from mindie_agent.sim.prediction.operators.moe_transport.leaf import project_nat
 from mindie_agent.sim.prediction.values.typed import LoweringValue, typed_value
 from mindie_agent.sim.schema.abi import OperandPortSig
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.scenario import resolve_layer_geometry
 
 from .mc2_fullmesh_calls import lower_fullmesh
 from .mc2_v2_calls import lower_v2
 from .moe_communication import ARCH22_PROTOCOL, FUSED_MC2
-from .moe_fusion import _FUSED_MC2_MODE_DISPATCH, try_lower_fused_frame
+from .moe_fusion import _FUSED_MC2_MODE_DISPATCH, FUSED_MC2_ROUTED_MODE, try_lower_fused_frame
 
 if TYPE_CHECKING:
     from mindie_agent.sim.schema.abi import AbiQueryKey
@@ -96,6 +97,27 @@ def bind_mc2_call(
     return query, side_inputs, ()
 
 
+_NON_FUSED_MOE_MODES = frozenset({"alltoall", "allgather", "always_mc2"})
+
+
+def _resolved_fused_mc2_level(
+    selected: _NativeSelection, runtime: Software, *, tokens: int, top_k: int, received_assignments: float,
+) -> int | float | str | None:
+    if selected.get("selected_method") == FUSED_MC2:
+        return selected.get("fused_mc2_level") or _FUSED_MC2_MODE_DISPATCH
+    if (selected.get("selected_method") or selected.get("fused_mc2_level") is not None
+            or received_assignments < tokens * top_k):
+        return None
+    mode = str(declared_field(runtime.metadata, "moe_comm_mode").value_or("") or "").strip().lower()
+    if mode in _NON_FUSED_MOE_MODES:
+        return None
+    route = declared_field(runtime.metadata, "moe_route")
+    effective = route.value.get("effective_enable_fused_mc2") if route.present and isinstance(route.value, Mapping) else None
+    if isinstance(effective, int) and not isinstance(effective, bool) and effective >= FUSED_MC2_ROUTED_MODE:
+        return effective
+    return None
+
+
 def lower_native_moe(
     ops: list[OpSpec], *, selected: _NativeSelection, runtime: Software, prefix: str,
     tokens: int, top_k: int, width: int, experts: int, ep: int, source_partitions: int,
@@ -106,7 +128,10 @@ def lower_native_moe(
     """Preserve the graph's source-selected fused or separate native calls."""
     arch22 = selected["kind"] == ARCH22_PROTOCOL
     by_id = {op.op_id: op for op in ops}
-    if selected.get("selected_method") == FUSED_MC2 and received_assignments:
+    fused_level = _resolved_fused_mc2_level(
+        selected, runtime, tokens=tokens, top_k=top_k, received_assignments=received_assignments,
+    )
+    if fused_level is not None and received_assignments:
         redundant = runtime.parallel.redundant_experts_per_rank
         pack, dispatch, combine, unpack = (
             by_id.get(prefix + ".pack"), by_id.get(prefix + ".dispatch"),
@@ -115,7 +140,7 @@ def lower_native_moe(
         if (not redundant and pack is not None and dispatch is not None
                 and combine is not None and unpack is not None):
             fused = try_lower_fused_frame(
-                ops, by_id, {"fused_mc2_level": selected.get("fused_mc2_level") or _FUSED_MC2_MODE_DISPATCH},
+                ops, by_id, {"fused_mc2_level": fused_level},
                 runtime, prefix, tokens, width, top_k, received_assignments,
                 ep, dtype, pack, dispatch, combine, unpack, by_id.get(prefix + ".pack.quantize"),
                 allow_int8_arch22=arch22, experts=experts,

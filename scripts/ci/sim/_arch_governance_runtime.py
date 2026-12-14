@@ -2050,13 +2050,12 @@ def _resolve_probe_abi(environment: ResolvedStepEnvironment, node, layout):
 
 
 def _probe_occurrence(op, spec, abi) -> PhysicalKernelOp:
-    from mindie_agent.sim.hub.lowering import _declared_work
     from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
     from mindie_agent.sim.ir.total_values import Slot
 
     return PhysicalKernelOp(
         (0, op.stage, 0, op.op_id), (op.op_id,), op.family, abi, (), (), spec,
-        0, Slot.empty(), 0, "eager", (), (), declared_work=_declared_work(op),
+        0, Slot.empty(), 0, "eager", (), (),
     )
 
 
@@ -2109,7 +2108,7 @@ def _verify_live_dispatch(registry: DefaultLeafFamilyRegistry) -> list[Violation
         if recipe_id == GDN_RECURRENT_RECIPE and (
             spec.kind != "recurrent" or spec.variant != "gdn_decode"
             or not (spec.fused_qk_l2norm_ops and spec.fused_gdn_gate_ops)
-            or program.total_work.total_aiv_ops < op.declared_work.total_aiv_ops
+            or program.total_work.total_aiv_ops < spec.gdn_decode_work()
         ):
             violations.append(Violation(
                 "AG006", _SPINE_PATH, 1, "AG006:dispatch:gdn_decode_fusion",

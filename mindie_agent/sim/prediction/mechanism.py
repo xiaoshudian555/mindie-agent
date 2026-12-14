@@ -196,11 +196,6 @@ class PlannedRecipe:
     kernels: Callable[[OpSpec], tuple[OpSpec, ...]] | None = None
     traffic_rewrite_capable: bool = False
 
-    @staticmethod
-    def declared_work(op: OpSpec) -> Work:
-        """Capture canonical typed work from ``op`` before ``prepare()`` mutates work fields."""
-        return Work.from_op(op)
-
     def lower(self, context: RecipeContext) -> Program:
         raise ModelingError("planned_recipe_requires_preparation")
 
@@ -213,9 +208,3 @@ class PlannedRecipe:
                 execution, lowering=replace(execution.lowering, program_execution=plan.program_execution),
             ))
         return prepared, plan
-
-    def prepare_with_declared_work(self, op: OpSpec, geometry: Geometry) -> tuple[Work, OpSpec, OperatorPlan]:
-        """Capture canonical pre-``prepare()`` typed work alongside ``(prepared, plan)``."""
-        floor = Work.from_op(op)
-        prepared, plan = self.prepare(op, geometry)
-        return floor, prepared, plan

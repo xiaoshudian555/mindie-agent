@@ -419,7 +419,7 @@ def test_typed_collective_uses_directed_transport_cut(pipeline):
 
     def lower(op, hw):
         leaf = _VectorLeaf().build_program(op, hw)
-        work = ResourceWorkTerms(hccl_bytes=op.declared_work.hccl_bytes)
+        work = ResourceWorkTerms(hccl_bytes=transport.link_bytes)
         leaf = replace(leaf, total_work=work, stages=(LeafStageSpec("link", work),))
         return lower_leaf_program(leaf, hw)
 

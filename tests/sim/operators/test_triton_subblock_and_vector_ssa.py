@@ -32,7 +32,7 @@ from mindie_agent.sim.ir.bindings import (
 )
 from mindie_agent.sim.ir.domain_types import SealedStackState
 from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
-from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram, ResourceWorkTerms
+from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram
 from mindie_agent.sim.ir.leaf_specs import (
     AttentionKernelSpec,
     MoeRoutingKernelSpec,
@@ -112,7 +112,6 @@ def _vector_op(
         inputs, outputs, spec, 0, EMPTY_SLOT, 0, "eager", (), (),
         input_ports=tuple(_port(item) for item in inputs),
         output_ports=tuple(_port(item) for item in outputs),
-        declared_work=ResourceWorkTerms(),
     )
 
 
@@ -285,7 +284,7 @@ def test_vector_leaf_evaluates_small_aclnn_ops_via_ssa_without_declared_work(hw_
     # Add: binary ALU via VectorSemantics SSA with zero declared_work.
     add_op = _vector_op(
         symbols.Add, symbols.Add,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=4, width=2048),
+        VectorNormKernelSpec(variant="pointwise_alu", rows=4, width=2048),
         inputs=(x, y), outputs=(out,),
     )
     add_prog = leaf.build_program(add_op, hw_a5)
@@ -297,7 +296,7 @@ def test_vector_leaf_evaluates_small_aclnn_ops_via_ssa_without_declared_work(hw_
     scale = _tensor("scale", (4, 1), DTypeCode.BF16)
     mul_op = _vector_op(
         symbols.Mul, symbols.Mul,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=4, width=2048),
+        VectorNormKernelSpec(variant="pointwise_alu", rows=4, width=2048),
         inputs=(x, scale), outputs=(out,),
     )
     mul_prog = leaf.build_program(mul_op, hw_a5)
@@ -308,7 +307,7 @@ def test_vector_leaf_evaluates_small_aclnn_ops_via_ssa_without_declared_work(hw_
     # Sigmoid: unary SFU via VectorSemantics SSA (slower P08 SFU service rate than P07 ALU).
     sig_op = _vector_op(
         symbols.Sigmoid, symbols.Sigmoid,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=4, width=2048),
+        VectorNormKernelSpec(variant="pointwise_activation", rows=4, width=2048),
         inputs=(x,), outputs=(out,),
     )
     sig_prog = leaf.build_program(sig_op, hw_a5)
@@ -333,7 +332,7 @@ def test_vector_leaf_evaluates_small_aclnn_ops_via_ssa_without_declared_work(hw_
     # Fill / InplaceZero: write-only (zero HBM reads).
     fill_op = _vector_op(
         symbols.InplaceZero, symbols.InplaceZero,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=4, width=2048),
+        VectorNormKernelSpec(variant="tensor_fill", rows=4, width=2048),
         inputs=(), outputs=(out,),
     )
     fill_prog = leaf.build_program(fill_op, hw_a5)
@@ -356,7 +355,7 @@ def test_vector_leaf_evaluates_small_aclnn_ops_via_ssa_without_declared_work(hw_
     # Copy / Slice: lowers cleanly onto coupled AffineTransfer without declared_work.
     copy_op = _vector_op(
         symbols.InplaceCopy, symbols.InplaceCopy,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=4, width=2048),
+        VectorNormKernelSpec(variant="tensor_move", rows=4, width=2048),
         inputs=(x,), outputs=(out,),
     )
     copy_prog = leaf.build_program(copy_op, hw_a5)
@@ -450,7 +449,7 @@ def test_vector_small_aclnn_slices_fused_inputs_and_preserves_broadcasts(hw_a5: 
     beta_out = _tensor("output", (244, 64), DTypeCode.FP32)
     sig_op = _vector_op(
         symbols.Sigmoid, symbols.Sigmoid,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=244, width=64, output_dtype=DTypeCode.FP32),
+        VectorNormKernelSpec(variant="pointwise_activation", rows=244, width=64, output_dtype=DTypeCode.FP32),
         family="sigmoid", inputs=(fused_qkvzba,), outputs=(beta_out,),
     )
     sig_prog = leaf.build_program(sig_op, hw_a5)
@@ -465,7 +464,7 @@ def test_vector_small_aclnn_slices_fused_inputs_and_preserves_broadcasts(hw_a5: 
     mul_out = _tensor("out", (1, 21504), DTypeCode.BF16)
     mul_op = _vector_op(
         symbols.Mul, symbols.Mul,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=1, width=21504),
+        VectorNormKernelSpec(variant="pointwise_alu", rows=1, width=21504),
         family="elementwise", inputs=(exact_half, fused_gate_up), outputs=(mul_out,),
     )
     mul_prog = leaf.build_program(mul_op, hw_a5)
@@ -478,7 +477,7 @@ def test_vector_small_aclnn_slices_fused_inputs_and_preserves_broadcasts(hw_a5: 
     bcast_out = _tensor("y", (4, 2048), DTypeCode.BF16)
     bcast_op = _vector_op(
         symbols.Mul, symbols.Mul,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=4, width=2048),
+        VectorNormKernelSpec(variant="pointwise_alu", rows=4, width=2048),
         family="elementwise", inputs=(full_in, bcast_in), outputs=(bcast_out,),
     )
     bcast_prog = leaf.build_program(bcast_op, hw_a5)
@@ -517,7 +516,7 @@ def test_vector_gather_dtype_mismatch_and_one_port_index_select(hw_a5: ResolvedH
     selected = _tensor("output", (1, 4096), DTypeCode.BF16)
     select_op = _vector_op(
         symbols.IndexSelect, symbols.IndexSelect,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=1, width=4096),
+        VectorNormKernelSpec(variant="tensor_select", rows=1, width=4096),
         family="tensor_select", inputs=(hidden_table,), outputs=(selected,),
     )
     select_prog = leaf.build_program(select_op, hw_a5)
@@ -536,7 +535,7 @@ def test_vector_two_port_inplace_copy_and_cat_pure_moves(hw_a5: ResolvedHardware
     out = _tensor("out", (64, 48, 128), DTypeCode.BF16)
     copy_op = _vector_op(
         symbols.InplaceCopy, symbols.InplaceCopy,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=3072, width=128),
+        VectorNormKernelSpec(variant="tensor_move", rows=3072, width=128),
         family="tensor_copy", inputs=(dst_inplace, src), outputs=(out,),
     )
     copy_prog = leaf.build_program(copy_op, hw_a5)
@@ -551,7 +550,7 @@ def test_vector_two_port_inplace_copy_and_cat_pure_moves(hw_a5: ResolvedHardware
     cat_out = _tensor("qkv", (655360,), DTypeCode.BF16)
     cat_op = _vector_op(
         symbols.Cat, symbols.Cat,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=1, width=655360),
+        VectorNormKernelSpec(variant="tensor_move", rows=1, width=655360),
         family="tensor_copy", inputs=(q_part, k_part, v_part), outputs=(cat_out,),
     )
     cat_prog = leaf.build_program(cat_op, hw_a5)
@@ -566,7 +565,7 @@ def test_vector_two_port_inplace_copy_and_cat_pure_moves(hw_a5: ResolvedHardware
     pack_op = _vector_op(
         symbols.Cat, symbols.Cat,
         VectorNormKernelSpec(
-            variant="elementwise_generic", rows=1, width=528,
+            variant="tensor_move", rows=1, width=528,
             input_dtype=DTypeCode.INT8, output_dtype=DTypeCode.INT8,
         ),
         family="tensor_materialization", inputs=(kv_x, kv_z), outputs=(kv_out,),

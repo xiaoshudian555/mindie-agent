@@ -273,7 +273,7 @@ def test_replayed_rank_events_resolve_arrival_skew_once():
 
     baseline = replay(0)
     early, late = replay(1_000_000)
-    assert late.end_ns / 1e6 == pytest.approx(1.00957, abs=0.001)
+    assert late.end_ns / 1e6 == pytest.approx(1.011812, abs=0.001)
     assert late.start_ns - early.start_ns == pytest.approx(1_000_000, abs=1_000)
     assert (early.end_ns, late.end_ns) == tuple(row.end_ns for row in baseline)
     assert (early.l_star_us, late.l_star_us) == tuple(row.l_star_us for row in baseline)

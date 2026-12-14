@@ -15,8 +15,9 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import PortName, parse_dtype_code
+from mindie_agent.sim.ir.bindings import parse_dtype_code
 from mindie_agent.sim.ir.domain_types import SymbolName
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import (
     AttentionTrafficPlan,
     RequestShapeRecord,
@@ -28,6 +29,7 @@ from mindie_agent.sim.ir.op_domain_contracts import (
     TensorGeometry,
 )
 from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.common import ModelingError
 
 if TYPE_CHECKING:
@@ -46,6 +48,18 @@ if TYPE_CHECKING:
         def options(self) -> Mapping[str, JsonValue]: ...
 
 IMPLEMENTATION = "ascend_sparse_flash_attention_arch22"
+
+
+def _logical_role(phase: str) -> LogicalRole:
+    match phase:
+        case "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify":
+            return phase
+        case "draft_prefill":
+            return "draft"
+        case "denoise_step":
+            return "denoise"
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
 
 
 def lower_op(
@@ -152,6 +166,7 @@ def batch_analytic_ops(
         attention_batch=Slot.of(len(sequences)),
         logical_pairs=Slot.of(sum(attn.logical_pairs.value_or(0.0) for attn in attentions)),
         kv_sweeps=Slot.of(sum(attn.kv_sweeps.value_or(0) for attn in attentions)),
+        sequences_include_query=Slot.of(False),
     )
     if attention.attention_tensor_view.present:
         tensor = attention.attention_tensor_view.value
@@ -176,28 +191,55 @@ def batch_analytic_ops(
             output_bytes=Slot.of(sum(plan.output_bytes.value_or(0.0) for plan in plans)),
             score_flops=Slot.of(sum(plan.score_flops.value_or(0.0) for plan in plans)),
         )))
-    shape = (
-        len(sequences), total_queries, max(seq.query + seq.context for seq in sequences), heads, qk_width, value_width,
-    )
+    max_kv = max(seq.query + seq.context for seq in sequences)
     has_view_output = (
         attention.attention_tensor_view.present
         and attention.attention_tensor_view.value.output.present
         and attention.attention_tensor_view.value.output.value.shape.present
     )
+    out_dtype = parse_dtype_code(first_op.dtype)
+    q_dtype = first_op.quant.query_dtype.value_or(out_dtype)
+    kv_dtype = first_op.quant.kv_cache_dtype.value_or(out_dtype)
+    reqs = tuple(view.request_id for view in views)
+    deps = tuple({dep: None for op in members for dep in op.deps})
+    ssa = LogicalGraphBuilder(
+        layer_idx=first_op.layer, role=_logical_role(first_op.phase),
+        stage=first_op.stage, requests=reqs,
+    )
+    q_val = ssa.input("q", (total_queries, heads, qk_width), q_dtype)
+    k_val = ssa.input("k", (max_kv, 1, qk_width), kv_dtype)
+    v_val = ssa.input("v", (max_kv, 1, value_width), kv_dtype)
+    ssa.attention(
+        q_val, k_val, v_val, kind="attention", v_head_dim=value_width,
+        output_dtype=Slot.of(out_dtype), return_lse=("lse" in first_op.returns),
+        global_kv_rows=Slot.of(max_kv),
+        name=prefix + ".latent_attention_batch", recipe="latent_attention_batch",
+    )
+    (bridged,) = ssa.emit_op_spec_bridge()
     batched_outputs = (
         tuple(_batch_tensor(Slot.of(item), total_queries).value for item in first_op.ports.tensor_outputs)
         if first_op.ports.tensor_outputs
-        else (() if has_view_output else (TensorGeometry(
-            PortName("output"),
-            Slot.of(parse_dtype_code(first_op.dtype)),
-            Slot.of((total_queries, heads, value_width)),
-        ),))
+        else (
+            (attention.attention_tensor_view.value.output.value,)
+            if has_view_output
+            else bridged.ports.tensor_outputs
+        )
     )
     batched = replace(
-        first_op, op_id=prefix + ".latent_attention_batch", recipe="latent_attention_batch",
-        requests=tuple(view.request_id for view in views),
-        deps=tuple({dep: None for op in members for dep in op.deps}),
-        semantic_shape=shape, local_shape=shape, padded_shape=shape, launch_shape=shape,
+        bridged,
+        phase=first_op.phase,
+        deps=deps,
+        dtype=first_op.dtype,
+        layout=first_op.layout,
+        returns=first_op.returns,
+        stream=first_op.stream,
+        source_boundary=first_op.source_boundary,
+        precision_abi=first_op.precision_abi,
+        semantics=first_op.semantics,
+        capture=first_op.capture,
+        provenance=first_op.provenance,
+        quant=first_op.quant,
+        sharding=first_op.sharding,
         flops=sum(op.flops for op in members), vector_ops=sum(op.vector_ops for op in members),
         hbm_bytes=sum(op.hbm_bytes for op in members),
         mte2_bytes=sum(op.mte2_bytes for op in members), mte3_bytes=sum(op.mte3_bytes for op in members),
@@ -208,6 +250,7 @@ def batch_analytic_ops(
         ports=replace(
             first_op.ports,
             tensor_outputs=batched_outputs,
+            output_layout=bridged.ports.output_layout,
             request_shapes=tuple(
                 RequestShapeRecord(view.request_id, (view.q_len, view.context)) for view in views
             ),

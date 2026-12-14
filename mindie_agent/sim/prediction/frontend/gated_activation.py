@@ -733,6 +733,7 @@ def expand_a5_clipped_swiglu_chain(ops: Iterable[OpSpec]) -> tuple[OpSpec, ...]:
         if (op.family != "swiglu" or op.plan_required or op.source_boundary
                 or op.execution.moe.ffn_category.text_or("") not in {"dense", "dense_mlp", "mlp", "ffn", "shared_expert"}
                 or op.execution.pointwise.clipped_swiglu_stage.present
+                or op.execution.pointwise.activation.text_or("") == STEP5_SWIGLU_KIND
                 or any(dep.startswith(f"{op.op_id}.") for dep in op.deps)
                 or not isinstance(semantics, NormPointwiseSemantics)
                 or semantics.activation.kind != "clipped_swiglu"

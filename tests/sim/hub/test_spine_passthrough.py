@@ -11,6 +11,7 @@
 """Regression coverage for canonical environment bindings and SLA sizing."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -18,11 +19,34 @@ from mindie_agent import sim
 from mindie_agent.contracts.calibration_custody import canonical_bundle_sha256
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.compose import compose_case
+from mindie_agent.sim.hub.lowering import (
+    compile_logical_program,
+    logical_nodes,
+    logical_program_nodes,
+)
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.ir.bindings import CacheDtypeBinding, DTypeCode, NodeId, PortName
+from mindie_agent.sim.ir.conservation import (
+    PublishedExitObligation,
+    StepBoundary,
+    VerifiedLogicalProgram,
+    derive_source_obligation_ledger,
+)
+from mindie_agent.sim.ir.domain_types import SymbolName
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
+from mindie_agent.sim.ir.op_contracts import KvPortGeometry, OpPortContract
+from mindie_agent.sim.ir.op_execution_contracts import (
+    OpAttentionContract,
+    OpExecutionContract,
+    OpLoweringContract,
+    OpPointwiseContract,
+)
+from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.public.sdk import evaluate_step
 from mindie_agent.sim.schema.json_wire import plain_json_object
+from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.step import StepRequest
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -93,3 +117,105 @@ def test_top_level_sla_sizing_uses_canonical_step_evaluation() -> None:
     assert scenario["scenario_id"] == "baseline"
     assert scenario["b_feasible"] == 1
     assert scenario["step_ms_feasible"] == pytest.approx(step.span_ms)
+
+
+def test_native_ssa_admit_and_compile_logical_program_without_opspec() -> None:
+    case = parse_case(compose_case("qwen3-32b", "a3", admission_mode=_PROBE, tp=1, layers=1))
+    spine = CanonicalOriginSpine(case)
+    request = StepRequest(admission_mode=_PROBE, phase="decode", tokens=1, context=16, sequences=1, scope="subgraph")
+    environment = spine.resolve_environment(request)
+    hidden = case.model.hidden_size
+    row_bytes = hidden * 2
+    tensor_a = TensorSpec("x1", (1, hidden), DTypeCode.BF16, row_bytes)
+    tensor_b = TensorSpec("x2", (1, hidden), DTypeCode.BF16, row_bytes)
+    added = TensorSpec("output", (1, hidden), DTypeCode.BF16, row_bytes)
+    normed = TensorSpec("output", (1, hidden), DTypeCode.BF16, row_bytes)
+    add_node = LogicalOpNode(
+        "s0.l0.native_add", "add", 0, "decode", (tensor_a, tensor_b), (added,),
+        (), (), "add",
+    )
+    norm_node = LogicalOpNode(
+        "s0.l0.native_norm", "rmsnorm", 0, "decode", (added,), (normed,),
+        ("s0.l0.native_add",), (), "rmsnorm",
+        input_producers=((0, "s0.l0.native_add", "output"),),
+        is_component_exit=True,
+    )
+    exit_obligation = PublishedExitObligation(
+        NodeId("replica0.native_norm.exit"), PortName("output"), DTypeCode.BF16, (1, hidden),
+    )
+    ledger = replace(
+        derive_source_obligation_ledger(
+            case.model.name, StepBoundary("decode", 1, 16, 1, "subgraph"), (),
+        ),
+        published_exits=(exit_obligation,),
+    )
+    program = spine.admit_logical_nodes(
+        request, ((0, (add_node, norm_node)),), environment=environment, ledger=Slot.of(ledger),
+        published_outputs=(((0, "s0.l0.native_norm"), "output", "replica0.native_norm.exit", "output", (1, hidden)),),
+    )
+    assert isinstance(program, VerifiedLogicalProgram)
+    assert tuple(node.op_id for node in program.graph.nodes_by_rank[0][1]) == (
+        "s0.l0.native_add", "s0.l0.native_norm",
+    )
+    plan = spine.compile_logical_program(program, environment=environment, request=request)
+    assert plan.logical_graph_sha256 == program.graph.logical_graph_sha256
+    plan.validate_executable_abis()
+    assert plan.verify_work_conservation().value.is_clean
+    evaluated = spine.evaluate(plan)
+    assert evaluated.summary.step_span_ns > 0
+    assert callable(compile_logical_program)
+    assert logical_program_nodes(((0, (add_node, norm_node)),)) == ((0, (add_node, norm_node)),)
+
+
+def test_logical_nodes_derive_closed_enums_and_project_thirteen_ssa_fields() -> None:
+    cache = CacheDtypeBinding(
+        DTypeCode.BF16, EMPTY_SLOT, Slot.of(DTypeCode.BF16), DTypeCode.FP32, DTypeCode.BF16, False, "PA_BSND", "none",
+    )
+    member = OpSpec(
+        op_id="s0.l0.member_add", family="add", phase="decode", stage=0, layer=0,
+        requests=("req0",), semantic_shape=(1, 16), local_shape=(1, 16), padded_shape=(1, 16), launch_shape=(1, 16),
+        deps=(), dtype="bf16", stream="aux", source_boundary="kernel",
+    )
+    kv_key = OpSpec(
+        op_id="s0.l0.cache_key", family="cache_store", phase="decode", stage=0, layer=0,
+        requests=("req0",), semantic_shape=(1, 16), local_shape=(1, 16), padded_shape=(1, 16), launch_shape=(1, 16),
+        deps=(), dtype="bf16", stream="main", source_boundary="call",
+        ports=OpPortContract(kv_ports=(KvPortGeometry(PortName("key"), 1, 16, DTypeCode.BF16),)),
+        execution=OpExecutionContract(attention=OpAttentionContract(cache_kind=Slot.of("gqa"))),
+        contraction_members=(member,),
+        speculative_role=Slot.of("target_step"),
+        kv_pointwise_kind=Slot.of("cast_int8"),
+    )
+    kv_ready = OpSpec(
+        op_id="s0.l0.kv_cache_ready", family="barrier", phase="decode", stage=0, layer=0,
+        requests=("req0",), semantic_shape=(1,), local_shape=(1,), padded_shape=(1,), launch_shape=(1,),
+        deps=("s0.l0.cache_key",), dtype="bf16",
+    )
+    conv_pool = OpSpec(
+        op_id="s0.l0.pool_conv", family="elementwise", phase="decode", stage=0, layer=0,
+        requests=("req0",), semantic_shape=(1, 16), local_shape=(1, 16), padded_shape=(1, 16), launch_shape=(1, 16),
+        deps=(), dtype="bf16",
+        execution=OpExecutionContract(
+            lowering=OpLoweringContract(kernel=Slot.of(SymbolName("_pool_kernel"))),
+            pointwise=OpPointwiseContract(norm_type=Slot.of("rmsnorm"), gate_present=Slot.of(True)),
+            kernels=Slot.of(KernelExecutionDeclarations()),
+        ),
+    )
+    projected = tuple(logical_nodes((kv_key, kv_ready, conv_pool), "decode", cache))
+    key_node, ready_node, pool_node = projected
+    assert key_node.logical_attrs.source_recipe == EMPTY_SLOT
+    assert key_node.logical_attrs.cache_store_kind == Slot.of("gqa_key")
+    assert key_node.stage == 0
+    assert key_node.requests == ("req0",)
+    assert key_node.stream == "main"
+    assert key_node.source_boundary == "call"
+    assert key_node.speculative_role == Slot.of("target_step")
+    assert key_node.kv_pointwise_kind == Slot.of("cast_int8")
+    assert len(key_node.contraction_members) == 1
+    assert isinstance(key_node.contraction_members[0], LogicalOpNode)
+    assert key_node.contraction_members[0].op_id == "s0.l0.member_add"
+    assert ready_node.logical_attrs.source_recipe == EMPTY_SLOT
+    assert ready_node.logical_attrs.barrier_role == Slot.of("kv_cache_ready")
+    assert pool_node.logical_attrs.source_recipe == EMPTY_SLOT
+    assert pool_node.logical_attrs.state_obligation_planes == ("conv",)
+    assert pool_node.semantic_kind == "gated_rmsnorm"

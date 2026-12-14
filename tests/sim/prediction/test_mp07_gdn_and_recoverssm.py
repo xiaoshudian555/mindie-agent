@@ -140,7 +140,7 @@ def test_native_gdn_decode_conserves_fused_aiv_work(proposals):
     assert scan.spec.fused_qk_l2norm_ops > 0
     assert scan.spec.fused_gdn_gate_ops > 0
     leaf = CanonicalOriginSpine(case).lower_kernel(scan, invocation.environment.hardware).source
-    assert leaf.total_work.total_aiv_ops == scan.declared_work.total_aiv_ops
+    assert leaf.total_work.total_aiv_ops == scan.spec.gdn_decode_work()
 
 
 @pytest.mark.parametrize("changes", [
@@ -249,7 +249,7 @@ def test_gdn_int8_projection_preserves_w8a8_dynamic_runtime_weight_scale():
         "decode", 1, 256, 1, scope="model", admission_mode=_PROBE,
     ))
     model = bind_gdn_projection_quant(case.model, invocation.base.runtime_quant_plan.value)
-    quant = projection_quant(model.quant.value, model.layer_plans[0]).for_category("gdn.qkv")
+    quant = projection_quant(model.quant.value, model.layer_plans[0]).for_category("gdn.out_proj")
     assert quant.weight_format == "int8"
     assert quant.runtime_weight_scale_format == "bf16"
     assert quant.runtime_weight_scale_bytes == 2
@@ -290,3 +290,55 @@ def test_replayssm_opt_in_with_proposals_rejects_invalid_configuration(changes, 
             case.model, track="shipping", parallel=replace(case.runtime.parallel, **changes),
             spec_method="ngram", proposal_count=2, opt_in_replayssm=True, stochastic_rounding=not changes,
         )
+
+
+def test_a3_and_a5_dflash_gdn_decode_fuse_gating_and_l2norm_with_native_output_norm():
+    a3_case = _case(_A3, _Q36, layers=1, quant="bf16")
+    a3_inv, a3_plan = _compile(a3_case)
+    a3_kernels = a3_plan.kernels_by_rank[0][1]
+    a3_syms = {sym for kernel in a3_kernels for sym in kernel.abi_binding.device_kernel_expansion}
+    assert "RecurrentGatedDeltaRule" in a3_syms
+    assert "l2norm_fwd_kernel2" not in a3_syms
+    assert "fused_gdn_gating_kernel" not in a3_syms
+    a3_scan, = (kernel for kernel in a3_kernels if kernel.occurrence_key[-1] == "s0.l0.decode_recurrent_scan")
+    assert a3_scan.spec.fused_qk_l2norm_ops > 0
+    assert a3_scan.spec.fused_gdn_gate_ops > 0
+    norm_op = next(op for op in a3_inv.graphs[0] if op.recipe == "linear_output_norm_gate")
+    assert tuple(kind.value for kind in norm_op.execution.lowering.native_kinds) == (
+        "_layer_norm_fwd_1pass_kernel_npu", "FusedRMSNormGated",
+    )
+
+    dflash_case = _case(_A5, _Q36, layers=1, quant="w4a8_mxfp", recover_ssm=False,
+                        spec_method="dflash", mtp_proposal_tokens=15)
+    dflash_view = RequestView("req", 16, 256, True, "decode", state_slot=Slot.of(1),
+                              draft_proposal_tokens=15, draft_advanced_tokens=15)
+    _, dflash_plan = _compile(dflash_case, requests=(dflash_view,))
+    dflash_syms = {
+        sym for kernel in dflash_plan.kernels_by_rank[0][1]
+        for sym in kernel.abi_binding.device_kernel_expansion
+    }
+    assert "RecurrentGatedDeltaRule" in dflash_syms
+    assert "l2norm_fwd_kernel2" not in dflash_syms
+    assert "fused_gdn_gating_kernel" not in dflash_syms
+
+
+def test_stock_gdn_router_fp32_and_mxfp8_gdn_quant_preserve_qwen4_isolation():
+    stock = load_model(_Q36)
+    qwen4 = load_model("qwen4-35b-a3b")
+    assert stock.layer_plans[0].norm_unit_offset is True
+    assert stock.layer_plans[0].router_output_dtype == "fp32"
+    assert stock.layer_plans[3].router_output_dtype == "fp32"
+    assert qwen4.layer_plans[0].norm_unit_offset is False
+    assert qwen4.layer_plans[0].router_output_dtype == "fp32"
+
+    mxfp8_dense = _case(_A5, "qwen3.8-27b", layers=1, quant="w8a8_mxfp8")
+    _, mxfp8_plan = _compile(mxfp8_dense)
+    gdn_gemms = [
+        kernel.abi_binding.device_kernel_expansion
+        for kernel in mxfp8_plan.kernels_by_rank[0][1]
+        if kernel.occurrence_key[-1] in {"s0.l0.linear_qkvz", "s0.l0.linear_beta_alpha", "s0.l0.linear_output"}
+    ]
+    assert gdn_gemms == [("QuantBatchMatmulV3",)] * 3
+
+    q4_mxfp8 = projection_quant(mxfp8_dense.model.quant.value, qwen4.layer_plans[0]).for_category("gdn.qkvz")
+    assert q4_mxfp8.weight_format == "bf16"

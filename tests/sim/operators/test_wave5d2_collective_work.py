@@ -11,6 +11,7 @@
 """Wave 5D2 regressions for collective supply, arrival waits, and packed traffic."""
 
 from dataclasses import replace
+from math import ceil
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
@@ -85,8 +86,10 @@ def test_complete_communicator_waits_for_residual_declared_skew(kind, symbol, ar
     observed = replay(1_000_000, arrival_ms)
     baseline = replay(0, 1.0)
     assert [row.l_star_us for row in observed] == [row.l_star_us for row in baseline]
+    envelope = hw.dispatch_envelope.value
+    launch_skew_tol_ns = ceil((envelope.stream_event_ms + envelope.graph_task_issue_ms) * 1e6) + 50
     assert [row.end_ns for row in observed] == pytest.approx(
-        [row.end_ns for row in baseline], abs=1_000 if arrival_ms < 1.0 else 0,
+        [row.end_ns for row in baseline], abs=launch_skew_tol_ns if arrival_ms < 1.0 else 0,
     )
 
 

@@ -27,23 +27,50 @@ import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, TypeGuard
+from typing import TYPE_CHECKING, Final, Literal, TypeGuard
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.catalog import implementation_evidence as evidence
-from mindie_agent.sim.catalog.attention_common import comm_op
-from mindie_agent.sim.catalog.ops import barrier_op, vector_op
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, NodeId
-from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
+from mindie_agent.sim.ir.bindings import (
+    BitAffineIndexMap,
+    DTypeCode,
+    NodeId,
+    PortName,
+    parse_dtype_code,
+)
+from mindie_agent.sim.ir.domain_types import AxisName, DTypeFlops, SymbolName
+from mindie_agent.sim.ir.graph_rewriter import (
+    PortRef,
+    build_def_use_index,
+    replace_subgraph_nodes,
+)
 from mindie_agent.sim.ir.leaf_specs import sequence_right_pad_work
-from mindie_agent.sim.ir.op_contracts import CollectiveKind, SequenceParallelDeclaration
-from mindie_agent.sim.ir.op_domain_contracts import TensorLayoutDeclaration
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole, TensorSpec
+from mindie_agent.sim.ir.op_contracts import (
+    EMPTY_OP_PORT_CONTRACT,
+    CollectiveKind,
+    OpPortContract,
+    OpShardingContract,
+    PortBindingRecord,
+    SequenceParallelDeclaration,
+)
+from mindie_agent.sim.ir.op_domain_contracts import (
+    EMPTY_LOGICAL_OP_ATTRIBUTES,
+    LogicalMatrixGeometry,
+    LogicalOpAttributes,
+    TensorLayoutDeclaration,
+)
+from mindie_agent.sim.ir.op_execution_contracts import (
+    OpExecutionContract,
+    OpLoweringContract,
+    OpMemoryContract,
+)
 from mindie_agent.sim.ir.op_extended_contracts import (
     Mc2MatrixDeclaration,
     TransportExecutionDeclaration,
 )
-from mindie_agent.sim.ir.op_semantics import LinearSemantics
+from mindie_agent.sim.ir.op_semantics import CollectiveSemantics, LinearSemantics
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
@@ -51,7 +78,7 @@ from mindie_agent.sim.schema.hardware import Hardware
 from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.model_types import LayerPlan
-from mindie_agent.sim.schema.operators import OpSpec, replace_input_ports
+from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.parallel import (
     AxisPartition,
     ParallelSpec,
@@ -66,66 +93,43 @@ if TYPE_CHECKING:
 
 __all__ = (
     "DECLARATION", "IMPLEMENTATION", "SOURCE_METADATA", "SequenceParallelPlan",
-    "allgather", "attention_input", "close_output", "emit_mc2_mask_pad",
-    "emit_reduce_scatter_pad", "input_shard", "mmrs_eligible", "output_trim",
-    "reduce_scatter", "select", "sequence_parallel_enabled",
+    "allgather", "allgather_logical", "attention_input", "attention_input_logical",
+    "close_output", "close_output_logical", "emit_mc2_mask_pad", "emit_mc2_mask_pad_logical",
+    "emit_reduce_scatter_pad", "emit_reduce_scatter_pad_logical", "input_shard",
+    "input_shard_logical", "mmrs_eligible", "output_trim", "output_trim_logical",
+    "reduce_scatter", "reduce_scatter_logical", "select", "sequence_parallel_enabled",
 )
 
 IMPLEMENTATION = "stack_sequence_parallel"
 _VALID_SP_SCOPES = frozenset({"off", "stage_entry_all_layers", "moe_flashcomm1_only"})
 _VALID_SP_PAD_PROVIDERS = frozenset({"none", "constant_pad_nd", "cat_zeros"})
 _OPTIONAL_DECLARATION_KEYS = frozenset({
-    "sp_scope",
-    "sp_pad_provider",
-    "capture_bucket_rows",
-    "mc2_active_mask_active",
-    "mmrs_fused",
-    "allow_draft_scope",
-    "rejects_sp_with_pp",
-    "dense_sp_model_gated",
+    "sp_scope", "sp_pad_provider", "capture_bucket_rows", "mc2_active_mask_active",
+    "mmrs_fused", "allow_draft_scope", "rejects_sp_with_pp", "dense_sp_model_gated",
 })
 _MMRS_ALLOWED_TP = frozenset({2, 4, 8})
-_MMRS_CANONICAL_DTYPES = MappingProxyType({
-    "bf16": "bf16",
-    "bfloat16": "bf16",
-    "fp16": "fp16",
-    "float16": "fp16",
-})
+_MMRS_CANONICAL_DTYPES = MappingProxyType({"bf16": "bf16", "bfloat16": "bf16", "fp16": "fp16", "float16": "fp16"})
 _MMRS_ALLOWED_DTYPES = frozenset(_MMRS_CANONICAL_DTYPES)
 _MMRS_K_MIN = 256
 _MMRS_K_MAX_EXCLUSIVE = 65535
 _MMRS_PRODUCER_FAMILIES = frozenset({
-    "gemm",
-    "projection",
-    "output_projection",
-    "o_projection",
-    "down_projection",
-    "gate_up_projection",
-    "gate_projection",
-    "qkv_projection",
-    "index_projection",
-    "router",
-    "logits",
-    "vision_projector",
+    "gemm", "projection", "output_projection", "o_projection", "down_projection",
+    "gate_up_projection", "gate_projection", "qkv_projection", "index_projection",
+    "router", "logits", "vision_projector",
 })
 _MC2_MASK_CAST_COUNT = 3
 _EAGER_GRAPH_MODES = frozenset({"none", "off", "eager", "disabled"})
 _MMRS_INTERNAL_CHUNKS = 1
 _MMRS_REQUIRED_DIMS = 3
-_MMRS_REQUIRED_RATES = (
-    "hbm", "l2", "mte1", "mte2_aic", "mte2_aiv", "mte3", "fixpipe", "vector",
-)
+_MMRS_REQUIRED_RATES = ("hbm", "l2", "mte1", "mte2_aic", "mte2_aiv", "mte3", "fixpipe", "vector")
 _ARCH22_PRESET = "npu_arch_2201"
 _ARCH35_PRESET = "npu_arch_3510"
 
 #: Exact selected source declaration. Unknown or unsupported options are errors,
 #: not silently ignored alternatives.
 DECLARATION = MappingProxyType({
-    "implementation": IMPLEMENTATION,
-    "enable_expert_parallel": True,
-    "padding": "none",
-    "attention_output": "separate_reduce_scatter",
-    "shard_materialization": "view",
+    "implementation": IMPLEMENTATION, "enable_expert_parallel": True, "padding": "none",
+    "attention_output": "separate_reduce_scatter", "shard_materialization": "view",
     "shared_expert_layout": "tp_sharded",
 })
 
@@ -284,46 +288,27 @@ class SequenceParallelPlan:
         if self.tp <= 1 or rows <= 0 or hidden <= 0 or float(elem_bytes) <= 0.0:
             return ReshardAction("none", "replicated", 1, 0, False, "sp_noop", op_id=op_id)
         if collective == "allgather":
-            src = TensorShardingSpec(
-                "sp_activation", shape, (AxisPartition("seq", "tp", self.tp, dim=Slot.of(0)),),
-            )
-            dst = TensorShardingSpec(
-                "sp_activation", shape, (AxisPartition("seq", "replicated", 1, dim=Slot.of(0)),),
-            )
+            src = TensorShardingSpec("sp_activation", shape, (AxisPartition("seq", "tp", self.tp, dim=Slot.of(0)),))
+            dst = TensorShardingSpec("sp_activation", shape, (AxisPartition("seq", "replicated", 1, dim=Slot.of(0)),))
         elif collective == "reduce_scatter":
-            src = TensorShardingSpec(
-                "sp_activation", shape,
-                (AxisPartition("hidden", "tp", self.tp, is_partial_sum=True),),
-            )
-            dst = TensorShardingSpec(
-                "sp_activation", shape, (AxisPartition("seq", "tp", self.tp, dim=Slot.of(0)),),
-            )
+            src = TensorShardingSpec("sp_activation", shape, (AxisPartition("hidden", "tp", self.tp, is_partial_sum=True),))
+            dst = TensorShardingSpec("sp_activation", shape, (AxisPartition("seq", "tp", self.tp, dim=Slot.of(0)),))
         elif collective == "allreduce":
-            src = TensorShardingSpec(
-                "sp_activation", shape,
-                (AxisPartition("hidden", "tp", self.tp, is_partial_sum=True),),
-            )
-            dst = TensorShardingSpec(
-                "sp_activation", shape, (AxisPartition("hidden", "replicated", 1),),
-            )
+            src = TensorShardingSpec("sp_activation", shape, (AxisPartition("hidden", "tp", self.tp, is_partial_sum=True),))
+            dst = TensorShardingSpec("sp_activation", shape, (AxisPartition("hidden", "replicated", 1),))
         else:
             raise ModelingError(f"sequence_parallel_unknown_collective:{collective!r}")
         return derive_reshard(
-            src,
-            dst,
+            src, dst,
             elem_bytes=Slot.of(elem_bytes) if elem_bytes is not None else Slot(),
             remote_slice_shape=Slot.of(remote_slice_shape) if remote_slice_shape is not None else Slot(),
             peer_slices=Slot.of(peer_slices) if peer_slices is not None else Slot(),
             op_id=op_id,
         )
 
-    def directional_remote_link_bytes(
-        self, collective: str, rows: int, hidden: int, elem_bytes: int | float,
-    ) -> int:
+    def directional_remote_link_bytes(self, collective: str, rows: int, hidden: int, elem_bytes: int | float) -> int:
         """Exact directional remote link bytes per rank (strictly 0 when ``tp == 1``)."""
-        return self.derive_collective_reshard(
-            collective, rows, hidden, elem_bytes,
-        ).directional_bytes_per_rank
+        return self.derive_collective_reshard(collective, rows, hidden, elem_bytes).directional_bytes_per_rank
 
     def ffn_tokens(self, layer: LayerPlan) -> int:
         """Dense TP matrices need full rows; routed MoE consumes local rows."""
@@ -353,34 +338,18 @@ class SequenceParallelPlan:
 
     def to_dict(self) -> JsonObject:
         return {
-            "implementation": self.implementation,
-            "padding": self.padding,
-            "sp_scope": self.sp_scope,
-            "stage_entry_active": self.stage_entry_active,
-            "applies_to_attention": self.applies_to_attention,
-            "applies_to_dense_ffn": self.applies_to_dense_ffn,
-            "applies_to_moe": self.applies_to_moe,
-            "sp_pad_provider": self.sp_pad_provider,
-            "capture_bucket_rows": self.capture_bucket_rows,
-            "mc2_active_mask_active": self.mc2_active_mask_active,
-            "mmrs_fused": self.mmrs_fused,
-            "pp": self.pp,
-            "input_rows": self.input_rows,
-            "valid_global": self.valid_global,
-            "physical_global": self.physical_global,
-            "attention_tokens": self.attention_tokens,
-            "valid_per_tp": list(self.valid_per_tp),
-            "router_padding_policy": "execute_padded_rows",
-            "tokens_global": self.tokens_global,
-            "tokens_local": self.tokens_local,
-            "cohort_tokens": self.cohort_tokens,
-            "valid_cohort_tokens": self.valid_cohort_tokens,
-            "source_partitions": self.source_partitions,
-            "tp": self.tp,
-            "ep": self.ep,
-            "dp": self.dp,
-            "phases": list(self.phases),
-            "source": {entry.name: entry.wire_value() for entry in self.source},
+            "implementation": self.implementation, "padding": self.padding, "sp_scope": self.sp_scope,
+            "stage_entry_active": self.stage_entry_active, "applies_to_attention": self.applies_to_attention,
+            "applies_to_dense_ffn": self.applies_to_dense_ffn, "applies_to_moe": self.applies_to_moe,
+            "sp_pad_provider": self.sp_pad_provider, "capture_bucket_rows": self.capture_bucket_rows,
+            "mc2_active_mask_active": self.mc2_active_mask_active, "mmrs_fused": self.mmrs_fused, "pp": self.pp,
+            "input_rows": self.input_rows, "valid_global": self.valid_global,
+            "physical_global": self.physical_global, "attention_tokens": self.attention_tokens,
+            "valid_per_tp": list(self.valid_per_tp), "router_padding_policy": "execute_padded_rows",
+            "tokens_global": self.tokens_global, "tokens_local": self.tokens_local,
+            "cohort_tokens": self.cohort_tokens, "valid_cohort_tokens": self.valid_cohort_tokens,
+            "source_partitions": self.source_partitions, "tp": self.tp, "ep": self.ep, "dp": self.dp,
+            "phases": list(self.phases), "source": {e.name: e.wire_value() for e in self.source},
             "assumptions": list(self.assumptions),
         }
 
@@ -423,55 +392,39 @@ def _tuple_names(value: Iterable[str], reason: str) -> tuple[str, ...]:
 def _validate_declaration(raw: JsonValue, *, has_moe_layers: bool = True) -> Mapping[str, JsonValue]:
     if not _json_mapping(raw):
         raise ModelingError("sequence_parallel_declaration_must_be_mapping")
-    unknown = set(raw) - set(DECLARATION) - _OPTIONAL_DECLARATION_KEYS
-    if unknown:
+    if unknown := (set(raw) - set(DECLARATION) - _OPTIONAL_DECLARATION_KEYS):
         raise ModelingError("sequence_parallel_declaration_unknown:" + ",".join(sorted(unknown)))
-    missing = set(DECLARATION) - set(raw)
-    if missing:
+    if missing := (set(DECLARATION) - set(raw)):
         raise ModelingError("sequence_parallel_declaration_missing:" + ",".join(sorted(missing)))
     for key, expected in DECLARATION.items():
         actual = raw[key]
         if key == "enable_expert_parallel":
-            if has_moe_layers and actual is not True:
-                raise ModelingError(
-                    f"sequence_parallel_option_unsupported:{key}={actual!r}")
-            if not isinstance(actual, bool):
-                raise ModelingError(
-                    f"sequence_parallel_option_unsupported:{key}={actual!r}")
+            if (has_moe_layers and actual is not True) or not isinstance(actual, bool):
+                raise ModelingError(f"sequence_parallel_option_unsupported:{key}={actual!r}")
         elif key == "implementation" and actual == IMPLEMENTATION or key == "padding" and actual in {"none", "right_to_tp"}:
             continue
         elif actual != expected:
-            raise ModelingError(
-                f"sequence_parallel_option_unsupported:{key}={actual!r}")
+            raise ModelingError(f"sequence_parallel_option_unsupported:{key}={actual!r}")
     if "sp_scope" in raw and str(raw["sp_scope"]) not in _VALID_SP_SCOPES:
         raise ModelingError(f"sequence_parallel_option_unsupported:sp_scope={raw['sp_scope']!r}")
     if "sp_pad_provider" in raw and str(raw["sp_pad_provider"]) not in _VALID_SP_PAD_PROVIDERS:
-        raise ModelingError(
-            f"sequence_parallel_option_unsupported:sp_pad_provider={raw['sp_pad_provider']!r}"
-        )
+        raise ModelingError(f"sequence_parallel_option_unsupported:sp_pad_provider={raw['sp_pad_provider']!r}")
     return raw
 
 
-def _validate_views(
-    views: Iterable[RequestView], tokens: int, *, padding: str = "none", pcp: int = 1,
-) -> tuple[RequestView, ...]:
+def _validate_views(views: Iterable[RequestView], tokens: int, *, padding: str = "none", pcp: int = 1) -> tuple[RequestView, ...]:
     try:
         values = tuple(views)
     except TypeError as exc:
         raise ModelingError("sequence_parallel_views_must_be_iterable") from exc
-    padded = []
-    logical = []
+    padded, logical = [], []
     for view in values:
         q_len = view.q_len
         pcp_idle_peer = (
-            pcp > 1
-            and padding == "right_to_tp"
-            and isinstance(q_len, int)
-            and not isinstance(q_len, bool)
-            and q_len == 0
-            and int(view.global_q_len or 0) > 0
+            pcp > 1 and padding == "right_to_tp" and type(q_len) is int
+            and q_len == 0 and int(view.global_q_len or 0) > 0
         )
-        if not pcp_idle_peer and (not isinstance(q_len, int) or isinstance(q_len, bool) or q_len <= 0):
+        if not pcp_idle_peer and (type(q_len) is not int or q_len <= 0):
             raise ModelingError(f"sequence_parallel_requires_positive_q_len:{q_len!r}")
         if view.padding:
             if padding != "right_to_tp":
@@ -479,62 +432,38 @@ def _validate_views(
             padded.append(view)
             continue
         logical.append(view)
-        # Speculative draft fields are rejected only for the unpadded contract.
-        # right_to_tp serving may carry a draft proposal on the same views.
         if padding == "none":
-            for name, count in (("draft_proposal_tokens", view.draft_proposal_tokens),
-                                ("draft_accepted_tokens", view.draft_accepted_tokens)):
+            for name, count in (("draft_proposal_tokens", view.draft_proposal_tokens), ("draft_accepted_tokens", view.draft_accepted_tokens)):
                 if count:
-                    raise ModelingError(
-                        f"sequence_parallel_speculative_field_unsupported:{name}")
-            # The ordinary decode scheduler records one committed token here even
-            # when no draft exists. Only a multi-token advance needs speculative ABI.
+                    raise ModelingError(f"sequence_parallel_speculative_field_unsupported:{name}")
             if view.draft_advanced_tokens not in (0, 1):
-                raise ModelingError(
-                    "sequence_parallel_speculative_field_unsupported:draft_advanced_tokens")
-    logical_total = sum(view.q_len for view in logical)
-    physical_total = sum(view.q_len for view in padded)
+                raise ModelingError("sequence_parallel_speculative_field_unsupported:draft_advanced_tokens")
+    logical_total, physical_total = sum(v.q_len for v in logical), sum(v.q_len for v in padded)
     total = physical_total + logical_total if padded else logical_total
     if padding == "none" and padded:
         raise ModelingError("sequence_parallel_no_padding_domain")
     if tokens < total or (padding == "none" and tokens != total):
-        raise ModelingError(
-            f"sequence_parallel_tokens_must_equal_sum_q_len:{tokens}!={total}")
+        raise ModelingError(f"sequence_parallel_tokens_must_equal_sum_q_len:{tokens}!={total}")
     return values
 
 
-def _validate_model(
-    model: ModelSpec, *, padding: str = "none", allow_draft_scope: bool = True,
-) -> None:
+def _validate_model(model: ModelSpec, *, padding: str = "none", allow_draft_scope: bool = True) -> None:
     plans = tuple(model.layer_plans)
     if not plans:
         raise ModelingError("sequence_parallel_requires_attn_residual_layer_plans")
     allowed_scopes = {"body", "draft"} if allow_draft_scope else {"body"}
     if any(layer.scope not in allowed_scopes for layer in plans):
         raise ModelingError("sequence_parallel_requires_body_scope")
-    # Standard residual models have no AttnRes block.
-    # That layout is valid once SP right-pads to TP; the unpadded contract
-    # still requires a positive source residual block.
-    if padding == "none" and any(
-            int(layer.residual_block_size) <= 0 for layer in plans):
+    if padding == "none" and any(int(layer.residual_block_size) <= 0 for layer in plans):
         raise ModelingError("sequence_parallel_requires_source_attn_residual_block_size")
-    if padding == "none" and any(
-            bool(layer.hyper_connections)
-            or int(layer.hc_mult or 0) > 0 for layer in plans):
+    if padding == "none" and any(bool(layer.hyper_connections) or int(layer.hc_mult or 0) > 0 for layer in plans):
         raise ModelingError("sequence_parallel_hyperconnections_unsupported")
 
 
 def sequence_parallel_enabled(metadata: Mapping[str, JsonValue] | None, tp: int) -> bool:
-    """One source capability decision for the declared SP implementation.
-
-    The builders must not duplicate this condition.  It is exactly the already
-    accepted declaration: implementation name plus TP>1; no model/path name or
-    timing constant is added.
-    """
+    """One source capability decision for the declared SP implementation."""
     decl = (metadata or {}).get("sequence_parallel")
-    return (isinstance(decl, Mapping)
-            and str(decl.get("implementation", "")) == IMPLEMENTATION
-            and int(tp) > 1)
+    return isinstance(decl, Mapping) and str(decl.get("implementation", "")) == IMPLEMENTATION and int(tp) > 1
 
 
 def mmrs_eligible(
@@ -542,11 +471,9 @@ def mmrs_eligible(
 ) -> bool:
     """Exact CANN ``MatmulReduceScatterV2`` eligibility predicate (G1 / D1 §2.1)."""
     return (
-        bool(enable_mmrs_fusion)
-        and int(tp) in _MMRS_ALLOWED_TP
+        bool(enable_mmrs_fusion) and int(tp) in _MMRS_ALLOWED_TP
         and str(dtype or "").strip().lower() in _MMRS_ALLOWED_DTYPES
-        and not bool(has_bias)
-        and _MMRS_K_MIN <= int(k_dim) < _MMRS_K_MAX_EXCLUSIVE
+        and not bool(has_bias) and _MMRS_K_MIN <= int(k_dim) < _MMRS_K_MAX_EXCLUSIVE
     )
 
 
@@ -570,18 +497,10 @@ def _is_eager_execution(
 
             _, scope = GraphPolicy().select(values, runtime)
             return scope == "none"
-        has_buckets = bool(
-            runtime.graph_buckets
-            or runtime.graph_capture_keys
-            or runtime.piecewise_capture_keys
-        )
+        has_buckets = bool(runtime.graph_buckets or runtime.graph_capture_keys or runtime.piecewise_capture_keys)
         return graph_mode == "auto" and not has_buckets
     if graph_mode == "auto":
-        has_buckets = any(
-            runtime.get(key)
-            for key in ("graph_buckets", "graph_capture_keys", "piecewise_capture_keys")
-        )
-        return not has_buckets
+        return not any(runtime.get(k) for k in ("graph_buckets", "graph_capture_keys", "piecewise_capture_keys"))
     return False
 
 
@@ -619,12 +538,8 @@ def select(
     kernels = _kernels(runtime)
     if "sequence_parallel" not in kernels:
         return None
-    has_moe_layers = any(
-        layer.ffn == "moe"
-        for layer in tuple(model.layer_plans)
-    )
-    declaration = _validate_declaration(
-        kernels["sequence_parallel"], has_moe_layers=has_moe_layers)
+    has_moe_layers = any(layer.ffn == "moe" for layer in tuple(model.layer_plans))
+    declaration = _validate_declaration(kernels["sequence_parallel"], has_moe_layers=has_moe_layers)
     padding = str(declaration["padding"])
     sp_scope = str(declaration.get("sp_scope", "stage_entry_all_layers"))
     if sp_scope == "off":
@@ -638,14 +553,9 @@ def select(
         stack_gated = bool(declaration.get("dense_sp_model_gated", False)) or (
             declaration.get("implementation") == "stack_sequence_parallel" and padding == "right_to_tp"
         )
-        if explicit_fc1 and (
-            not isinstance(model_type, str) or DENSE_SP_MODEL_TYPES.isdisjoint((model_type,))
-            or parallel.tp <= 1 or parallel.pp != 1
-        ):
+        if explicit_fc1 and (not isinstance(model_type, str) or DENSE_SP_MODEL_TYPES.isdisjoint((model_type,)) or parallel.tp <= 1 or parallel.pp != 1):
             return None
-        if stack_gated and isinstance(model_type, str) and (
-            DENSE_SP_MODEL_TYPES.isdisjoint((model_type,)) or parallel.tp <= 1 or parallel.pp != 1
-        ):
+        if stack_gated and isinstance(model_type, str) and (DENSE_SP_MODEL_TYPES.isdisjoint((model_type,)) or parallel.tp <= 1 or parallel.pp != 1):
             return None
     capture_bucket_rows = 0
     if "capture_bucket_rows" in declaration:
@@ -659,18 +569,13 @@ def select(
     if type(tokens) is not int or tokens < 0:
         raise ModelingError(f"sequence_parallel_requires_nonnegative_tokens:{tokens!r}")
     values = _validate_views(views, tokens, padding=padding, pcp=int(parallel.pcp))
-    eager_execution = _is_eager_execution(
-        runtime, values, capture_bucket_rows=capture_bucket_rows,
-    )
+    eager_execution = _is_eager_execution(runtime, values, capture_bucket_rows=capture_bucket_rows)
     default_provider = (
         "none" if padding == "none"
         else ("cat_zeros" if (sp_scope == "moe_flashcomm1_only" or eager_execution) else "constant_pad_nd")
     )
     sp_pad_provider = str(declaration.get("sp_pad_provider", default_provider))
-    # A padding view is a physical graph row, not a logical request.  Its
-    # q_len remains the source allocation; valid_global excludes it.
-    valid = sum(view.q_len for view in values
-                if not view.padding)
+    valid = sum(view.q_len for view in values if not view.padding)
     input_rows = max(tokens, capture_bucket_rows) if capture_bucket_rows > 0 else tokens
     tokens = input_rows
     pp, cp, pcp = int(parallel.pp), int(parallel.cp), int(parallel.pcp)
@@ -679,7 +584,6 @@ def select(
         raise ModelingError(f"sequence_parallel_requires_pp1:{pp}")
     if pp > 1 and bool(declaration.get("rejects_sp_with_pp", False)):
         raise ModelingError(f"sequence_parallel_pp_gt_1_unsupported:{pp}")
-    # Unpadded SP is the cp=1 source path. right_to_tp serving allows cp >= 1.
     if padding == "none" and cp != 1:
         raise ModelingError(f"sequence_parallel_requires_cp1:{cp}")
     if pcp < 1:
@@ -692,8 +596,7 @@ def select(
     if padding == "right_to_tp":
         tokens += (-tokens) % tp
     if tokens % tp:
-        raise ModelingError(
-            f"sequence_parallel_requires_tokens_divisible_by_tp:{tokens}%{tp}")
+        raise ModelingError(f"sequence_parallel_requires_tokens_divisible_by_tp:{tokens}%{tp}")
     local = tokens // tp
     if rank_ledger is not None:
         cohort = rank_ledger.physical
@@ -704,17 +607,14 @@ def select(
                 global_tokens = tokens * pcp_in_ep if any(v.phase == "prefill" for v in values) else tokens
             else:
                 raise ModelingError("sequence_parallel_cross_dp_requires_complete_cohort_tokens")
-        cohort = _positive_int(
-            global_tokens, "sequence_parallel_global_tokens_invalid")
+        cohort = _positive_int(global_tokens, "sequence_parallel_global_tokens_invalid")
         if padding == "right_to_tp":
             cohort = max(cohort, tokens)
             cohort += (-cohort) % tp
         if cohort < tokens:
-            raise ModelingError(
-                f"sequence_parallel_cohort_tokens_below_local_full:{cohort}<{tokens}")
+            raise ModelingError(f"sequence_parallel_cohort_tokens_below_local_full:{cohort}<{tokens}")
         if cohort % tp:
-            raise ModelingError(
-                f"sequence_parallel_cohort_tokens_not_divisible_by_tp:{cohort}%{tp}")
+            raise ModelingError(f"sequence_parallel_cohort_tokens_not_divisible_by_tp:{cohort}%{tp}")
     else:
         cohort = tokens
         if not cohort:
@@ -722,9 +622,7 @@ def select(
         if (global_tokens is not None and global_tokens != tokens
                 and not (padding == "right_to_tp" and global_tokens in {input_rows, valid})
                 and not (dp > 1 and global_tokens >= tokens)):
-            raise ModelingError(
-                f"sequence_parallel_global_tokens_outside_ep_cohort:"
-                f"{global_tokens}!={tokens}")
+            raise ModelingError(f"sequence_parallel_global_tokens_outside_ep_cohort:{global_tokens}!={tokens}")
     if rank_ledger is not None:
         valid_cohort = int(sum(rank_ledger.valid))
     elif ep <= tp:
@@ -733,11 +631,8 @@ def select(
         valid_cohort = min(cohort, max(0, int(valid_global_tokens)))
     elif padding == "right_to_tp":
         if dp == 1:
-            pcp_in_ep = (min(pcp, max(1, ep // tp))
-                         if parallel.ep_spans_pcp else 1)
-            valid_cohort = (valid * pcp_in_ep
-                            if any(v.phase == "prefill" for v in values)
-                            else valid)
+            pcp_in_ep = min(pcp, max(1, ep // tp)) if parallel.ep_spans_pcp else 1
+            valid_cohort = valid * pcp_in_ep if any(v.phase == "prefill" for v in values) else valid
         elif tokens > 0:
             valid_cohort = min(cohort, valid * max(1, cohort // tokens))
         else:
@@ -746,19 +641,11 @@ def select(
         valid_cohort = cohort
     phases = tuple(sorted({str(view.phase) for view in values}))
     return SequenceParallelPlan(
-        implementation=IMPLEMENTATION,
-        tokens_global=tokens,
-        tokens_local=local,
-        cohort_tokens=cohort,
-        source_partitions=1,
-        tp=tp,
-        ep=ep,
-        dp=dp,
-        phases=phases,
+        implementation=IMPLEMENTATION, tokens_global=tokens, tokens_local=local, cohort_tokens=cohort,
+        source_partitions=1, tp=tp, ep=ep, dp=dp, phases=phases,
         source=_SOURCE_FIELDS + (_PADDING_SOURCE_FIELDS if padding == "right_to_tp" else ()),
         assumptions=(_ASSUMPTIONS if padding == "none" else tuple(
-            item for item in _ASSUMPTIONS
-            if not item.startswith(("no padding:", "the input shard"))) + (
+            item for item in _ASSUMPTIONS if not item.startswith(("no padding:", "the input shard"))) + (
                 "right-pad the incoming physical tensor to TP; shard is a view of that padded allocation",
                 "AllToAll force-EPLB executes padded router rows; they are not valid request queries",
                 "valid_per_tp is diagnostic and does not mask expert dispatch",
@@ -766,49 +653,31 @@ def select(
             )),
         padding=padding, input_rows=input_rows, valid_global=valid,
         valid_per_tp=tuple(max(0, min(local, valid - rank * local)) for rank in range(tp)),
-        valid_cohort_tokens=valid_cohort,
-        sp_scope=sp_scope, sp_pad_provider=sp_pad_provider,
-        capture_bucket_rows=capture_bucket_rows,
-        mc2_active_mask_active=mc2_active_mask_active,
+        valid_cohort_tokens=valid_cohort, sp_scope=sp_scope, sp_pad_provider=sp_pad_provider,
+        capture_bucket_rows=capture_bucket_rows, mc2_active_mask_active=mc2_active_mask_active,
         mmrs_fused=mmrs_fused, pp=pp, eager_execution=eager_execution, pcp=pcp,
     )
 
 
-def _shape(plan: SequenceParallelPlan, width: int, *, row_multiplier: int = 1,
-           channel_multiplier: int = 1) -> tuple[int, int, int]:
+def _shape(plan: SequenceParallelPlan, width: int, *, row_multiplier: int = 1, channel_multiplier: int = 1) -> tuple[int, int, int]:
     width = _positive_int(width, "sequence_parallel_width_invalid")
     rows = _positive_int(row_multiplier, "sequence_parallel_row_multiplier_invalid")
-    if not isinstance(channel_multiplier, int) or isinstance(channel_multiplier, bool) \
-            or channel_multiplier <= 0:
-        raise ModelingError(
-            f"sequence_parallel_channel_multiplier_invalid:{channel_multiplier!r}")
+    if not isinstance(channel_multiplier, int) or isinstance(channel_multiplier, bool) or channel_multiplier <= 0:
+        raise ModelingError(f"sequence_parallel_channel_multiplier_invalid:{channel_multiplier!r}")
     global_rows = plan.tokens_global * rows
     if global_rows % plan.tp:
-        raise ModelingError(
-            f"sequence_parallel_multiplied_rows_not_divisible_by_tp:"
-            f"{global_rows}%{plan.tp}")
+        raise ModelingError(f"sequence_parallel_multiplied_rows_not_divisible_by_tp:{global_rows}%{plan.tp}")
     return global_rows // plan.tp, global_rows, width * channel_multiplier
 
 
 _MX_BLOCK_GROUP = 32
 _COMPOSITE_MX_PAYLOAD_BYTES: Mapping[str, float] = MappingProxyType({
-    "mxfp8": 1.0,
-    "mx_fp8": 1.0,
-    "mxfp8_e4m3": 1.0,
-    "mxfp4": 0.5,
-    "mx_fp4": 0.5,
-    "mxfp4_e2m1": 0.5,
+    "mxfp8": 1.0, "mx_fp8": 1.0, "mxfp8_e4m3": 1.0, "mxfp4": 0.5, "mx_fp4": 0.5, "mxfp4_e2m1": 0.5,
 })
 
 
 def _collective_bytes(
-    plan: SequenceParallelPlan,
-    rows: int,
-    width: int,
-    dtype: str,
-    *,
-    collective: str,
-    op_id: str = "",
+    plan: SequenceParallelPlan, rows: int, width: int, dtype: str, *, collective: str, op_id: str = "",
 ) -> tuple[int, int]:
     """Return the leaf payload and directional transport bytes from the same reshard."""
     norm_dtype = str(dtype).strip().lower()
@@ -816,587 +685,691 @@ def _collective_bytes(
     eb = mx_payload_eb if mx_payload_eb is not None else dtype_bytes(dtype)
     actions: tuple[ReshardAction, ...] = (plan.derive_collective_reshard(collective, rows, width, eb, op_id=op_id),)
     if mx_payload_eb is not None:
-        scale_cols = math.ceil(width / _MX_BLOCK_GROUP)
-        actions += (plan.derive_collective_reshard(collective, rows, scale_cols, 1, op_id=op_id),)
-    return (sum((action.packed_bytes.value_or(0) for action in actions), 0),
-            sum(action.directional_bytes_per_rank for action in actions))
+        actions += (plan.derive_collective_reshard(collective, rows, math.ceil(width / _MX_BLOCK_GROUP), 1, op_id=op_id),)
+    return (sum((a.packed_bytes.value_or(0) for a in actions), 0), sum(a.directional_bytes_per_rank for a in actions))
 
 
-def _declare_sequence_parallel(
-    op: OpSpec,
-    plan: SequenceParallelPlan,
-    *,
-    input_shape: tuple[int, ...],
-    output_shape: tuple[int, ...],
-    collective: CollectiveKind | None = None,
-    payload_bytes: int | None = None,
-    materialization: str = "",
-    native_kinds: tuple[str, ...] = (),
-    aclnn_symbol: str = "",
-) -> OpSpec:
+def _logical_role(phase: str) -> LogicalRole:
+    match phase:
+        case "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify":
+            return phase
+        case "draft_prefill":
+            return "draft"
+        case "denoise_step":
+            return "denoise"
+        case _:
+            return "decode"
+
+
+def _tensor_spec(name: str, shape: tuple[int, ...], dtype: DTypeCode) -> TensorSpec:
+    return TensorSpec(name, shape, dtype, int(round(math.prod(shape) * dtype_bytes(dtype.value))))
+
+
+def _sp_sharding_contracts(
+    plan: SequenceParallelPlan, *, input_shape: tuple[int, ...], output_shape: tuple[int, ...],
+    collective: CollectiveKind | None = None, wire_bytes: float = 0.0, payload_bytes: int | None = None,
+    materialization: str = "", native_kinds: tuple[str, ...] = (), aclnn_symbol: str = "",
+    base_ports: OpPortContract = EMPTY_OP_PORT_CONTRACT,
+) -> tuple[OpPortContract, OpShardingContract, OpExecutionContract]:
     axis = AxisName("tp")
     sequence = SequenceParallelDeclaration(
         enabled=True, axis=Slot.of(axis), degree=Slot.of(plan.tp),
         gathered=Slot.of(True) if collective == "allgather" else EMPTY_SLOT,
         reduce_scattered=Slot.of(True) if collective == "reduce_scatter" else EMPTY_SLOT,
     )
-    sharding = replace(op.sharding, sequence_parallel=Slot.of(sequence))
+    sharding = OpShardingContract(sequence_parallel=Slot.of(sequence))
     if collective is not None:
         sharding = replace(
             sharding, collective=Slot.of(collective), group_axis=Slot.of(axis),
             comm_axis=Slot.of(AxisName("tp_sp")), comm_group_size=Slot.of(plan.tp),
-            steps=Slot.of(plan.tp - 1), wire_bytes=Slot.of(op.link_bytes),
+            steps=Slot.of(plan.tp - 1), wire_bytes=Slot.of(wire_bytes),
         )
     ports = replace(
-        op.ports, input_shape=Slot.of(input_shape), output_shape=Slot.of(output_shape),
+        base_ports, input_shape=Slot.of(input_shape), output_shape=Slot.of(output_shape),
         materialization=Slot.of(op_enums.parse_materialization(materialization)) if materialization else EMPTY_SLOT,
     )
-    lowering = replace(
-        op.execution.lowering, native_kinds=tuple(SymbolName(name) for name in native_kinds),
+    lowering = OpLoweringContract(
+        native_kinds=tuple(SymbolName(name) for name in native_kinds),
         aclnn_symbol=Slot.of(SymbolName(aclnn_symbol)) if aclnn_symbol else EMPTY_SLOT,
     )
-    execution = replace(op.execution, lowering=lowering)
-    if payload_bytes is not None:
-        execution = replace(execution, memory=replace(execution.memory, api_bytes_per_rank=Slot.of(float(payload_bytes))))
-    return replace(
-        op, ports=ports, sharding=sharding,
-        execution=execution,
+    memory = OpMemoryContract(api_bytes_per_rank=Slot.of(float(payload_bytes))) if payload_bytes is not None else OpMemoryContract()
+    return ports, sharding, OpExecutionContract(lowering=lowering, memory=memory)
+
+
+def _sp_node(
+    op_id: str, kind: op_enums.KernelFamily, *, deps: tuple[str, ...], stage: int, layer: int,
+    requests: tuple[str, ...], phase: str, in_shape: tuple[int, ...], out_shape: tuple[int, ...],
+    dtype: DTypeCode, ports: OpPortContract, sharding: OpShardingContract, execution: OpExecutionContract,
+    attrs: LogicalOpAttributes = EMPTY_LOGICAL_OP_ATTRIBUTES,
+    semantics: Slot[CollectiveSemantics | LinearSemantics] = EMPTY_SLOT,
+    quant_role: op_enums.QuantRole | None = None, stream: str = "",
+) -> LogicalOpNode:
+    return LogicalOpNode(
+        op_id, kind, layer, _logical_role(phase),
+        (_tensor_spec("output", in_shape, dtype),), (_tensor_spec("output", out_shape, dtype),),
+        deps, (), kind if quant_role is None else quant_role,
+        semantics=semantics, input_producers=((0, deps[0], "output"),) if deps else (),
+        logical_attrs=attrs, ports=ports, sharding=sharding, execution=execution,
+        stage=stage, requests=requests, stream=stream,
     )
 
 
-def input_shard(*, plan: SequenceParallelPlan, op_id: str, deps: tuple[str, ...],
-                stage: int, layer: int, requests: tuple[str, ...], phase: str,
-                width: int, dtype: str, row_multiplier: int = 1,
-                channel_multiplier: int = 1, clone_aligned: bool = True) -> OpSpec:
-    """Right-padding materializes once; aligned eager SP shards clone their local slice."""
-    local_rows, global_rows, width = _shape(
-        plan, width, row_multiplier=row_multiplier,
-        channel_multiplier=channel_multiplier)
+def input_shard_logical(
+    *, plan: SequenceParallelPlan, op_id: str, deps: tuple[str, ...], stage: int, layer: int,
+    requests: tuple[str, ...], phase: str, width: int, dtype: str,
+    row_multiplier: int = 1, channel_multiplier: int = 1, clone_aligned: bool = True,
+) -> LogicalOpNode:
+    """Emit pure SSA SP input shard (right-pad, eager aligned clone, or zero-copy view)."""
+    local_rows, global_rows, width = _shape(plan, width, row_multiplier=row_multiplier, channel_multiplier=channel_multiplier)
     deps = _tuple_names(deps, "sequence_parallel_input_shard_deps_invalid")
     if not deps:
         raise ModelingError("sequence_parallel_input_shard_requires_full_embedding_dependency")
-    requests = _tuple_names(requests, "sequence_parallel_requests_invalid")
+    requests, dt, out_shape = _tuple_names(requests, "sequence_parallel_requests_invalid"), parse_dtype_code(str(dtype)), (local_rows, width)
     if plan.physical_global > plan.input_rows:
-        input_rows = plan.input_rows * row_multiplier
-        read_bytes = input_rows * width * dtype_bytes(dtype)
-        write_bytes = global_rows * width * dtype_bytes(dtype)
-        op = vector_op(
-            op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests,
-            phase=phase, dtype=str(dtype), family="pad", recipe="sequence_parallel_right_pad",
-            elements=sequence_right_pad_work(input_rows, global_rows, width), ops_per_element=1,
-            shape=Slot.of((local_rows, width)), read_bytes_override=Slot.of(read_bytes),
-            write_bytes_override=Slot.of(write_bytes),
-            notes=("source right-padding copies existing physical rows and zeros only added rows; TP slicing is a view",),
+        in_shape = (plan.input_rows * row_multiplier, width)
+        ports, sharding, execution = _sp_sharding_contracts(
+            plan, input_shape=in_shape, output_shape=out_shape, materialization="right_padding_then_shard_view",
+            native_kinds=("MemSet", "PadV3"), aclnn_symbol=cann_symbols.ConstantPadNd,
+            base_ports=OpPortContract(target_layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of(out_shape), storage_shape=Slot.of((global_rows, width))))),
         )
-        op = replace(op, padded_shape=(global_rows, width), ports=replace(
-            op.ports, target_layout=Slot.of(TensorLayoutDeclaration(
-                shape=Slot.of((local_rows, width)), storage_shape=Slot.of((global_rows, width)),
-            )),
-        ))
-        return _declare_sequence_parallel(
-            op, plan, input_shape=(input_rows, width), output_shape=(local_rows, width),
-            materialization="right_padding_then_shard_view", native_kinds=("MemSet", "PadV3"),
-            aclnn_symbol=cann_symbols.ConstantPadNd,
-        )
+        attrs = LogicalOpAttributes(elements=Slot.of(sequence_right_pad_work(in_shape[0], global_rows, width)), root_storage_shape=Slot.of((global_rows, width)))
+        return _sp_node(op_id, "pad", deps=deps, stage=stage, layer=layer, requests=requests, phase=phase, in_shape=in_shape, out_shape=out_shape, dtype=dt, ports=ports, sharding=sharding, execution=execution, attrs=attrs)
+    in_shape = (global_rows, width)
     if clone_aligned and plan.padding == "right_to_tp" and plan.eager_execution and local_rows > 0:
-        copy_bytes = float(local_rows * width * dtype_bytes(dtype))
-        op = vector_op(
-            op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests,
-            phase=phase, dtype=str(dtype), family="copy",
-            recipe="sequence_parallel_aligned_clone",
-            elements=local_rows * width, ops_per_element=0,
-            shape=Slot.of((local_rows, width)), read_bytes_override=Slot.of(copy_bytes),
-            write_bytes_override=Slot.of(copy_bytes),
-            notes=("eager aligned sp_shard clones the local TP slice",),
-        )
-        return _declare_sequence_parallel(
-            op, plan, input_shape=(global_rows, width), output_shape=(local_rows, width),
-            materialization="aligned_clone", native_kinds=("Copy",),
-        )
-    op = barrier_op(
-        op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests,
-        phase=phase, recipe="sequence_parallel_view", shape=(local_rows, width),
-        notes=("full rows enter as a declared TP view; no copy payload is modeled",),
+        ports, sharding, execution = _sp_sharding_contracts(plan, input_shape=in_shape, output_shape=out_shape, materialization="aligned_clone", native_kinds=("Copy",))
+        return _sp_node(op_id, "copy", deps=deps, stage=stage, layer=layer, requests=requests, phase=phase, in_shape=in_shape, out_shape=out_shape, dtype=dt, ports=ports, sharding=sharding, execution=execution, attrs=LogicalOpAttributes(elements=Slot.of(local_rows * width)))
+    ports, sharding, execution = _sp_sharding_contracts(
+        plan, input_shape=in_shape, output_shape=out_shape, materialization="view",
+        base_ports=OpPortContract(alias_of=Slot.of(NodeId(deps[0])), input_bindings=Slot.of((PortBindingRecord(NodeId(deps[0]), PortName("output")),))),
     )
-    return _declare_sequence_parallel(
-        replace_input_ports(
-            replace(op, dtype=str(dtype), ports=replace(op.ports, alias_of=Slot.of(NodeId(deps[0])))),
-            ((deps[0], "output"),),
-        ),
-        plan, input_shape=(global_rows, width),
-        output_shape=(local_rows, width), materialization="view",
-    )
+    return _sp_node(op_id, "barrier", deps=deps, stage=stage, layer=layer, requests=requests, phase=phase, in_shape=in_shape, out_shape=out_shape, dtype=dt, ports=ports, sharding=sharding, execution=execution, attrs=LogicalOpAttributes(barrier_role=Slot.of("sequence_parallel_view"), view=Slot.of(True)))
 
 
-def output_trim(*, plan: SequenceParallelPlan, op_id: str, deps: tuple[str, ...],
-                stage: int, layer: int, requests: tuple[str, ...], phase: str,
-                width: int, dtype: str) -> OpSpec:
-    """The caller slices gathered SP padding back to its incoming tensor rows."""
-    op = barrier_op(
-        op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests,
-        phase=phase, recipe="sequence_parallel_output_view", shape=(plan.input_rows, width),
-    )
-    return _declare_sequence_parallel(
-        replace(op, dtype=str(dtype)), plan, input_shape=(plan.physical_global, width),
-        output_shape=(plan.input_rows, width), materialization="view",
-    )
+def output_trim_logical(
+    *, plan: SequenceParallelPlan, op_id: str, deps: tuple[str, ...], stage: int, layer: int,
+    requests: tuple[str, ...], phase: str, width: int, dtype: str,
+) -> LogicalOpNode:
+    """Emit pure SSA view slicing gathered SP padding back to incoming tensor rows."""
+    in_shape, out_shape = (plan.physical_global, width), (plan.input_rows, width)
+    ports, sharding, execution = _sp_sharding_contracts(plan, input_shape=in_shape, output_shape=out_shape, materialization="view")
+    return _sp_node(op_id, "barrier", deps=deps, stage=stage, layer=layer, requests=requests, phase=phase, in_shape=in_shape, out_shape=out_shape, dtype=parse_dtype_code(str(dtype)), ports=ports, sharding=sharding, execution=execution, attrs=LogicalOpAttributes(view=Slot.of(True)))
 
 
-def attention_input(*, plan: SequenceParallelPlan, op_id: str, deps: tuple[str, ...],
-                    stage: int, layer: int, requests: tuple[str, ...], phase: str,
-                    width: int, dtype: str) -> OpSpec:
-    """The source's leading-row slice aliases the gathered allocation."""
-    op = output_trim(plan=plan, op_id=op_id, deps=deps, stage=stage, layer=layer,
-                     requests=requests, phase=phase, width=width, dtype=dtype)
-    return replace(op, recipe="sequence_parallel_attention_view")
+def attention_input_logical(
+    *, plan: SequenceParallelPlan, op_id: str, deps: tuple[str, ...], stage: int, layer: int,
+    requests: tuple[str, ...], phase: str, width: int, dtype: str,
+) -> LogicalOpNode:
+    """Emit pure SSA leading-row view aliasing the SP-gathered allocation for attention."""
+    return output_trim_logical(plan=plan, op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests, phase=phase, width=width, dtype=dtype)
 
 
-def allgather(*, plan: SequenceParallelPlan, op_id: str, deps: tuple[str, ...],
-              stage: int, layer: int, requests: tuple[str, ...], phase: str,
-              width: int, dtype: str, row_multiplier: int = 1,
-              channel_multiplier: int = 1) -> OpSpec:
-    """Emit an ordinary TP allgather from local rows to full rows."""
+def _sp_collective_logical(
+    collective: Literal["allgather", "reduce_scatter"], *, plan: SequenceParallelPlan,
+    op_id: str, deps: tuple[str, ...], stage: int, layer: int, requests: tuple[str, ...],
+    phase: str, width: int, dtype: str, row_multiplier: int, channel_multiplier: int,
+) -> LogicalOpNode:
     if not plan.tokens_local:
         raise ModelingError("sequence_parallel_empty_replica_has_no_tp_collective")
-    local_rows, global_rows, width = _shape(
-        plan, width, row_multiplier=row_multiplier,
-        channel_multiplier=channel_multiplier)
-    deps = _tuple_names(deps, "sequence_parallel_allgather_deps_invalid")
+    local_rows, global_rows, width = _shape(plan, width, row_multiplier=row_multiplier, channel_multiplier=channel_multiplier)
+    deps = _tuple_names(deps, f"sequence_parallel_{collective}_deps_invalid")
     requests = _tuple_names(requests, "sequence_parallel_requests_invalid")
-    payload, wire = _collective_bytes(plan, global_rows, width, dtype, collective="allgather", op_id=op_id)
-    op = comm_op(
-        op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests,
-        family="allgather", phase=phase, recipe="ring_allgather",
-        link_bytes=wire, shape=(global_rows, width), dtype=str(dtype),
-        notes=("sequence-parallel gather: local rows -> full rows",),
-    )
-    return _declare_sequence_parallel(
-        op, plan, input_shape=(local_rows, width), output_shape=(global_rows, width),
-        collective="allgather", payload_bytes=payload,
-    )
+    payload, wire = _collective_bytes(plan, global_rows, width, dtype, collective=collective, op_id=op_id)
+    dt = parse_dtype_code(str(dtype))
+    in_shape, out_shape = ((local_rows, width), (global_rows, width)) if collective == "allgather" else ((global_rows, width), (local_rows, width))
+    ports, sharding, execution = _sp_sharding_contracts(plan, input_shape=in_shape, output_shape=out_shape, collective=collective, wire_bytes=float(wire), payload_bytes=payload)
+    attrs = LogicalOpAttributes(group_axis=Slot.of(AxisName("tp")), world_size=Slot.of(plan.tp), dim=Slot.of(0), comm_dtype=Slot.of(dt))
+    return _sp_node(op_id, collective, deps=deps, stage=stage, layer=layer, requests=requests, phase=phase, in_shape=in_shape, out_shape=out_shape, dtype=dt, ports=ports, sharding=sharding, execution=execution, attrs=attrs, semantics=Slot.of(CollectiveSemantics(collective_kind=collective, comm_domain="tp", ordered_group_ranks=())), quant_role="collective")
 
 
-def reduce_scatter(*, plan: SequenceParallelPlan, op_id: str, deps: tuple[str, ...],
-                   stage: int, layer: int, requests: tuple[str, ...], phase: str,
-                   width: int, dtype: str, row_multiplier: int = 1,
-                   channel_multiplier: int = 1) -> OpSpec:
-    """Emit an ordinary TP reduce-scatter from full rows to local rows."""
-    if not plan.tokens_local:
-        raise ModelingError("sequence_parallel_empty_replica_has_no_tp_collective")
-    local_rows, global_rows, width = _shape(
-        plan, width, row_multiplier=row_multiplier,
-        channel_multiplier=channel_multiplier)
-    deps = _tuple_names(deps, "sequence_parallel_reduce_scatter_deps_invalid")
-    requests = _tuple_names(requests, "sequence_parallel_requests_invalid")
-    payload, wire = _collective_bytes(plan, global_rows, width, dtype, collective="reduce_scatter", op_id=op_id)
-    op = comm_op(
-        op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests,
-        family="reduce_scatter", phase=phase, recipe="ring_reduce_scatter",
-        link_bytes=wire, shape=(local_rows, width), dtype=str(dtype),
-        notes=("sequence-parallel reduction: full rows -> local rows",),
-    )
-    return _declare_sequence_parallel(
-        op, plan, input_shape=(global_rows, width), output_shape=(local_rows, width),
-        collective="reduce_scatter", payload_bytes=payload,
-    )
+def allgather_logical(
+    *, plan: SequenceParallelPlan, op_id: str, deps: tuple[str, ...], stage: int, layer: int,
+    requests: tuple[str, ...], phase: str, width: int, dtype: str, row_multiplier: int = 1, channel_multiplier: int = 1,
+) -> LogicalOpNode:
+    """Emit pure SSA TP allgather derived from forward ``TensorShardingSpec``."""
+    return _sp_collective_logical("allgather", plan=plan, op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests, phase=phase, width=width, dtype=dtype, row_multiplier=row_multiplier, channel_multiplier=channel_multiplier)
 
 
-def _close_replicated_output(
-    ops: tuple[OpSpec, ...], tail: OpSpec, *, plan: SequenceParallelPlan,
-    width: int, dtype: str, op_id: str | None, row_multiplier: int,
-    channel_multiplier: int, input_rows: int | None,
-) -> tuple[tuple[OpSpec, ...], str]:
-    """Slice an already TP-replicated output into local SP rows without reduction."""
-    if not plan.tokens_local:
-        raise ModelingError("sequence_parallel_empty_replica_has_no_tp_collective")
-    shard_id = op_id or tail.op_id + ".sp_shard"
-    if any(op.op_id == shard_id for op in ops):
-        raise ModelingError(f"sequence_parallel_close_output_duplicate_id:{shard_id}")
-    _, global_rows, _ = _shape(
-        plan, width, row_multiplier=row_multiplier,
-        channel_multiplier=channel_multiplier)
-    source_rows = (
-        input_rows * row_multiplier if input_rows is not None
-        else plan.input_rows * row_multiplier
-    )
-    if source_rows < 0 or source_rows > global_rows:
-        raise ModelingError("sequence_parallel_reduce_scatter_rows_outside_allocation")
-    shard_plan = (
-        plan if input_rows is None or input_rows == plan.input_rows
-        else replace(plan, input_rows=input_rows)
-    )
-    shard_op = input_shard(
-        plan=shard_plan, op_id=shard_id, deps=(tail.op_id,), stage=tail.stage,
-        layer=tail.layer, requests=tail.requests, phase=tail.phase,
-        width=width, dtype=dtype, row_multiplier=row_multiplier,
-        channel_multiplier=channel_multiplier, clone_aligned=False,
-    )
-    shard_op = replace(
-        shard_op, stream=tail.stream,
-        sharding=replace(shard_op.sharding, tp_output_placement=Slot.of("replicated")),
-    )
-    return ops + (shard_op,), shard_id
+def reduce_scatter_logical(
+    *, plan: SequenceParallelPlan, op_id: str, deps: tuple[str, ...], stage: int, layer: int,
+    requests: tuple[str, ...], phase: str, width: int, dtype: str, row_multiplier: int = 1, channel_multiplier: int = 1,
+) -> LogicalOpNode:
+    """Emit pure SSA TP reduce-scatter derived from forward ``TensorShardingSpec``."""
+    return _sp_collective_logical("reduce_scatter", plan=plan, op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests, phase=phase, width=width, dtype=dtype, row_multiplier=row_multiplier, channel_multiplier=channel_multiplier)
 
 
-def emit_reduce_scatter_pad(
-    *,
-    plan: SequenceParallelPlan,
-    op_id: str,
-    deps: tuple[str, ...],
-    stage: int,
-    layer: int,
-    requests: tuple[str, ...],
-    phase: str,
-    width: int,
-    dtype: str,
-    source_rows: int,
-    target_rows: int | None = None,
-    stream: str = "",
-) -> OpSpec | None:
-    """Emit G1 exact per-occurrence SP pad matching downstream ``reduce_scatter`` rows."""
-    target_global = int(target_rows) if target_rows is not None else int(plan.tokens_global)
-    src_rows = int(source_rows)
+def emit_reduce_scatter_pad_logical(
+    *, plan: SequenceParallelPlan, op_id: str, deps: tuple[str, ...], stage: int, layer: int,
+    requests: tuple[str, ...], phase: str, width: int, dtype: str,
+    source_rows: int, target_rows: int | None = None, stream: str = "",
+) -> LogicalOpNode | None:
+    """Emit pure SSA G1 per-occurrence SP pad matching downstream ``reduce_scatter`` rows."""
+    target_global, src_rows = int(target_rows) if target_rows is not None else int(plan.tokens_global), int(source_rows)
     if src_rows < 0 or src_rows > target_global:
-        raise ModelingError(
-            f"sequence_parallel_reduce_scatter_rows_outside_allocation:{src_rows}>{target_global}"
-        )
-    if plan.padding == "right_to_tp":
-        pad_rows = max(0, target_global - src_rows)
-    else:
-        pad_rows = plan.reduce_scatter_pad_rows(src_rows)
+        raise ModelingError(f"sequence_parallel_reduce_scatter_rows_outside_allocation:{src_rows}>{target_global}")
+    pad_rows = max(0, target_global - src_rows) if plan.padding == "right_to_tp" else plan.reduce_scatter_pad_rows(src_rows)
     if pad_rows <= 0:
         return None
-    padded_rows = src_rows + pad_rows
-    elem_bytes = dtype_bytes(dtype)
-    is_cat_zeros = plan.sp_pad_provider == "cat_zeros"
-    if is_cat_zeros:
-        # Eager vllm-ascend materializes x.new_zeros([pad, H]) then torch.cat([x, zeros], dim=0).
-        payload_read = padded_rows * int(width) * elem_bytes
-        payload_write = (pad_rows + padded_rows) * int(width) * elem_bytes
-    else:
-        payload_read = src_rows * int(width) * elem_bytes
-        payload_write = padded_rows * int(width) * elem_bytes
-    recipe = "sequence_parallel_cat_zeros_pad" if is_cat_zeros else "sequence_parallel_reduce_scatter_pad"
-    expansion = ("ZerosLike", "ConcatD") if is_cat_zeros else ("MemSet", "PadV3")
-    pad = vector_op(
-        op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests,
-        phase=phase, dtype=str(dtype), family="pad", recipe=recipe,
-        shape=Slot.of((padded_rows, int(width))), elements=pad_rows * int(width), ops_per_element=1,
-        read_bytes_override=Slot.of(payload_read), write_bytes_override=Slot.of(payload_write),
-    )
-    pad = _declare_sequence_parallel(
-        pad, plan, input_shape=(src_rows, width), output_shape=(padded_rows, width),
+    padded_rows, is_cat_zeros = src_rows + pad_rows, plan.sp_pad_provider == "cat_zeros"
+    in_shape, out_shape = (src_rows, int(width)), (padded_rows, int(width))
+    ports, sharding, execution = _sp_sharding_contracts(
+        plan, input_shape=in_shape, output_shape=out_shape,
         materialization="cat_zeros" if is_cat_zeros else "right_padding",
-        native_kinds=expansion, aclnn_symbol="" if is_cat_zeros else cann_symbols.ConstantPadNd,
+        native_kinds=("ZerosLike", "ConcatD") if is_cat_zeros else ("MemSet", "PadV3"),
+        aclnn_symbol="" if is_cat_zeros else cann_symbols.ConstantPadNd,
     )
-    return replace(pad, stream=stream) if stream else pad
+    return _sp_node(op_id, "pad", deps=deps, stage=stage, layer=layer, requests=requests, phase=phase,
+                    in_shape=in_shape, out_shape=out_shape, dtype=parse_dtype_code(str(dtype)),
+                    ports=ports, sharding=sharding, execution=execution,
+                    attrs=LogicalOpAttributes(elements=Slot.of(pad_rows * int(width))), stream=stream)
 
 
-def emit_mc2_mask_pad(
-    *,
-    plan: SequenceParallelPlan,
-    op_id: str,
-    deps: tuple[str, ...],
-    stage: int,
-    layer: int,
-    requests: tuple[str, ...],
-    phase: str,
-    stream: str = "",
-) -> OpSpec | None:
-    """Emit G1 ``mc2_mask`` boolean pad (``3xCast + MemSet + PadV3``) when ``Q_bucket % T != 0``."""
-    if not plan.mc2_active_mask_active:
-        return None
-    pad_rows = plan.reduce_scatter_pad_rows(plan.input_rows)
+def emit_mc2_mask_pad_logical(
+    *, plan: SequenceParallelPlan, op_id: str, deps: tuple[str, ...], stage: int, layer: int,
+    requests: tuple[str, ...], phase: str, stream: str = "",
+) -> LogicalOpNode | None:
+    """Emit pure SSA G1 ``mc2_mask`` boolean pad (``3xCast + MemSet + PadV3``) when ``Q_bucket % T != 0``."""
+    pad_rows = plan.reduce_scatter_pad_rows(plan.input_rows) if plan.mc2_active_mask_active else 0
     if pad_rows <= 0:
         return None
     padded_rows = int(plan.input_rows) + pad_rows
-    mask_kernels = ("Cast", "MemSet", "PadV3", "Cast", "Cast")
-    op = vector_op(
-        op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests,
-        phase=phase, dtype="int8", family="pad", recipe="sequence_parallel_reduce_scatter_pad",
-        shape=Slot.of((padded_rows,)), elements=padded_rows * _MC2_MASK_CAST_COUNT, ops_per_element=1,
-        read_bytes_override=Slot.of(int(plan.input_rows)), write_bytes_override=Slot.of(padded_rows),
+    in_shape, out_shape = (int(plan.input_rows),), (padded_rows,)
+    ports, sharding, execution = _sp_sharding_contracts(
+        plan, input_shape=in_shape, output_shape=out_shape,
+        native_kinds=("Cast", "MemSet", "PadV3", "Cast", "Cast"),
     )
-    op = _declare_sequence_parallel(
-        op, plan, input_shape=(plan.input_rows,), output_shape=(padded_rows,),
-        native_kinds=mask_kernels,
-    )
-    return replace(op, stream=stream) if stream else op
+    return _sp_node(op_id, "pad", deps=deps, stage=stage, layer=layer, requests=requests, phase=phase,
+                    in_shape=in_shape, out_shape=out_shape, dtype=DTypeCode.INT8,
+                    ports=ports, sharding=sharding, execution=execution,
+                    attrs=LogicalOpAttributes(elements=Slot.of(padded_rows * _MC2_MASK_CAST_COUNT)), stream=stream)
 
 
 def _resolve_mmrs_ranks(
-    machine: Hardware,
-    plan: SequenceParallelPlan,
-    tail: OpSpec,
-    *,
-    replica: int | None,
-    physical_rank: int | None,
-    group_ranks: tuple[int, ...] | None,
+    machine: Hardware, plan: SequenceParallelPlan, tail: LogicalOpNode, *,
+    replica: int | None, physical_rank: int | None, group_ranks: tuple[int, ...] | None,
 ) -> tuple[bool, tuple[int, ...] | None]:
-    """Resolve the physical TP group for MC2 MMRS, failing closed on ambiguous non-contiguous layouts."""
-    die_ranks = tuple(int(die.rank) for die in machine.dies)
-    die_set = set(die_ranks)
-    tp = int(plan.tp)
+    """Resolve physical TP group for MC2 MMRS, failing closed on ambiguous non-contiguous layouts."""
+    die_ranks, tp = tuple(int(die.rank) for die in machine.dies), int(plan.tp)
     raw_group = group_ranks if group_ranks is not None else tail.sharding.group_ranks or None
     if raw_group is not None:
-        resolved = raw_group
-        if len(resolved) == tp and len(set(resolved)) == tp and set(resolved) <= die_set:
-            return True, resolved
-        return False, None
-    pcp = max(1, int(plan.pcp))
-    pp = max(1, int(plan.pp))
-    stage = int(tail.stage)
+        return ((True, raw_group) if len(raw_group) == tp and len(set(raw_group)) == tp and set(raw_group) <= set(die_ranks)
+                else (False, None))
+    pcp, pp, stage = max(1, int(plan.pcp)), max(1, int(plan.pp)), int(tail.stage)
     width = tp * pcp
-    replica_span = pp * width
-    replica_count = len(die_ranks) // replica_span if replica_span > 0 else 0
-    stage_tp_groups: list[tuple[int, ...]] = []
-    for rep in range(replica_count):
-        base = (rep * pp + stage) * width
-        for copy_idx in range(pcp):
-            grp = die_ranks[base + copy_idx * tp : base + (copy_idx + 1) * tp]
-            if len(grp) == tp:
-                stage_tp_groups.append(grp)
-    occurrence = tail.execution.lowering.occurrence
-    raw_rank = physical_rank
-    if raw_rank is None and occurrence.present:
-        raw_rank = next(iter(occurrence.value.rank.entries), None)
+    replica_count = len(die_ranks) // (pp * width) if pp * width > 0 else 0
+    stage_tp_groups = [
+        grp for rep in range(replica_count) for copy_idx in range(pcp)
+        if len(grp := die_ranks[(rep * pp + stage) * width + copy_idx * tp : (rep * pp + stage) * width + (copy_idx + 1) * tp]) == tp
+    ]
+    occ = tail.execution.lowering.occurrence
+    raw_rank = physical_rank if physical_rank is not None else (occ.value.rank.value if occ.present and occ.value.rank.present else None)
     if raw_rank is not None:
-        target = raw_rank
-        for grp in stage_tp_groups:
-            if target in grp:
-                return True, grp
-        return False, None
-    raw_replica = replica
-    if raw_replica is None and occurrence.present:
-        raw_replica = next(iter(occurrence.value.replica.entries), None)
+        return next(((True, grp) for grp in stage_tp_groups if raw_rank in grp), (False, None))
+    raw_replica = replica if replica is not None else (occ.value.replica.value if occ.present and occ.value.replica.present else None)
     if raw_replica is not None and pcp == 1:
         start = (raw_replica * pp + stage) * width
-        if start >= 0 and start + tp <= len(die_ranks):
-            return True, die_ranks[start : start + tp]
-        return False, None
+        return (True, die_ranks[start : start + tp]) if start >= 0 and start + tp <= len(die_ranks) else (False, None)
     if len(stage_tp_groups) == 1:
         return True, stage_tp_groups[0]
     if not stage_tp_groups:
         return False, None
-    contiguous = all(
-        set(grp) == set(range((rk // tp) * tp, (rk // tp) * tp + tp))
-        for grp in stage_tp_groups
-        for rk in grp
-    )
+    contiguous = all(set(grp) == set(range((rk // tp) * tp, (rk // tp) * tp + tp)) for grp in stage_tp_groups for rk in grp)
     return (True, None) if contiguous else (False, None)
 
 
-def _build_executable_mmrs(
-    producer_op: OpSpec,
-    replacement: OpSpec,
-    tail: OpSpec,
-    *,
-    plan: SequenceParallelPlan,
-    dtype: str,
-    machine: Hardware | None,
-    replica: int | None = None,
-    physical_rank: int | None = None,
+def _node_matrix_dims(node: LogicalOpNode) -> tuple[int, int, int] | None:
+    if node.logical_attrs.matrix_geometry.present:
+        geo = node.logical_attrs.matrix_geometry.value
+        return (geo.m, geo.n, geo.k) if geo.m > 0 and geo.n > 0 and geo.k > 0 else None
+    if node.execution.matrix.present and node.execution.matrix.value.matrix_shape.present:
+        shp = node.execution.matrix.value.matrix_shape.value
+        if len(shp) >= _MMRS_REQUIRED_DIMS and shp[0] > 0 and shp[1] > 0 and shp[2] > 0:
+            return int(shp[0]), int(shp[1]), int(shp[2])
+    if node.logical_inputs and node.logical_outputs:
+        in_s, out_s = node.logical_inputs[0].shape, node.logical_outputs[0].shape
+        if len(in_s) >= 2 and len(out_s) >= 2:
+            m_dim, k_dim, n_dim = math.prod(in_s[:-1]), int(in_s[-1]), int(out_s[-1])
+            return (m_dim, n_dim, k_dim) if m_dim > 0 and n_dim > 0 and k_dim > 0 else None
+    return None
+
+
+def _build_executable_mmrs_logical(
+    producer: LogicalOpNode, replacement: LogicalOpNode, tail: LogicalOpNode, *,
+    plan: SequenceParallelPlan, dtype: str, machine: Hardware | None,
+    replica: int | None = None, physical_rank: int | None = None,
     group_ranks: tuple[int, ...] | None = None,
-) -> OpSpec | None:
-    """Build a governed ``mc2_matmul_reduce_scatter`` op iff it has an executable matrix+collective plan."""
-    if (producer_op.plan_required or producer_op.family not in _MMRS_PRODUCER_FAMILIES
-            or producer_op.stage != tail.stage
-            or (producer_op.stream or "") != (tail.stream or "")):
+) -> LogicalOpNode | None:
+    """Build a pure SSA ``matmul_reduce_scatter`` node iff it has an executable matrix+collective plan."""
+    if (
+        producer.source_boundary or producer.semantic_kind not in _MMRS_PRODUCER_FAMILIES
+        or producer.stage != tail.stage or (producer.stream or "") != (tail.stream or "")
+        or producer.execution.lowering.matrix_groups.value_or(1) != 1
+    ):
         return None
-    groups = producer_op.execution.lowering.matrix_groups
-    if groups.value_or(1) != 1:
-        return None
-    dims: tuple[int, int, int] | None = None
-    for shp in (producer_op.local_shape, producer_op.semantic_shape):
-        if len(shp) >= _MMRS_REQUIRED_DIMS:
-            m_dim, n_dim, k_dim = int(shp[0]), int(shp[1]), int(shp[2])
-            if m_dim > 0 and n_dim > 0 and k_dim > 0:
-                dims = (m_dim, n_dim, k_dim)
-                break
-    if dims is None:
+    dims = _node_matrix_dims(producer)
+    if dims is None or dims[0] % plan.tp != 0:
         return None
     m_dim, n_dim, k_dim = dims
-    if m_dim % plan.tp != 0:
-        return None
-    semantics = producer_op.semantics
+    semantics, quant = producer.semantics, producer.quant
     has_bias = semantics.present and isinstance(semantics.value, LinearSemantics) and semantics.value.has_bias
-    quant = producer_op.quant
-    comp_dt = str(quant.compute_format.text_or("") or producer_op.dtype or dtype).strip().lower()
-    out_dt = str(quant.output_format.text_or("") or comp_dt).strip().lower()
-    act_dt = (quant.activation_format.value.value if quant.activation_format.present
-              else comp_dt)
-    weight_dt = str(quant.weight_format.text_or("") or comp_dt).strip().lower()
-    comp_canon = _MMRS_CANONICAL_DTYPES.get(comp_dt)
-    out_canon = _MMRS_CANONICAL_DTYPES.get(out_dt)
-    act_canon = _MMRS_CANONICAL_DTYPES.get(act_dt)
-    weight_canon = _MMRS_CANONICAL_DTYPES.get(weight_dt)
-    req_canon = (
-        _MMRS_CANONICAL_DTYPES.get(str(dtype).strip().lower())
-        if dtype else comp_canon
+    prod_dt = producer.logical_outputs[0].dtype.value if producer.logical_outputs else dtype
+    comp_dt = str(quant.compute_format.text_or("") or prod_dt or dtype).strip().lower()
+    raw_dts = (
+        comp_dt, str(quant.output_format.text_or("") or comp_dt).strip().lower(),
+        quant.activation_format.value.value if quant.activation_format.present else comp_dt,
+        str(quant.weight_format.text_or("") or comp_dt).strip().lower(),
+        str(dtype).strip().lower() if dtype else comp_dt,
     )
-    if (
-        comp_canon is None
-        or out_canon != comp_canon
-        or act_canon != comp_canon
-        or weight_canon != comp_canon
-        or req_canon != comp_canon
-    ):
+    canon = tuple(_MMRS_CANONICAL_DTYPES.get(d) for d in raw_dts)
+    comp_canon = canon[0]
+    if comp_canon is None or any(dt != comp_canon for dt in canon[1:]):
         return None
-    if not mmrs_eligible(
-        tp=plan.tp, dtype=comp_canon, has_bias=has_bias, k_dim=k_dim,
-        enable_mmrs_fusion=True,
-    ):
+    if not mmrs_eligible(tp=plan.tp, dtype=comp_canon, has_bias=has_bias, k_dim=k_dim, enable_mmrs_fusion=True):
         return None
     if machine is None or not machine.dies or not machine.links:
         return None
     die = machine.dies[0]
     die_rates = dict(die.rates or ())
-    if any(float(die_rates.get(role, 0.0) or 0.0) <= 0.0 for role in _MMRS_REQUIRED_RATES):
-        return None
     arch = die.compute_arch
-    if arch is None or not arch.declared:
-        return None
-    # The existing guard tests the attribute itself before querying support.
-    if bool(arch.has_native_modes) and not arch.supports_native("matrix", comp_canon):
-        return None
-    arch_preset = str(arch.preset or "").strip().lower()
-    if arch_preset not in {_ARCH22_PRESET, _ARCH35_PRESET}:
+    if (
+        any(float(die_rates[r] if r in die_rates and die_rates[r] is not None else 0.0) <= 0.0 for r in _MMRS_REQUIRED_RATES)
+        or arch is None or not arch.declared
+        or (bool(arch.has_native_modes) and not arch.supports_native("matrix", comp_canon))
+        or str(arch.preset or "").strip().lower() not in {_ARCH22_PRESET, _ARCH35_PRESET}
+    ):
         return None
     ranks_ok, explicit_ranks = _resolve_mmrs_ranks(
-        machine, plan, tail,
-        replica=replica, physical_rank=physical_rank, group_ranks=group_ranks,
+        machine, plan, tail, replica=replica, physical_rank=physical_rank, group_ranks=group_ranks,
     )
     if not ranks_ok:
         return None
     transport = replace(
         replacement.execution.transport.value_or(TransportExecutionDeclaration()),
         mc2_contract=Slot.of(Mc2MatrixDeclaration(
-            tokens_local=Slot.of(m_dim // plan.tp),
-            internal_chunks=Slot.of(_MMRS_INTERNAL_CHUNKS),
+            tokens_local=Slot.of(m_dim // plan.tp), internal_chunks=Slot.of(_MMRS_INTERNAL_CHUNKS),
             independent_buffers=Slot.of(True),
         )),
     )
     fusion = replace(
-        replacement.execution.fusion,
-        fused_members=(producer_op.op_id, tail.op_id),
-        member_recipes=(producer_op.recipe, tail.recipe),
+        replacement.execution.fusion, fused_members=(producer.op_id, tail.op_id),
+        member_recipes=(producer.semantic_kind, tail.semantic_kind),
     )
     lowering = replace(
-        replacement.execution.lowering,
-        aclnn_symbol=Slot.of(SymbolName(cann_symbols.MatmulReduceScatterV2)),
+        replacement.execution.lowering, aclnn_symbol=Slot.of(SymbolName(cann_symbols.MatmulReduceScatterV2)),
         native_kinds=(SymbolName("MatmulReduceScatter"),),
     )
-    quant = replace(
-        replacement.quant, compute_format=Slot.of(op_enums.parse_numeric_format(comp_canon)), output_format=Slot.of(op_enums.parse_numeric_format(comp_canon)),
-        activation_format=Slot.of(DTypeCode(comp_canon)), weight_format=Slot.of(op_enums.parse_numeric_format(comp_canon)),
+    dt_code, num_fmt = DTypeCode(comp_canon), op_enums.parse_numeric_format(comp_canon)
+    fused_quant = replace(
+        replacement.quant, compute_format=Slot.of(num_fmt), output_format=Slot.of(num_fmt),
+        activation_format=Slot.of(dt_code), weight_format=Slot.of(num_fmt),
     )
-    sharding = (replace(replacement.sharding, group_ranks=explicit_ranks)
-                if explicit_ranks is not None else replacement.sharding)
+    sharding = replace(replacement.sharding, group_ranks=explicit_ranks) if explicit_ranks is not None else replacement.sharding
+    attrs = replace(replacement.logical_attrs, matrix_geometry=Slot.of(LogicalMatrixGeometry(m_dim, n_dim, k_dim)), comm_dtype=Slot.of(dt_code))
     return replace(
-        replacement,
-        family="matmul_reduce_scatter",
-        recipe="mc2_matmul_reduce_scatter",
-        deps=producer_op.deps,
-        semantic_shape=producer_op.semantic_shape,
-        local_shape=(m_dim, n_dim, k_dim),
-        padded_shape=producer_op.padded_shape,
-        launch_shape=producer_op.launch_shape,
-        flops=producer_op.flops,
-        matrix_flops_typed=producer_op.matrix_flops_typed,
-        hbm_bytes=producer_op.hbm_bytes + replacement.hbm_bytes,
-        mte2_bytes=producer_op.mte2_bytes + replacement.mte2_bytes,
-        mte3_bytes=producer_op.mte3_bytes + replacement.mte3_bytes,
-        dtype=comp_canon,
-        stream=tail.stream,
-        quant=quant, sharding=sharding, semantics=semantics,
-        execution=replace(replacement.execution, lowering=lowering,
-                          transport=Slot.of(transport), fusion=fusion),
+        replacement, semantic_kind="matmul_reduce_scatter", logical_inputs=producer.logical_inputs,
+        logical_outputs=(_tensor_spec("output", (m_dim // plan.tp, n_dim), dt_code),),
+        data_deps=producer.data_deps, control_deps=producer.control_deps, input_producers=producer.input_producers,
+        semantics=semantics, logical_attrs=attrs, quant=fused_quant, sharding=sharding, stream=tail.stream,
+        execution=replace(replacement.execution, lowering=lowering, transport=Slot.of(transport), fusion=fusion),
     )
 
 
-def close_output(ops: Iterable[OpSpec], last: str, *, plan: SequenceParallelPlan, width: int, dtype: str,
-                 op_id: str | None = None, row_multiplier: int = 1,
-                 channel_multiplier: int = 1,
-                 input_rows: int | None = None,
-                 machine: Hardware | None = None,
-                 replica: int | None = None,
-                 physical_rank: int | None = None,
-                 group_ranks: tuple[int, ...] | None = None) -> tuple[tuple[OpSpec, ...], str]:
-    """Close a TP-sharded attention/MLP output into SP-local rows.
+def _tail_redirects(tail: LogicalOpNode, target: LogicalOpNode) -> dict[PortRef, PortRef] | dict[NodeId, NodeId]:
+    target_port = target.logical_outputs[0].name if target.logical_outputs else "output"
+    if not tail.logical_outputs:
+        return {NodeId(tail.op_id): NodeId(target.op_id)}
+    return {
+        PortRef(NodeId(tail.op_id), PortName(spec.name)): PortRef(NodeId(target.op_id), PortName(target_port))
+        for spec in tail.logical_outputs
+    }
 
-    Replaces an exact trailing TP ``allreduce`` (sole producer) with
-    ``reduce_scatter``, or appends a local row-shard view/right-pad when the
-    tail explicitly declares ``tp_output_placement="replicated"`` (e.g. grouped
-    MLA output projection when ``o_groups`` is not divisible by TP).
-    """
-    ops = tuple(ops)
-    if not ops or ops[-1].op_id != last:
+
+def close_output_logical(
+    nodes: Iterable[LogicalOpNode], last: str, *, plan: SequenceParallelPlan, width: int, dtype: str,
+    op_id: str | None = None, row_multiplier: int = 1, channel_multiplier: int = 1,
+    input_rows: int | None = None, machine: Hardware | None = None,
+    replica: int | None = None, physical_rank: int | None = None,
+    group_ranks: tuple[int, ...] | None = None,
+) -> tuple[tuple[LogicalOpNode, ...], str]:
+    """Pure SSA ``LogicalOpNode`` closure of TP attention/MLP output into SP-local rows via ``replace_subgraph_nodes``."""
+    seq = tuple(nodes)
+    if not seq or seq[-1].op_id != last:
         raise ModelingError("sequence_parallel_close_output_requires_exact_tail")
-    tail = ops[-1]
-    group_axis = tail.sharding.group_axis
-    axis = group_axis.value.value if group_axis.present else ""
-    is_tp_allreduce = tail.family == "allreduce" and axis == "tp"
-    if not is_tp_allreduce:
-        if tail.sharding.tp_output_placement.text_or("") == "replicated":
-            return _close_replicated_output(
-                ops, tail, plan=plan, width=width, dtype=dtype, op_id=op_id,
-                row_multiplier=row_multiplier, channel_multiplier=channel_multiplier,
-                input_rows=input_rows,
-            )
-        raise ModelingError("sequence_parallel_close_output_requires_tp_allreduce_tail")
-    if len(tail.deps) != 1:
+    tail = seq[-1]
+    axis = tail.sharding.group_axis.value.value if tail.sharding.group_axis.present else ""
+    if not (tail.semantic_kind == "allreduce" and axis == "tp"):
+        if tail.sharding.tp_output_placement.text_or("") != "replicated":
+            raise ModelingError("sequence_parallel_close_output_requires_tp_allreduce_tail")
+        if not plan.tokens_local:
+            raise ModelingError("sequence_parallel_empty_replica_has_no_tp_collective")
+        shard_id = op_id or f"{tail.op_id}.sp_shard"
+        if any(node.op_id == shard_id for node in seq):
+            raise ModelingError(f"sequence_parallel_close_output_duplicate_id:{shard_id}")
+        _, global_rows, _ = _shape(plan, width, row_multiplier=row_multiplier, channel_multiplier=channel_multiplier)
+        source_rows = (input_rows if input_rows is not None else plan.input_rows) * row_multiplier
+        if source_rows < 0 or source_rows > global_rows:
+            raise ModelingError("sequence_parallel_reduce_scatter_rows_outside_allocation")
+        shard_plan = plan if input_rows is None or input_rows == plan.input_rows else replace(plan, input_rows=input_rows)
+        shard_node = replace(
+            input_shard_logical(
+                plan=shard_plan, op_id=shard_id, deps=(tail.op_id,), stage=tail.stage, layer=tail.layer_idx,
+                requests=tail.requests, phase=tail.role, width=width, dtype=dtype,
+                row_multiplier=row_multiplier, channel_multiplier=channel_multiplier, clone_aligned=False,
+            ),
+            stream=tail.stream,
+        )
+        shard_node = replace(shard_node, sharding=replace(shard_node.sharding, tp_output_placement=Slot.of("replicated")))
+        rewritten, _ = replace_subgraph_nodes(seq, (NodeId(tail.op_id),), (tail, shard_node), {}, preserve_shape=False, preserve_dtype=False)
+        return rewritten, shard_id
+    tail_deps = tuple(dict.fromkeys((*tail.data_deps, *tail.control_deps)))
+    if len(tail_deps) != 1:
         raise ModelingError("sequence_parallel_close_output_requires_sole_producer")
-    replacement_id = op_id or tail.op_id + ".reduce_scatter"
-    if any(op.op_id == replacement_id for op in ops[:-1]):
+    replacement_id = op_id or f"{tail.op_id}.reduce_scatter"
+    if any(node.op_id == replacement_id for node in seq[:-1]):
         raise ModelingError(f"sequence_parallel_close_output_duplicate_id:{replacement_id}")
-    prefix, dependencies = ops[:-1], tail.deps
-    pad = None
+    dependencies, pad_node = tail_deps, None
     if input_rows is not None:
-        _, global_rows, physical_width = _shape(
-            plan, width, row_multiplier=row_multiplier,
-            channel_multiplier=channel_multiplier)
+        _, global_rows, physical_width = _shape(plan, width, row_multiplier=row_multiplier, channel_multiplier=channel_multiplier)
         source_rows = input_rows * row_multiplier
         if source_rows < 0 or source_rows > global_rows:
             raise ModelingError("sequence_parallel_reduce_scatter_rows_outside_allocation")
-        pad = emit_reduce_scatter_pad(
-            plan=plan, op_id=replacement_id + ".pad", deps=dependencies,
-            stage=tail.stage, layer=tail.layer, requests=tail.requests,
-            phase=tail.phase, width=physical_width, dtype=dtype,
-            source_rows=source_rows, target_rows=global_rows, stream=tail.stream,
+        pad_node = emit_reduce_scatter_pad_logical(
+            plan=plan, op_id=f"{replacement_id}.pad", deps=dependencies, stage=tail.stage,
+            layer=tail.layer_idx, requests=tail.requests, phase=tail.role,
+            width=physical_width, dtype=dtype, source_rows=source_rows, target_rows=global_rows, stream=tail.stream,
         )
-        if pad is not None:
-            prefix += (pad,)
-            dependencies = (pad.op_id,)
-    replacement = reduce_scatter(
-        plan=plan, op_id=replacement_id, deps=dependencies, stage=tail.stage,
-        layer=tail.layer, requests=tail.requests, phase=tail.phase,
-        width=width, dtype=dtype, row_multiplier=row_multiplier,
-        channel_multiplier=channel_multiplier,
+        if pad_node is not None:
+            dependencies = (pad_node.op_id,)
+    replacement = replace(
+        reduce_scatter_logical(
+            plan=plan, op_id=replacement_id, deps=dependencies, stage=tail.stage, layer=tail.layer_idx,
+            requests=tail.requests, phase=tail.role, width=width, dtype=dtype,
+            row_multiplier=row_multiplier, channel_multiplier=channel_multiplier,
+        ),
+        stream=tail.stream,
     )
-    if plan.mmrs_fused:
-        producer_idx = next(
-            (i for i, op in enumerate(prefix) if op.op_id == tail.deps[0]),
-            None,
-        )
-        producer_op = prefix[producer_idx] if producer_idx is not None else None
-        has_other_consumer = (
-            producer_op is not None
-            and any(
-                producer_op.op_id in op.deps
-                for i, op in enumerate(prefix)
-                if i != producer_idx
-            )
-        )
-        fused = (
-            _build_executable_mmrs(
-                producer_op, replacement, tail, plan=plan, dtype=dtype,
-                machine=machine,
+    if plan.mmrs_fused and pad_node is None:
+        producer = next((node for node in seq[:-1] if node.op_id == tail_deps[0]), None)
+        if producer is not None and build_def_use_index(seq)[NodeId(producer.op_id)] == (NodeId(tail.op_id),):
+            fused = _build_executable_mmrs_logical(
+                producer, replacement, tail, plan=plan, dtype=dtype, machine=machine,
                 replica=replica, physical_rank=physical_rank, group_ranks=group_ranks,
             )
-            if (pad is None and producer_op is not None and not has_other_consumer)
-            else None
+            if fused is not None:
+                rewritten, _ = replace_subgraph_nodes(
+                    seq, (NodeId(producer.op_id), NodeId(tail.op_id)), (fused,),
+                    _tail_redirects(tail, fused), preserve_shape=False, preserve_dtype=False,
+                )
+                return rewritten, replacement_id
+    inserted: tuple[LogicalOpNode, ...] = (pad_node, replacement) if pad_node is not None else (replacement,)
+    rewritten, _ = replace_subgraph_nodes(
+        seq, (NodeId(tail.op_id),), inserted, _tail_redirects(tail, replacement),
+        preserve_shape=False, preserve_dtype=False,
+    )
+    return rewritten, replacement_id
+
+
+# TEMP_B2_TO_B4_BRIDGE: thin boundary adapters forwarding legacy callers to pure SSA.
+_BITS_PER_BYTE = 8
+_DTYPE_FOR_BITS: Mapping[int, DTypeCode] = MappingProxyType({
+    4: DTypeCode.FP4_E2M1, 8: DTypeCode.FP8_E4M3, 16: DTypeCode.BF16, 32: DTypeCode.FP32, 64: DTypeCode.INT64,
+})
+
+
+def _affine_hi_bits(index: BitAffineIndexMap) -> tuple[int, int]:
+    if not index.domain_shape or 0 in index.domain_shape:
+        return index.elem_bits, index.base_offset_bits
+    hi = index.base_offset_bits + sum(max(0, (s - 1) * st) for s, st in zip(index.domain_shape, index.stride_bits, strict=True)) + index.elem_bits
+    return index.elem_bits, hi
+
+
+def _strip_op_prefix(op_id: str, port: str) -> str:
+    prefix = f"{op_id}."
+    return port[len(prefix):] if port.startswith(prefix) else port
+
+
+def _bridge_opspecs_to_logical(
+    seq: Sequence[OpSpec], *, step_dtype: str = "",
+    matrix_families: frozenset[str] = _MMRS_PRODUCER_FAMILIES,
+    detect_matrix_contracts: bool = False,
+) -> tuple[LogicalOpNode, ...]:
+    req_ports: dict[str, set[str]] = {}
+    affine_req: dict[tuple[str, str], tuple[int, int]] = {}
+    for op in seq:
+        p = op.ports
+        port_map: dict[str, tuple[str, str]] = {}
+        for rec in p.input_bindings.value_or(()):
+            prod, pname = rec.producer.value, _strip_op_prefix(rec.producer.value, rec.port.value)
+            req_ports.setdefault(prod, set()).add(pname)
+            port_map[pname] = port_map[rec.port.value] = (prod, pname)
+        if not p.input_bindings.present:
+            for dep in op.deps:
+                req_ports.setdefault(dep, set()).add("output")
+                port_map.setdefault("output", (dep, "output"))
+        for g in (*p.tensor_inputs, *p.source_views, *p.input_port_versions, *p.native_tensor_views,
+                  *((p.native_tensor_view.value,) if p.native_tensor_view.present else ())):
+            if g.producer.present:
+                prod = g.producer.value.value
+                pname = _strip_op_prefix(prod, g.producer_port.value.value if g.producer_port.present else g.port.value)
+                req_ports.setdefault(prod, set()).add(pname)
+                port_map[g.port.value] = port_map[pname] = (prod, pname)
+        for real in p.affine_realizations:
+            if real.write_target.present:
+                wt = real.write_target.value
+                wport = _strip_op_prefix(wt.producer_op_id, wt.producer_port_name)
+                req_ports.setdefault(wt.producer_op_id, set()).add(wport)
+                if real.destination.present:
+                    eb, hi = _affine_hi_bits(real.destination.value)
+                    prev = affine_req.get((wt.producer_op_id, wport))
+                    affine_req[(wt.producer_op_id, wport)] = (eb, max(hi, prev[1] if prev else 0))
+            if real.source.present:
+                ref = port_map.get(real.operand_port or real.port_name) or port_map.get(real.port_name)
+                if ref is not None:
+                    eb, hi = _affine_hi_bits(real.source.value)
+                    prev = affine_req.get(ref)
+                    affine_req[ref] = (eb, max(hi, prev[1] if prev else 0))
+    nodes: list[LogicalOpNode] = []
+    for op in seq:
+        pabi = op.precision_abi.value if op.precision_abi.present else None
+        raw_dt = (
+            op.dtype or op.quant.output_format.text_or("")
+            or (pabi.output_dtype if pabi is not None and pabi.output_dtype else "")
+            or (op.ports.tensor_outputs[0].dtype.value.value if op.ports.tensor_outputs and op.ports.tensor_outputs[0].dtype.present else step_dtype)
         )
-        if fused is not None and producer_idx is not None:
-            prefix = prefix[:producer_idx] + prefix[producer_idx + 1:]
-            return prefix + (fused,), replacement_id
-    return prefix + (replace(replacement, stream=tail.stream),), replacement_id
+        dt = parse_dtype_code(raw_dt) if raw_dt else DTypeCode.BF16
+        shape, quant = op.local_shape or op.semantic_shape, op.quant
+        if pabi is not None:
+            if not quant.compute_format.present and pabi.compute_dtype:
+                quant = replace(quant, compute_format=Slot.of(op_enums.parse_numeric_format(pabi.compute_dtype)))
+            if not quant.output_format.present and pabi.output_dtype:
+                quant = replace(quant, output_format=Slot.of(op_enums.parse_numeric_format(pabi.output_dtype)))
+            if not quant.activation_format.present and pabi.input_dtype:
+                quant = replace(quant, activation_format=Slot.of(parse_dtype_code(pabi.input_dtype)))
+            if not quant.weight_format.present and pabi.weight_dtype:
+                quant = replace(quant, weight_format=Slot.of(op_enums.parse_numeric_format(pabi.weight_dtype)))
+        is_matmul = (
+            (len(shape) == _MMRS_REQUIRED_DIMS if detect_matrix_contracts else len(shape) >= _MMRS_REQUIRED_DIMS)
+            and (
+                op.execution.lowering.program_kind.text_or("") == "matmul" or op.family in matrix_families
+                or (detect_matrix_contracts and (op.execution.matrix.present or op.execution.moe.ffn_role.text_or("") in {"gate_up", "down"}))
+            )
+        )
+        outputs: list[TensorSpec] = []
+        seen: set[str] = set()
+        for geom in op.ports.tensor_outputs:
+            g_name = _strip_op_prefix(op.op_id, geom.port.value)
+            g_dt = geom.dtype.value if geom.dtype.present else dt
+            g_shape = geom.shape.value if geom.shape.present else shape
+            g_store = geom.layout.value.storage_shape.value if geom.layout.present and geom.layout.value.storage_shape.present else g_shape
+            g_bytes = max(geom.storage_bytes.value_or(0), int(round(math.prod(g_shape) * dtype_bytes(g_dt.value))),
+                          int(round(math.prod(g_store) * dtype_bytes(g_dt.value))))
+            outputs.append(TensorSpec(g_name, g_shape, g_dt, g_bytes))
+            seen.add(g_name)
+        attrs = EMPTY_LOGICAL_OP_ATTRIBUTES
+        base_out_s: tuple[int, ...]
+        inputs: tuple[TensorSpec, ...]
+        if is_matmul:
+            m_dim, n_dim, k_dim = int(shape[0]), int(shape[1]), int(shape[2])
+            act_dt = quant.activation_format.value if quant.activation_format.present else dt
+            out_dt = parse_dtype_code(quant.output_format.text_or(dt.value))
+            base_out_s, inputs = (m_dim, n_dim), (_tensor_spec("x", (m_dim, k_dim), act_dt),)
+            attrs = LogicalOpAttributes(matrix_geometry=Slot.of(LogicalMatrixGeometry(m_dim, n_dim, k_dim)))
+        else:
+            in_s = op.ports.input_shape.value if op.ports.input_shape.present else shape
+            out_dt = parse_dtype_code(quant.output_format.text_or(dt.value))
+            base_out_s = op.ports.output_shape.value if op.ports.output_shape.present else shape
+            inputs = (_tensor_spec("output", in_s, dt),) if in_s else ()
+            if op.family in {"allgather", "reduce_scatter", "alltoall", "allreduce"}:
+                attrs = LogicalOpAttributes(comm_dtype=Slot.of(dt))
+        out_store = op.ports.output_layout.value.storage_shape.value if (
+            op.ports.output_layout.present and op.ports.output_layout.value.storage_shape.present
+        ) else base_out_s
+        base_out_b = max(int(round(math.prod(base_out_s) * dtype_bytes(out_dt.value))),
+                         int(round(math.prod(out_store) * dtype_bytes(out_dt.value)))) if base_out_s else 0
+        if "output" not in seen and base_out_s:
+            outputs.append(TensorSpec("output", base_out_s, out_dt, base_out_b))
+            seen.add("output")
+        if "activation_scales" in op.returns and "activation_scales" not in seen and quant.activation_scale_format.present:
+            sc_dt = parse_dtype_code(quant.activation_scale_format.text_or("fp32"))
+            sc_s = quant.activation_scale_shape.value_or((base_out_s[0], 1) if base_out_s else ())
+            sc_b = int(round(quant.activation_scale_bytes.value_or(float(math.prod(sc_s) * dtype_bytes(sc_dt.value))))) if sc_s else 0
+            outputs.append(TensorSpec("activation_scales", sc_s, sc_dt, sc_b))
+            seen.add("activation_scales")
+        for pname in sorted(req_ports[op.op_id]) if op.op_id in req_ports else ():
+            if pname not in seen:
+                req = affine_req.get((op.op_id, pname))
+                p_dt = _DTYPE_FOR_BITS[req[0]] if req is not None and req[0] in _DTYPE_FOR_BITS else out_dt
+                p_bytes = max(base_out_b, math.ceil(req[1] / _BITS_PER_BYTE) if req is not None else 0)
+                outputs.append(TensorSpec(pname, base_out_s, p_dt, p_bytes))
+                seen.add(pname)
+        final_outputs = tuple(
+            replace(sp, logical_bytes=max(sp.logical_bytes, math.ceil(affine_req[(op.op_id, sp.name)][1] / _BITS_PER_BYTE)))
+            if (op.op_id, sp.name) in affine_req else sp for sp in outputs
+        )
+        bindings = op.ports.input_bindings.value_or(())
+        producers = (
+            tuple((idx, rec.producer.value, rec.port.value) for idx, rec in enumerate(bindings))
+            if bindings else tuple((idx, dep, "output") for idx, dep in enumerate(op.deps[:len(inputs)]))
+        )
+        sharding = replace(op.sharding, wire_bytes=Slot.of(float(op.link_bytes))) if (op.link_bytes > 0.0 and not op.sharding.wire_bytes.present) else op.sharding
+        nodes.append(LogicalOpNode(
+            op.op_id, op_enums.parse_kernel_family(op.family), op.layer, _logical_role(op.phase),
+            inputs, final_outputs, op.deps, (), op_enums.parse_kernel_family(op.family),
+            semantics=op.semantics, input_producers=producers, is_component_exit=op.ports.component_exit.value_or(False),
+            logical_attrs=attrs, ports=op.ports, quant=quant, sharding=sharding, execution=op.execution,
+            capture=op.capture, provenance=op.provenance, stage=op.stage, requests=op.requests,
+            stream=op.stream, source_boundary=op.source_boundary,
+        ))
+    return tuple(nodes)
+
+
+def _sp_node_to_opspec(
+    node: LogicalOpNode, *, phase: str, dtype_override: str = "",
+    orig_by_id: Mapping[str, OpSpec] = MappingProxyType({}), inserted_ids: frozenset[str] = frozenset(),
+) -> OpSpec:
+    deps = tuple(dict.fromkeys((*node.data_deps, *node.control_deps)))
+    if node.op_id in orig_by_id and node.op_id not in inserted_ids:
+        orig = orig_by_id[node.op_id]
+        return orig if deps == orig.deps and node.ports == orig.ports else replace(orig, deps=deps, ports=node.ports)
+    out_shape = node.logical_outputs[0].shape if node.logical_outputs else ()
+    in_shape = node.logical_inputs[0].shape if node.logical_inputs else out_shape
+    dt_str = dtype_override or node.logical_outputs[0].dtype.value
+    flops = vector_ops = link_bytes = mte2_bytes = mte3_bytes = hbm_bytes = 0.0
+    matrix_flops: tuple[DTypeFlops, ...] = ()
+    sem_s = loc_s = pad_s = launch_s = out_shape
+    if node.semantic_kind == "matmul_reduce_scatter":
+        geo = node.logical_attrs.matrix_geometry.value
+        loc_s = (geo.m, geo.n, geo.k)
+        p = orig_by_id.get(node.execution.fusion.fused_members[0]) if node.execution.fusion.fused_members else None
+        sem_s, pad_s, launch_s = (p.semantic_shape, p.padded_shape, p.launch_shape) if p is not None else (loc_s, loc_s, loc_s)
+        flops, matrix_flops = (p.flops, p.matrix_flops_typed) if p is not None else (float(2 * geo.m * geo.n * geo.k), ())
+        hbm_bytes, mte2_bytes, mte3_bytes = (p.hbm_bytes, p.mte2_bytes, p.mte3_bytes) if p is not None else (0.0, 0.0, 0.0)
+        link_bytes = node.sharding.wire_bytes.value_or(0.0)
+    else:
+        eb, pad_s = dtype_bytes(dt_str), node.logical_attrs.root_storage_shape.value_or(out_shape)
+        if node.semantic_kind in {"allgather", "reduce_scatter"}:
+            link_bytes = node.sharding.wire_bytes.value_or(0.0)
+        elif node.semantic_kind == "pad":
+            vector_ops, mat = float(node.logical_attrs.elements.value_or(0)), node.ports.materialization.text_or("")
+            if mat == "cat_zeros":
+                mte2_bytes, mte3_bytes = float(out_shape[0] * in_shape[1] * eb), float((2 * out_shape[0] - in_shape[0]) * in_shape[1] * eb)
+            else:
+                tgt = pad_s if mat == "right_padding_then_shard_view" else out_shape
+                mte2_bytes, mte3_bytes = float(math.prod(in_shape) * eb), float(math.prod(tgt) * eb)
+            hbm_bytes = mte2_bytes + mte3_bytes
+        elif node.semantic_kind == "copy":
+            mte2_bytes = mte3_bytes = float(math.prod(out_shape) * eb)
+            hbm_bytes = mte2_bytes + mte3_bytes
+    return OpSpec(
+        op_id=node.op_id, family=node.semantic_kind, phase=phase, stage=node.stage, layer=node.layer_idx,
+        requests=node.requests, semantic_shape=sem_s, local_shape=loc_s, padded_shape=pad_s, launch_shape=launch_s,
+        flops=flops, matrix_flops_typed=matrix_flops, hbm_bytes=hbm_bytes, mte2_bytes=mte2_bytes,
+        mte3_bytes=mte3_bytes, vector_ops=vector_ops, link_bytes=link_bytes, deps=deps, dtype=dt_str,
+        stream=node.stream, precision_abi=EMPTY_SLOT, semantics=node.semantics, capture=node.capture,
+        ports=node.ports, quant=node.quant, sharding=node.sharding, execution=node.execution, provenance=node.provenance,
+    )
+
+
+def input_shard(*, plan: SequenceParallelPlan, op_id: str, deps: tuple[str, ...], stage: int, layer: int,
+                requests: tuple[str, ...], phase: str, width: int, dtype: str,
+                row_multiplier: int = 1, channel_multiplier: int = 1, clone_aligned: bool = True) -> OpSpec:
+    """# TEMP_B2_TO_B4_BRIDGE: boundary wrapper over ``input_shard_logical``."""
+    return _sp_node_to_opspec(input_shard_logical(plan=plan, op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests, phase=phase, width=width, dtype=dtype, row_multiplier=row_multiplier, channel_multiplier=channel_multiplier, clone_aligned=clone_aligned), phase=phase, dtype_override=str(dtype))
+
+
+def output_trim(*, plan: SequenceParallelPlan, op_id: str, deps: tuple[str, ...], stage: int, layer: int,
+                requests: tuple[str, ...], phase: str, width: int, dtype: str) -> OpSpec:
+    """# TEMP_B2_TO_B4_BRIDGE: boundary wrapper over ``output_trim_logical``."""
+    return _sp_node_to_opspec(output_trim_logical(plan=plan, op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests, phase=phase, width=width, dtype=dtype), phase=phase, dtype_override=str(dtype))
+
+
+def attention_input(*, plan: SequenceParallelPlan, op_id: str, deps: tuple[str, ...], stage: int, layer: int,
+                    requests: tuple[str, ...], phase: str, width: int, dtype: str) -> OpSpec:
+    """# TEMP_B2_TO_B4_BRIDGE: boundary wrapper over ``attention_input_logical``."""
+    return _sp_node_to_opspec(attention_input_logical(plan=plan, op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests, phase=phase, width=width, dtype=dtype), phase=phase, dtype_override=str(dtype))
+
+
+def allgather(*, plan: SequenceParallelPlan, op_id: str, deps: tuple[str, ...], stage: int, layer: int,
+              requests: tuple[str, ...], phase: str, width: int, dtype: str,
+              row_multiplier: int = 1, channel_multiplier: int = 1) -> OpSpec:
+    """# TEMP_B2_TO_B4_BRIDGE: boundary wrapper over ``allgather_logical``."""
+    return _sp_node_to_opspec(allgather_logical(plan=plan, op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests, phase=phase, width=width, dtype=dtype, row_multiplier=row_multiplier, channel_multiplier=channel_multiplier), phase=phase, dtype_override=str(dtype))
+
+
+def reduce_scatter(*, plan: SequenceParallelPlan, op_id: str, deps: tuple[str, ...], stage: int, layer: int,
+                   requests: tuple[str, ...], phase: str, width: int, dtype: str,
+                   row_multiplier: int = 1, channel_multiplier: int = 1) -> OpSpec:
+    """# TEMP_B2_TO_B4_BRIDGE: boundary wrapper over ``reduce_scatter_logical``."""
+    return _sp_node_to_opspec(reduce_scatter_logical(plan=plan, op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests, phase=phase, width=width, dtype=dtype, row_multiplier=row_multiplier, channel_multiplier=channel_multiplier), phase=phase, dtype_override=str(dtype))
+
+
+def emit_reduce_scatter_pad(*, plan: SequenceParallelPlan, op_id: str, deps: tuple[str, ...], stage: int, layer: int,
+                            requests: tuple[str, ...], phase: str, width: int, dtype: str,
+                            source_rows: int, target_rows: int | None = None, stream: str = "") -> OpSpec | None:
+    """# TEMP_B2_TO_B4_BRIDGE: boundary wrapper over ``emit_reduce_scatter_pad_logical``."""
+    node = emit_reduce_scatter_pad_logical(plan=plan, op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests, phase=phase, width=width, dtype=dtype, source_rows=source_rows, target_rows=target_rows, stream=stream)
+    return _sp_node_to_opspec(node, phase=phase, dtype_override=str(dtype)) if node is not None else None
+
+
+def emit_mc2_mask_pad(*, plan: SequenceParallelPlan, op_id: str, deps: tuple[str, ...], stage: int, layer: int,
+                      requests: tuple[str, ...], phase: str, stream: str = "") -> OpSpec | None:
+    """# TEMP_B2_TO_B4_BRIDGE: boundary wrapper over ``emit_mc2_mask_pad_logical``."""
+    node = emit_mc2_mask_pad_logical(plan=plan, op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests, phase=phase, stream=stream)
+    return _sp_node_to_opspec(node, phase=phase, dtype_override="int8") if node is not None else None
+
+
+def close_output(
+    ops: Iterable[OpSpec], last: str, *, plan: SequenceParallelPlan, width: int, dtype: str,
+    op_id: str | None = None, row_multiplier: int = 1, channel_multiplier: int = 1,
+    input_rows: int | None = None, machine: Hardware | None = None,
+    replica: int | None = None, physical_rank: int | None = None, group_ranks: tuple[int, ...] | None = None,
+) -> tuple[tuple[OpSpec, ...], str]:
+    """# TEMP_B2_TO_B4_BRIDGE: boundary wrapper over ``close_output_logical``."""
+    seq = tuple(ops)
+    orig_by_id, tail_phase = {op.op_id: op for op in seq}, (seq[-1].phase if seq else "decode")
+    rewritten, out_id = close_output_logical(
+        _bridge_opspecs_to_logical(seq, step_dtype=str(dtype)), last, plan=plan, width=width, dtype=dtype,
+        op_id=op_id, row_multiplier=row_multiplier, channel_multiplier=channel_multiplier, input_rows=input_rows,
+        machine=machine, replica=replica, physical_rank=physical_rank, group_ranks=group_ranks,
+    )
+    inserted_ids = frozenset((out_id, f"{out_id}.pad"))
+    return tuple(_sp_node_to_opspec(n, phase=tail_phase, dtype_override="" if n.semantic_kind == "matmul_reduce_scatter" else str(dtype), orig_by_id=orig_by_id, inserted_ids=inserted_ids) for n in rewritten), out_id

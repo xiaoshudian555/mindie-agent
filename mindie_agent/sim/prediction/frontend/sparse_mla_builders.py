@@ -26,6 +26,7 @@ from mindie_agent.sim.ir.leaf_specs import (
     MlaParams,
     PagedAttentionParams,
 )
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import (
     OpPortContract,
     PortBindingRecord,
@@ -40,17 +41,17 @@ from mindie_agent.sim.ir.op_domain_contracts import (
 )
 from mindie_agent.sim.ir.op_execution_contracts import (
     NativeAttentionContract,
-    OpAttentionContract,
     OpExecutionContract,
     OpLoweringContract,
     OpMemoryContract,
 )
 from mindie_agent.sim.ir.provenance import OpaqueProvenance
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.frontend.context_parallel_geometry import (
     PACKED_KERNEL,
     PAIRED_INT8_C8_SFA_IMPLEMENTATION,
 )
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder, SsaBridgePhase
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
@@ -79,6 +80,18 @@ SOURCE = DeclarationSource(
     path=_CALLER_ATTENTION_SFA_V1_PY.relative_path,
     sha256='f5fbfc63cf488f9839f85a3814a65a080bf484ac67c25aced0ee4a42162577b6',
 )
+
+
+def _sparse_mla_ssa_phase(phase: str) -> tuple[LogicalRole, SsaBridgePhase]:
+    if phase == "draft_prefill":
+        return "draft", "draft_prefill"
+    if phase == "denoise_step":
+        return "denoise", "denoise_step"
+    match phase:
+        case "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify":
+            return phase, phase
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
 
 
 def lower(
@@ -136,27 +149,20 @@ def lower(
         outputs=(output,),
     )
     build_id, publish_id = key + '.build', key + '.publish'
-    shape = (batch, rows)
-    b.add(OpSpec(
-        precision_abi=EMPTY_SLOT,
-        op_id=build_id, family="attention_metadata", **b.common,
-        semantic_shape=shape, local_shape=shape, padded_shape=shape, launch_shape=shape,
-        dtype="int32", recipe=IMPLEMENTATION, source_boundary="kernel",
-        deps=tuple(dep for dep in deps if dep is not None),
-        mte2_bytes=reads, mte3_bytes=writes, hbm_bytes=reads + writes,
-        execution=OpExecutionContract(
-            lowering=OpLoweringContract(
-                kernel=Slot.of(SymbolName(NATIVE)), native_kind=Slot.of(SymbolName(NATIVE)),
-                implementation=Slot.of(IMPLEMENTATION), invocation_class=Slot.of("aicpu"),
-                metadata_schedule=Slot.of(op_enums.parse_metadata_schedule(schedule)), source=Slot.of(SOURCE), metadata_call=Slot.of(call),
-            ),
-            attention=OpAttentionContract(
-                heads=Slot.of(plan.num_heads // parallel.tp), head_dim=Slot.of(plan.kv_lora_rank),
-                sel_topk=Slot.of(plan.index_topk), physical_query_rows=Slot.of(rows),
-                sequences=tuple(SequenceLengthPair(v.q_len, v.context) for v in views),
-            ),
-        ),
-        ports=OpPortContract(tensor_outputs=(output,)),
+    role, bridge_phase = _sparse_mla_ssa_phase(b.common["phase"])
+    meta_builder = LogicalGraphBuilder(
+        layer_idx=b.common["layer"], role=role, stage=b.common["stage"], requests=b.common["requests"],
+    )
+    meta_builder.attention_metadata(
+        (), metadata_call=call, heads=plan.num_heads // parallel.tp, head_dim=plan.kv_lora_rank,
+        sel_topk=plan.index_topk, sequences=tuple(SequenceLengthPair(v.q_len, v.context) for v in views),
+        schedule=Slot.of(op_enums.parse_metadata_schedule(schedule)), batch_query_grid=True,
+        extra_deps=tuple(NodeId(dep) for dep in deps if dep is not None),
+        name=build_id, recipe=IMPLEMENTATION,
+    )
+    (bridged_meta,) = meta_builder.emit_op_spec_bridge(phase=bridge_phase)
+    b.add(replace(
+        bridged_meta, mte2_bytes=reads, mte3_bytes=writes, hbm_bytes=reads + writes,
         provenance=OpaqueProvenance.from_pairs((
             ("execution_domain", "AI_CPU"), ("layer_group", str(group)), ("source_lines", "72-104,175-228"),
         )),
@@ -256,14 +262,26 @@ def bind_nope_c8_attention_op(
                 output=Slot.of(out_tensor),
             )),
         )
+    role, bridge_phase = _sparse_mla_ssa_phase(op.phase)
+    attn_builder = LogicalGraphBuilder(
+        layer_idx=op.layer, role=role, stage=op.stage, requests=op.requests,
+    )
+    act_code = parse_dtype_code(model.activation_dtype)
+    q_val = attn_builder.input("q", (query_tokens, heads, plan.kv_lora_rank), act_code)
+    attn_builder.attention(
+        q_val, kind="mla", v_head_dim=plan.kv_lora_rank, output_dtype=Slot.of(act_code),
+        attention_contract=native_contract, name=op.op_id, recipe=PAIRED_INT8_C8_SFA_IMPLEMENTATION,
+        stream=op.stream, capture=op.capture,
+    )
+    (bridged_attn,) = attn_builder.emit_op_spec_bridge(phase=bridge_phase)
     return replace(
-        op,
-        recipe=PAIRED_INT8_C8_SFA_IMPLEMENTATION,
+        bridged_attn,
+        family=op.family, deps=op.deps, flops=op.flops, matrix_flops_typed=op.matrix_flops_typed,
+        vector_ops=op.vector_ops, hbm_bytes=op.hbm_bytes, mte2_bytes=op.mte2_bytes,
+        mte3_bytes=op.mte3_bytes, link_bytes=op.link_bytes, dtype=op.dtype, layout=op.layout,
+        returns=op.returns, notes=op.notes, precision_abi=op.precision_abi, quant=op.quant,
+        sharding=op.sharding, semantics=op.semantics, provenance=op.provenance,
         source_boundary="kernel",
-        semantic_shape=out_shape,
-        local_shape=out_shape,
-        padded_shape=out_shape,
-        launch_shape=out_shape,
         ports=replace(op.ports, request_shapes=request_shapes, tensor_outputs=(out_tensor,)),
         execution=replace(
             op.execution,
@@ -320,44 +338,20 @@ def bind_nope_a5_sparse_mla_op(
     )
     meta_id = op.op_id + ".ai_cpu_meta_SparseFlashMlaMetadata"
     meta_deps = tuple(dep for dep in op.deps if dep and ("index" in dep or "topk" in dep or "pool" in dep)) or op.deps[:1]
-    meta_op = OpSpec(
-        precision_abi=EMPTY_SLOT,
-        op_id=meta_id,
-        family="attention_metadata",
-        stage=op.stage,
-        layer=op.layer,
-        requests=op.requests,
-        phase=op.phase,
-        semantic_shape=(batch_sz, rows),
-        local_shape=(batch_sz, rows),
-        padded_shape=(batch_sz, rows),
-        launch_shape=(batch_sz, rows),
-        dtype="int32",
-        recipe=NATIVE,
-        source_boundary="kernel",
-        deps=meta_deps,
-        mte2_bytes=reads,
-        mte3_bytes=writes,
-        hbm_bytes=reads + writes,
-        execution=OpExecutionContract(
-            lowering=OpLoweringContract(
-                kernel=Slot.of(SymbolName(NATIVE)),
-                native_kind=Slot.of(SymbolName(NATIVE)),
-                implementation=Slot.of(IMPLEMENTATION),
-                invocation_class=Slot.of("aicpu"),
-                metadata_schedule=Slot.of(op_enums.parse_metadata_schedule("in_forward")),
-                source=Slot.of(SOURCE),
-                metadata_call=Slot.of(meta_call),
-            ),
-            attention=OpAttentionContract(
-                heads=Slot.of(heads),
-                head_dim=Slot.of(plan.kv_lora_rank),
-                sel_topk=Slot.of(topk),
-                physical_query_rows=Slot.of(rows),
-                sequences=seq_tuple,
-            ),
-        ),
-        ports=OpPortContract(tensor_outputs=(meta_out,)),
+    role, bridge_phase = _sparse_mla_ssa_phase(op.phase)
+    meta_builder = LogicalGraphBuilder(
+        layer_idx=op.layer, role=role, stage=op.stage, requests=op.requests,
+    )
+    meta_builder.attention_metadata(
+        (), metadata_call=meta_call, heads=heads, head_dim=plan.kv_lora_rank,
+        sel_topk=topk, sequences=seq_tuple,
+        schedule=Slot.of(op_enums.parse_metadata_schedule("in_forward")),
+        batch_query_grid=True, extra_deps=tuple(NodeId(dep) for dep in meta_deps),
+        name=meta_id, recipe=NATIVE,
+    )
+    (bridged_meta,) = meta_builder.emit_op_spec_bridge(phase=bridge_phase)
+    meta_op = replace(
+        bridged_meta, mte2_bytes=reads, mte3_bytes=writes, hbm_bytes=reads + writes,
         provenance=OpaqueProvenance.from_pairs((("execution_domain", "AI_CPU"),)),
     )
     has_view_output = (

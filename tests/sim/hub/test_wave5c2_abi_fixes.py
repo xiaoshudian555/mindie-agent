@@ -99,7 +99,8 @@ def _resolve(env: ResolvedStepEnvironment, node: LogicalOpNode, query: AbiQueryK
     ("fp32", 64, 7168, "MatMulV3"),
 ])
 def test_a3_dense_launch_uses_joint_output_tuple(a3, dtype_out, width, inner, launch):
-    query = _query(a3, symbols.Matmul, (
+    abi = symbols.Mm if dtype_out == "fp32" else symbols.Matmul
+    query = _query(a3, abi, (
         _port("x1", "bf16", (1, inner), mode="dense"),
         replace(_port("x2", "bf16", (width, inner), mode="dense"), transposed=True),
     ), (_port("y", dtype_out, (1, width)),))
@@ -229,7 +230,8 @@ def test_a2_dp2_tp2_ep4_decode_gathers_eight_rows() -> None:
                   if op.occurrence_key[-1] == "s0.l0.moe_hidden_gather")
     assert gather.hccl_group.value.ranks == (0, 1, 2, 3)
     assert gather.abi_binding.aclnn_symbol == "HcclAllGather"
-    assert gather.output_ports[0].logical_shape == (8, 2048)
+    # moe_flashcomm1_only keeps 4 replica-full attention rows per rank; EP=4 gathers 4 * 4 = 16 rows.
+    assert gather.output_ports[0].logical_shape == (16, 2048)
 
 
 @pytest.mark.parametrize(("kind", "symbol"), [("allgather", "HcclAllGather"), ("reduce_scatter", "HcclReduceScatter")])
@@ -264,8 +266,12 @@ def test_a2_collective_shape_follows_actual_group(
 
 
 @pytest.mark.parametrize(("dp", "ep", "proposals"), [
-    (2, 4, 0), (4, 8, 0), (2, 4, 3), (2, 4, 7),
-], ids=["ep4", "ep8", "mtp-spec3", "mtp-spec7"])
+    pytest.param(2, 4, 0, id="ep4"),
+    pytest.param(4, 8, 0, id="ep8"),
+    pytest.param(2, 4, 3, id="mtp-spec3"),
+    # 7-proposal MTP across EP4 takes ~6.2s locally and can exceed 15s tier0 budget under loaded xdist.
+    pytest.param(2, 4, 7, marks=pytest.mark.case_timeout(45), id="mtp-spec7"),
+])
 def test_a3_w4a8_mla_absorption_uses_dense_kv_b_slices(dp: int, ep: int, proposals: int) -> None:
     options: dict[str, str | int | float | bool] = {
         "dp": dp, "tp": 2, "ep": ep, "quant": "w4a8", "layers": 4,
@@ -287,6 +293,7 @@ def test_a3_w4a8_mla_absorption_uses_dense_kv_b_slices(dp: int, ep: int, proposa
         assert tuple(port.dtype for port in op.output_ports) == ("bf16",)
 
 
+@pytest.mark.case_timeout(45)  # Full DP2/TP4/EP8/PP2 MTP compile; exceeds 15s default under -n 64 A3 contention.
 def test_a3_pipeline_mtp_sends_packed_int64_proposal_ids() -> None:
     proposals, concurrency = 3, 4
     case = compose_case("deepseek-v3.2", "Ascend910_9362", options={

@@ -228,7 +228,7 @@ def _ep_execution(
     *, row_bytes: float, source_rows: float, width: int, kind: str, effect: str,
     payload_kind: str, eplb: float = 1.0, routing: Slot[RoutingRealizationContract] = EMPTY_SLOT,
     peer_rank: int = 0, basis: str = "", experts: int | None = None,
-    mask: Slot[NodeId] = EMPTY_SLOT,
+    mask: Slot[NodeId] = EMPTY_SLOT, ffn_role: Slot[op_enums.FfnRole] = EMPTY_SLOT,
 ) -> OpExecutionContract:
     return OpExecutionContract(
         memory=OpMemoryContract(row_bytes=Slot.of(row_bytes), payload_kind=Slot.of(op_enums.parse_cache_payload_kind(payload_kind))),
@@ -236,6 +236,7 @@ def _ep_execution(
             moe_transport_kind=Slot.of(op_enums.parse_moe_transport_kind(kind)), eplb_peak_to_avg=Slot.of(eplb), routing_realization=routing,
             peer_rank=Slot.of(peer_rank), routing_basis=Slot.of(op_enums.parse_moe_routing_basis(basis)) if basis else EMPTY_SLOT,
             mc2_active_mask_producer=mask, num_experts=Slot.of(experts) if experts is not None else EMPTY_SLOT,
+            ffn_role=ffn_role,
         ),
         token_work=OpTokenWorkContract(source_rows=Slot.of(source_rows), row_elements=Slot.of(width)),
         fusion=OpFusionContract(semantic_effects=(effect,)),
@@ -337,6 +338,7 @@ def receive_reorder(
         ),
         quant_contract=quant, sharding=OpShardingContract(local_experts=Slot.of(local_experts)),
         execution=OpExecutionContract(
+            moe=OpMoeContract(ffn_role=Slot.of("receive_reorder")),
             operands=Slot.of(OperandExecutionDeclaration(
                 inverse_index_dtype=Slot.of("int32"), inverse_index_bytes=Slot.of(int(reorder_index_bytes)),
                 activation_scale_producer=Slot.of(NodeId(scale_id)) if scale_id is not None else EMPTY_SLOT,
@@ -420,6 +422,7 @@ def plain_dispatch(
             row_bytes=dispatch_row_bytes, source_rows=float(dispatch_shape[0]), width=latent, kind="alltoall",
             effect="moe_dispatch", payload_kind="payload_rows", experts=int(plan.num_experts),
             basis=_exchange_text(collective.get("routing_basis")), mask=Slot.of(NodeId(mask_id)) if mask_id else EMPTY_SLOT,
+            ffn_role=Slot.of("expert_dispatch"),
         ),
     ), source_traffic, dispatch_row_bytes, ep)
     eplb = exchange_options["eplb"]
@@ -495,6 +498,7 @@ def plain_combine(
         execution=_ep_execution(
             row_bytes=combine_row_bytes, source_rows=float(combine_shape[0]), width=latent, kind="alltoall",
             effect="moe_reverse_transport", payload_kind="return_rows", basis=_exchange_text(collective.get("routing_basis")),
+            ffn_role=Slot.of("expert_combine"),
         ),
     )
     return _masked_collective(op, source_traffic, combine_row_bytes, ep, reverse=True)
@@ -591,6 +595,7 @@ def dispatch(
                 row_bytes=scale_row_bytes, source_rows=rows, width=width, kind=transport.kind, effect="moe_dispatch",
                 payload_kind="block_scale" if transport.mxfp8 else "row_scale",
                 eplb=transport.eplb_peak_to_avg, routing=realization, peer_rank=rank, basis=basis,
+                ffn_role=Slot.of("expert_scale_dispatch"),
             ),
         )
         ops.append(scale)
@@ -629,6 +634,7 @@ def dispatch(
             row_bytes=payload_row_bytes, source_rows=rows, width=width, kind=transport.kind, effect="moe_dispatch",
             payload_kind="quantized_rows" if transport.quantized else "payload_rows",
             eplb=transport.eplb_peak_to_avg, routing=realization, peer_rank=rank, basis=basis,
+            ffn_role=Slot.of("expert_quantized_dispatch"),
         ),
     )
     ops.append(payload)
@@ -733,6 +739,7 @@ def combine_unorder(
         quant_contract=OpQuantContract(payload_dtype=_dtype(return_dtype)),
         sharding=OpShardingContract(local_experts=Slot.of(eff_local_experts)),
         execution=OpExecutionContract(
+            moe=OpMoeContract(ffn_role=Slot.of("combine_unorder")),
             token_work=OpTokenWorkContract(payload_rows=Slot.of(recv_rows), row_elements=Slot.of(width)),
             operands=Slot.of(OperandExecutionDeclaration(
                 inverse_index_producer=Slot.of(NodeId(reorder_id)) if reorder_id else EMPTY_SLOT,
@@ -784,6 +791,6 @@ def combine(
             row_bytes=return_bytes, source_rows=rows, width=width, kind=transport.kind,
             effect="moe_reverse_transport", payload_kind="bf16_return_rows", eplb=transport.eplb_peak_to_avg,
             routing=route.routing if route is not None else EMPTY_SLOT, peer_rank=route.rank if route is not None else 0,
-            basis=basis,
+            basis=basis, ffn_role=Slot.of("expert_combine"),
         ),
     )

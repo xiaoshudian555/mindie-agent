@@ -841,7 +841,9 @@ def lower_media(
             dtype=dtype, family="embedding", phase=mode, recipe="catalog_vision_pos_embed",
             semantic_family="vision_position_embedding", shape=Slot.of(pos_shape),
             read_bytes_override=Slot.of(pos_elements * dtype_bytes(dtype) + patch_tokens * dtype_bytes("int32")),
-            execution=OpExecutionContract(token_work=OpTokenWorkContract(pos_embed_tokens=Slot.of(vision.pos_embed_tokens))),
+            execution=OpExecutionContract(token_work=OpTokenWorkContract(
+                pos_embed_tokens=Slot.of(vision.pos_embed_tokens), embedding_role=Slot.of("position"),
+            )),
         )
         pos_add = _vision_add(
             op_id="vision.pos_add", deps=(last, pos.op_id), stage=stage, layer=0,

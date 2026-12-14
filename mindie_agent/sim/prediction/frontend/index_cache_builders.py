@@ -55,6 +55,9 @@ SCATTER_PA_KV_RECIPE = "scatter_pa_kv_cache"
 QSA_DUAL_CACHE_RECIPE = "qsa_index_cache_write"
 
 
+QSA_STORE_ROWS_KERNEL = "_store_qsa_rows_kernel"
+
+
 REGION_SUMMARY_RECIPE = "region_summary_cache_update"
 
 
@@ -332,7 +335,7 @@ def emit_index_cache_write(
                     compress_ratio=Slot.of(ratio), tail_rows=Slot.of(raw_tail_rows), valid_store_rows=Slot.of(comp_rows),
                 ),
                 memory=OpMemoryContract(read_pipe=Slot.of("aiv"), slot_table_bytes=Slot.of(slot_bytes)),
-                lowering=lowering(QSA_CACHE_SOURCE),
+                lowering=lowering(QSA_CACHE_SOURCE, QSA_STORE_ROWS_KERNEL),
             ),
         )]
 

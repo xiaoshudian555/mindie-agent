@@ -30,7 +30,11 @@ from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.leaf_specs import ROTARY_MULTIPLY_ADD_PASSES, rotary_lane_work
 from mindie_agent.sim.ir.op_contracts import OpPortContract, OpShardingContract
 from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry, TensorLayoutDeclaration
-from mindie_agent.sim.ir.op_execution_contracts import OpAttentionContract, OpExecutionContract
+from mindie_agent.sim.ir.op_execution_contracts import (
+    OpAttentionContract,
+    OpExecutionContract,
+    OpLoweringContract,
+)
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.frontend.index_pool_builders import _represent_index
 from mindie_agent.sim.prediction.frontend.mla_candidate_merge import (
@@ -44,6 +48,7 @@ from mindie_agent.sim.prediction.frontend.mla_epilog_builders import (
     NATIVE_KEYPOOL_IMPLEMENTATION,
     _is_a5_runtime,
     _selection_reference,
+    native_fusion_active,
     native_indexer_active,
 )
 from mindie_agent.sim.prediction.frontend.mla_index_cache_builders import (
@@ -72,6 +77,7 @@ from mindie_agent.sim.prediction.frontend.mla_view_geometry import (
 from mindie_agent.sim.prediction.frontend.mla_window_dispatch import (
     uses_v41_partial_rotary,
 )
+from mindie_agent.sim.prediction.frontend.rotary_builders import text_rotary
 from mindie_agent.sim.prediction.frontend.software_bindings import select
 from mindie_agent.sim.prediction.projections import packed_slice_realization
 from mindie_agent.sim.prediction.values.rewrite import set_input_ports
@@ -188,6 +194,11 @@ def index_head_weights(
                 builder, "index_weights_scale", weights, shape=(weight_rows, plan.index_heads),
                 input_dtype=FP32_WEIGHT_DTYPE, output_dtype=FP32_WEIGHT_DTYPE, family="elementwise",
             )
+            scale_op = builder.ops[-1]
+            builder.ops[-1] = scale_op.with_execution(replace(
+                scale_op.execution,
+                lowering=replace(scale_op.execution.lowering, native_kind=Slot.of(SymbolName("Mul"))),
+            ))
         return weights
     if operands_quantized and eff_index_dtype == "int8":
         if w_out_dtype == "fp16":
@@ -214,6 +225,7 @@ def index_head_weights(
         scaled = builder.vector(
             "index_weights_scale", (weights,), tokens * plan.index_heads, 1,
             dtype=target_weight_dtype, shape=Slot.of((tokens, plan.index_heads)),
+            execution=OpExecutionContract(lowering=OpLoweringContract(native_kind=Slot.of(SymbolName("Mul")))),
         )
         if scale_realizations:
             builder.ops[-1] = builder.ops[-1].with_ports(replace(
@@ -272,14 +284,17 @@ def lower_index_path(
     topk: str | None = None
     candidate: str | None = None
 
-    def owner(mapping: Mapping[int, str], layer: int, name: str, volume: float) -> str:
+    def owner(
+        mapping: Mapping[int, str], layer: int, name: str, volume: float, *,
+        dtype: str | None = None, shape: tuple[int, ...] | None = None,
+    ) -> str:
         if layer not in mapping:
             raise ModelingError(f"producer_missing:{b.prefix}:{name}:{layer}")
         ready = mapping[layer]
         producer_stage = stage_of(layer)
         if producer_stage != stage:
             ready = b.communicate(name + "_transfer", (ready,), volume,
-                                  "cache_transfer", "pp",
+                                  "cache_transfer", "pp", dtype=dtype, shape=shape,
                                   source_stage=producer_stage, destination_stage=stage)
         return ready
 
@@ -387,6 +402,8 @@ def lower_index_path(
                     family="rotary", shape=Slot.of((valid, plan.index_heads, plan.index_dim)),
                     execution=OpExecutionContract(attention=OpAttentionContract(rotary_dim=Slot.of(index_rope))),
                 )
+                if native_fusion_active(runtime, machine):
+                    b.ops[-1] = text_rotary(b.ops[-1], index_rope, fused=False)
         q_index = _represent_index(
             b, "index_query", q_index,
             (score_q if plan.index_kpool > 1 else valid) * plan.index_heads, plan.index_dim,
@@ -468,14 +485,21 @@ def lower_index_path(
             op = b.ops[-1]
             b.ops[-1] = replace(
                 op, returns=("candidate_lengths",),
-                ports=OpPortContract(tensor_outputs=(TensorGeometry(
-                    PortName("candidate_lengths"), Slot.of(DTypeCode.INT32), Slot.of((valid,)),
-                    storage_bytes=Slot.of(valid * INT32_BYTES),
-                ),)),
+                ports=OpPortContract(tensor_outputs=(
+                    TensorGeometry(
+                        PortName("output"), Slot.of(DTypeCode.INT32),
+                        Slot.of((valid, plan.candidate_topk_blocks)),
+                    ),
+                    TensorGeometry(
+                        PortName("candidate_lengths"), Slot.of(DTypeCode.INT32), Slot.of((valid,)),
+                        storage_bytes=Slot.of(valid * INT32_BYTES),
+                    ),
+                )),
             )
         topk = selection
     elif plan.topk_owner_layer_id >= 0:
         topk = owner(topk_ids, plan.topk_owner_layer_id, "topk",
-                     valid * plan.index_topk * INT32_BYTES)
+                     valid * plan.index_topk * INT32_BYTES,
+                     dtype="int32", shape=(max(1, valid * plan.index_topk),))
     return (folded_store or index_store, _selection_reference(b, topk) if topk is not None else None,
             candidate, pool_weights)

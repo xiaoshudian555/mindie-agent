@@ -283,6 +283,8 @@ def test_arch_governance_repo_map_overrides_refs_root_and_validates_sha(tmp_path
     assert any(v.rule == "AG005" and "not a git blob" in v.message for v in bad_types)
 
 
+# Live shipped-case compilation + leaf ownership probe exceeds 15s tier0 budget on ARM workers.
+@pytest.mark.case_timeout(45)
 def test_governance_checks_live_recipe_and_implementation_ownership():
     assert runtime_checks.verify_ag006_ownership() == ()
 
@@ -812,6 +814,8 @@ def test_ag013_export_receipts_blocks_canned_prose_paths_targets_and_hybrid_labe
     assert any("aiv_ccu_hybrid" in fp for fp in fps)
 
 
+# Full-repo AG014 AST scan exceeds 15s default timeout under A3 -n 64 concurrency.
+@pytest.mark.case_timeout(45)
 def test_ag014_default_on_strict_catches_model_branches_and_allows_non_model_locals(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:

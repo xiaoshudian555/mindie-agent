@@ -24,9 +24,9 @@ from hashlib import sha256
 from itertools import pairwise
 from json import dumps
 from json.encoder import encode_basestring
-from math import isfinite, log2
+from math import isfinite, log2, prod
 from operator import itemgetter
-from re import fullmatch
+from re import compile as compile_regex
 from struct import Struct
 from threading import Lock
 from types import MappingProxyType
@@ -215,12 +215,15 @@ class SortedLabels(tuple[_Label, ...]):
         return tuple(self) <= tuple(other)
 
 
+_DOMAIN_ID_PATTERN = compile_regex(r"[A-Za-z0-9_.:/@+-]+")
+
+
 @dataclass(frozen=True, slots=True)
 class ValidatedDomainId:
     value: str
 
     def __post_init__(self) -> None:
-        if not isinstance(self.value, str) or fullmatch(r"[A-Za-z0-9_.:/@+-]+", self.value) is None:
+        if not isinstance(self.value, str) or _DOMAIN_ID_PATTERN.fullmatch(self.value) is None:
             raise ModelingError(f"invalid_domain_id:{type(self).__name__}:{self.value!r}")
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
@@ -823,7 +826,10 @@ class _CanonicalHashWriter:
         if value is EMPTY_SLOT:
             return _EMPTY_SLOT_WIRE
         if type(value) is str:
-            return self._string(value)
+            if (cached := self._strings.get(value)) is not None:
+                return cached
+            cached = self._strings[value] = encode_basestring(value).encode("utf-8")
+            return cached
         if type(value) is int:
             return (_SMALL_INT_FIELDS[value].data if 0 <= value < _SMALL_INT_WIRE_LIMIT
                     else str(value).encode("ascii"))
@@ -845,16 +851,6 @@ class _CanonicalHashWriter:
             return _SLOT_TAG + self._bytes(value.value) + b"}" if value.present else _EMPTY_SLOT_FRAGMENT.data
         if type(value) is float:
             return b'{"$f64":"' + _float_bits(value).encode("ascii") + b'"}'
-        if type(value) is list:
-            return b"[" + b",".join(map(self._bytes, value)) + b"]"
-        if type(value) is Metric and _is_metric(value):
-            return self._metric(value)
-        if type(value) is frozenset:
-            return b'{"$frozenset":[' + b",".join(sorted(map(self._bytes, value))) + b"]}"
-        if type(value) is Fraction:
-            return f'{{"$fraction":[{value.numerator},{value.denominator}]}}'.encode("ascii")
-        if type(value) is dict:
-            return self._mapping(value)
         identity = id(value)
         if (singleton := _SINGLETON_BYTES.get(identity)) is not None:
             return singleton
@@ -866,6 +862,16 @@ class _CanonicalHashWriter:
             data = write_slots(value, self._bytes)
             self._record_bytes[identity] = (value, data)
             return data
+        if type(value) is list:
+            return b"[" + b",".join(map(self._bytes, value)) + b"]"
+        if type(value) is Metric and _is_metric(value):
+            return self._metric(value)
+        if type(value) is frozenset:
+            return b'{"$frozenset":[' + b",".join(sorted(map(self._bytes, value))) + b"]}"
+        if type(value) is Fraction:
+            return f'{{"$fraction":[{value.numerator},{value.denominator}]}}'.encode("ascii")
+        if type(value) is dict:
+            return self._mapping(value)
         if self._is_known_record(value):
             return self._record_bytes_for(value)
         match value:
@@ -1075,38 +1081,70 @@ def _is_frozen_dataclass(cls: type[object]) -> bool:
             and cls.__dataclass_params__.frozen)
 
 
+_IMMUTABLE_ATOMS: frozenset[type[object]] = frozenset((str, int, bool, float, Fraction, type(None), type(JsonNull.NULL)))
+
+
+def _queue_immutable_children(pending: list[object], children: Iterable[object]) -> None:
+    atoms = _IMMUTABLE_ATOMS
+    for child in children:
+        if child is EMPTY_SLOT:
+            continue
+        ct = type(child)
+        if ct in atoms:
+            continue
+        if ct is Slot:
+            if TYPE_CHECKING:
+                assert _is_slot(child)
+            if child.entries and type(child.entries[0]) not in atoms:
+                pending.append(child.entries[0])
+            continue
+        pending.append(child)
+
+
 def _has_immutable_fields(obj: object) -> bool:
     seen: set[int] = set()
+    atoms = _IMMUTABLE_ATOMS
+    singletons = _SINGLETON_BYTES
     pending = [obj]
     while pending:
         value = pending.pop()
+        if value is EMPTY_SLOT:
+            continue
         cls = type(value)
-        if cls in (str, int, bool, float, Fraction) or value is None or value is JsonNull.NULL:
+        if cls in atoms:
+            continue
+        if cls is Slot:
+            if TYPE_CHECKING:
+                assert _is_slot(value)
+            if value.entries and type(value.entries[0]) not in atoms:
+                pending.append(value.entries[0])
             continue
         identity = id(value)
-        if identity in seen:
+        if identity in singletons or identity in seen:
             continue
         seen.add(identity)
         if cls is tuple or cls is SortedLabels:
             if TYPE_CHECKING:
                 assert _is_tuple(value)
-            pending.extend(value)
+            _queue_immutable_children(pending, value)
         elif cls is frozenset:
             if TYPE_CHECKING:
                 assert _is_frozenset(value)
-            pending.extend(value)
+            _queue_immutable_children(pending, value)
         elif isinstance(value, Enum) and cls.__module__.startswith(_BUILTIN_RECORD_MODULES):
             member: object = value.value
-            pending.append(member)
+            if type(member) not in atoms:
+                pending.append(member)
         elif _is_frozen_dataclass(cls):
             # The default state supplies actual slots, including fields used
             # by canonical projection but omitted from dataclass equality.
             # Reject instance dictionaries and ignore custom pickle hooks.
             state: object = object.__getstate__(value)
-            if state is not None:
-                if not _is_tuple(state) or len(state) != 2 or state[0] is not None or not _is_mapping(state[1]):
-                    return False
-                pending.extend(state[1].values())
+            if state is None:
+                continue
+            if not _is_tuple(state) or len(state) != 2 or state[0] is not None or not _is_mapping(state[1]):
+                return False
+            _queue_immutable_children(pending, state[1].values())
         else:
             return False
     return True
@@ -2691,6 +2729,132 @@ class ResolvedHardwareEnv:
 
 
 _CANN_L1_BACKEND = L1BackendKind(CANN_API_BACKEND)
+DeclaredCoreType: TypeAlias = Literal["AIC", "AIV", "MIX", "HCCL", "AICPU"]
+DeclaredLaunchLayout: TypeAlias = Literal["", "ND", "FRACTAL_NZ"]
+OptionalDTypeCode: TypeAlias = DTypeCode | Literal[""]
+_DECLARED_LAUNCH_LAYOUTS: frozenset[DeclaredLaunchLayout] = frozenset({"", "ND", "FRACTAL_NZ"})
+_SCALE_PORT_NAMES = frozenset({"activation_scales", "scale", "x2_scale", "weight_scale", "pertoken_scale", "per_token_scale"})
+_GAMMA_PORT_NAMES = frozenset({"gamma", "weight"})
+
+
+class _LaunchPortLike(Protocol):
+    port_name: str
+    physical_shape: tuple[int, ...]
+    dtype: DTypeCode
+    storage_format: str
+
+
+def _launch_layout(raw: str) -> DeclaredLaunchLayout:
+    tok = raw.strip().upper()
+    return "FRACTAL_NZ" if tok in {"NZ", "FRACTAL_NZ", "FRACTAL_ZN", "PA_NZ"} or tok.startswith("FRACTAL_NZ_") else "ND"
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectedLaunchPort:
+    physical_shape: tuple[int, ...]
+    dtype: DTypeCode
+    storage_format: DeclaredLaunchLayout
+
+
+@dataclass(frozen=True, slots=True)
+class DeclaredLaunchPort:
+    role: str
+    dtype: OptionalDTypeCode = ""
+    storage_format: DeclaredLaunchLayout = ""
+    source: str = ""
+
+    def to_token(self) -> str:
+        dt = self.dtype.value if isinstance(self.dtype, DTypeCode) else ""
+        return f"{self.role}:{dt}:{self.storage_format}" + (f":{self.source}" if self.source else "")
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {"dtype": encode(self.dtype), "role": encode(self.role), "source": encode(self.source), "storage_format": encode(self.storage_format)}
+
+
+def parse_declared_launch_port(raw: str) -> DeclaredLaunchPort:
+    """Parse ``role:dtype:layout[:source]`` declaratively (fail-closed)."""
+    parts = raw.split(":", 3)
+    if len(parts) not in {3, 4} or not parts[0].strip():
+        raise ModelingError(f"abi_launch_port_token_invalid:{raw!r}")
+    role, dt_raw, layout, source = parts[0].strip(), parts[1].strip().lower(), parts[2].strip().upper(), (parts[3].strip() if len(parts) == 4 else "")
+    if layout not in _DECLARED_LAUNCH_LAYOUTS or (source and not source.startswith("@")):
+        raise ModelingError(f"abi_launch_port_invalid:{raw!r}")
+    return DeclaredLaunchPort(role, parse_optional_dtype_code(dt_raw), "FRACTAL_NZ" if layout == "FRACTAL_NZ" else ("ND" if layout == "ND" else ""), source)
+
+
+@dataclass(frozen=True, slots=True)
+class DeclaredLaunchPortContract:
+    inputs: tuple[DeclaredLaunchPort, ...]
+    outputs: tuple[DeclaredLaunchPort, ...]
+
+    def with_weight_nz(self, enabled: bool) -> "DeclaredLaunchPortContract":
+        if enabled or not any(p.storage_format == "FRACTAL_NZ" for p in (*self.inputs, *self.outputs)):
+            return self
+        return DeclaredLaunchPortContract(
+            tuple(DeclaredLaunchPort(p.role, p.dtype, "ND" if p.storage_format == "FRACTAL_NZ" else p.storage_format, p.source) for p in self.inputs),
+            tuple(DeclaredLaunchPort(p.role, p.dtype, "ND" if p.storage_format == "FRACTAL_NZ" else p.storage_format, p.source) for p in self.outputs),
+        )
+
+    def project(self, input_ports: Sequence[_LaunchPortLike], output_ports: Sequence[_LaunchPortLike]) -> tuple[tuple[ProjectedLaunchPort, ...], tuple[ProjectedLaunchPort, ...]]:
+        in0, out0 = input_ports[0], output_ports[0]
+        weights = tuple(p for p in input_ports if p.port_name.startswith("weight"))
+        scales = tuple(p for p in input_ports if p.port_name in _SCALE_PORT_NAMES)
+        gammas = tuple(p for p in input_ports if p.port_name in _GAMMA_PORT_NAMES)
+        tail = (in0.physical_shape[-1],) if in0.physical_shape else (1,)
+        derived: dict[str, tuple[int, ...]] = {
+            "@rows": in0.physical_shape[:-1] or (1,), "@rows1": (*in0.physical_shape[:-1], 1) if in0.physical_shape else (1,),
+            "@cols": (out0.physical_shape[-1],) if out0.physical_shape else tail, "@rank": (max(1, len(in0.physical_shape)),),
+            "@groups": (weights[0].physical_shape[0],) if weights and len(weights[0].physical_shape) >= 3 else (1,), "@scalar": (1,),
+        }
+
+        def _bind(b: _LaunchPortLike, s: DeclaredLaunchPort, mode: str = "") -> ProjectedLaunchPort:
+            sh, osh = b.physical_shape, out0.physical_shape
+            if mode == "flat" and len(sh) >= 2 and _launch_layout(b.storage_format) == "ND" and (len(input_ports) < 2 or input_ports[0].physical_shape == input_ports[1].physical_shape or sh[-1] == 1):
+                sh = (prod(sh),)
+            elif mode == "2d" and len(sh) == 3 and sh[0] == 1:
+                sh = sh[1:]
+            elif mode == "slice" and len(sh) == 2 and len(osh) == 3 and sh[0] == osh[0] and osh[2] > 0 and sh[1] % osh[2] == 0:
+                sh = (sh[0], sh[1] // osh[2], osh[2])
+            elif mode == "out_shape" and osh:
+                sh = osh
+            return ProjectedLaunchPort(sh, s.dtype if isinstance(s.dtype, DTypeCode) else b.dtype, s.storage_format or _launch_layout(b.storage_format))
+
+        def _resolve(s: DeclaredLaunchPort, same: Sequence[_LaunchPortLike]) -> ProjectedLaunchPort:
+            src, dt, lay = s.source, (s.dtype if isinstance(s.dtype, DTypeCode) else in0.dtype), (s.storage_format or "ND")
+            if src == "@in0_out_shape":
+                return _bind(in0, s, "out_shape")
+            if not src or src in {"@0", "@in0", "@out0", "@in1", "@in1_flat"}:
+                t = same[0] if (not src or src == "@0") else (in0 if src == "@in0" else (out0 if src == "@out0" else (input_ports[1] if len(input_ports) > 1 else in0)))
+                return _bind(t, s, "flat" if src == "@in1_flat" else "")
+            base, _, mode = src[1:].partition("_")
+            if base.isdecimal() and mode in {"", "flat", "2d", "slice"}:
+                if (idx := int(base)) >= len(same):
+                    raise ModelingError(f"abi_launch_port_index_oob:{s.role}:{idx}:{len(same)}")
+                return _bind(same[idx], s, mode)
+            if src == "@weight":
+                if not weights:
+                    raise ModelingError(f"abi_launch_port_weight_missing:{s.role}")
+                return _bind(weights[0], s)
+            if src in {"@scale", "@gamma"} or src.startswith("@name:"):
+                pool = scales if src == "@scale" else (gammas if src == "@gamma" else tuple(p for p in same if p.port_name == src[6:]))
+                if pool:
+                    return _bind(pool[0], s)
+                return ProjectedLaunchPort(derived["@rows"] if src == "@scale" else tail, (s.dtype if isinstance(s.dtype, DTypeCode) else (DTypeCode.FP32 if src == "@scale" else in0.dtype)), lay)
+            if src not in derived:
+                raise ModelingError(f"abi_launch_port_source_unknown:{src!r}")
+            return ProjectedLaunchPort(derived[src], dt, lay)
+
+        return tuple(_resolve(s, input_ports) for s in self.inputs), tuple(_resolve(s, output_ports) for s in self.outputs)
+
+    def to_dict(self) -> JsonObject:
+        return {"inputs": [p.to_token() for p in self.inputs], "outputs": [p.to_token() for p in self.outputs]}
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {"inputs": encode(self.inputs), "outputs": encode(self.outputs)}
+
+
+_SLICE_LAUNCH_PORTS = Slot.of(DeclaredLaunchPortContract((DeclaredLaunchPort("self", "", "ND", "@0_slice"), DeclaredLaunchPort("offsets", DTypeCode.INT64, "ND", "@rank"), DeclaredLaunchPort("size", DTypeCode.INT64, "ND", "@rank")), (DeclaredLaunchPort("out", "", "ND", "@0"),)))
+_CAST_LAUNCH_PORTS = Slot.of(DeclaredLaunchPortContract((DeclaredLaunchPort("x", "", "ND", "@in0_out_shape"),), (DeclaredLaunchPort("y", "", "ND", "@0"),)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -2714,6 +2878,8 @@ class _ResolvedAbiCapabilityFields:
     hccl_expansion_mode: Slot[HcclOpExpansionMode] = Slot()
     device_kernel_expansion: tuple[str, ...] = field(default_factory=tuple)
     l1_backend: L1BackendKind = _CANN_L1_BACKEND
+    declared_core_type: Slot[DeclaredCoreType] = EMPTY_SLOT
+    declared_launch_ports: Slot[DeclaredLaunchPortContract] = EMPTY_SLOT
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -2740,26 +2906,20 @@ class ResolvedAbiCapability(_ResolvedAbiCapabilityFields):
         hccl_expansion_mode: Slot[HcclOpExpansionMode] = EMPTY_SLOT,
         device_kernel_expansion: Iterable[str] = (),
         l1_backend: L1BackendKind | str = _CANN_L1_BACKEND,
+        declared_core_type: Slot[DeclaredCoreType] = EMPTY_SLOT,
+        declared_launch_ports: Slot[DeclaredLaunchPortContract] = EMPTY_SLOT,
     ) -> None:
+        exp = tuple(device_kernel_expansion)
+        if not declared_launch_ports.present:
+            declared_launch_ports = _SLICE_LAUNCH_PORTS if exp == ("Slice",) else (_CAST_LAUNCH_PORTS if exp == ("Cast",) else declared_launch_ports)
         _ResolvedAbiCapabilityFields.__init__(
-            self,
-            implementation_id=implementation_id,
-            aclnn_symbol=aclnn_symbol,
-            abi_available=abi_available,
-            fallback_reason=fallback_reason,
-            launch_path=launch_path,
-            binding_origin=binding_origin,
-            comm_quant_mode=comm_quant_mode,
-            fused_mc2_mode=fused_mc2_mode,
-            mc2_comm_alg=mc2_comm_alg,
-            upstream_source_ref=upstream_source_ref,
-            active_feature_flags=SortedLabels(active_feature_flags),
-            abi_id=abi_id,
-            abi_verification_basis=abi_verification_basis,
-            hccl_expansion_mode=hccl_expansion_mode,
-            device_kernel_expansion=tuple(device_kernel_expansion),
-            l1_backend=L1BackendKind(l1_backend),
+            self, implementation_id=implementation_id, aclnn_symbol=aclnn_symbol, abi_available=abi_available, fallback_reason=fallback_reason, launch_path=launch_path, binding_origin=binding_origin, comm_quant_mode=comm_quant_mode, fused_mc2_mode=fused_mc2_mode, mc2_comm_alg=mc2_comm_alg, upstream_source_ref=upstream_source_ref, active_feature_flags=SortedLabels(active_feature_flags), abi_id=abi_id, abi_verification_basis=abi_verification_basis, hccl_expansion_mode=hccl_expansion_mode, device_kernel_expansion=exp, l1_backend=L1BackendKind(l1_backend), declared_core_type=declared_core_type, declared_launch_ports=declared_launch_ports,
         )
+
+    def project_launch_ports(self, input_ports: Sequence[_LaunchPortLike], output_ports: Sequence[_LaunchPortLike]) -> tuple[tuple[ProjectedLaunchPort, ...], tuple[ProjectedLaunchPort, ...]]:
+        if self.declared_launch_ports.present and input_ports and output_ports:
+            return self.declared_launch_ports.value.project(input_ports, output_ports)
+        return tuple(ProjectedLaunchPort(p.physical_shape, p.dtype, _launch_layout(p.storage_format)) for p in input_ports), tuple(ProjectedLaunchPort(p.physical_shape, p.dtype, _launch_layout(p.storage_format)) for p in output_ports)
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -2770,6 +2930,8 @@ class ResolvedAbiCapability(_ResolvedAbiCapabilityFields):
             "active_feature_flags": encode(self.active_feature_flags),
             "binding_origin": encode(self.binding_origin),
             "comm_quant_mode": encode(self.comm_quant_mode),
+            "declared_core_type": encode(self.declared_core_type),
+            "declared_launch_ports": encode(self.declared_launch_ports),
             "device_kernel_expansion": encode(self.device_kernel_expansion),
             "fallback_reason": encode(self.fallback_reason),
             "fused_mc2_mode": encode(self.fused_mc2_mode),

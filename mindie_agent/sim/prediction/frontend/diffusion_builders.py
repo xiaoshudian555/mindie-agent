@@ -59,6 +59,7 @@ from mindie_agent.sim.ir.op_extended_contracts import (
 from mindie_agent.sim.ir.op_semantics import AuxiliaryModelSemantics, RotaryPositionalSemantics
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.prediction.body_defaults import TargetGraphSet
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.prediction.topology import Topology
 from mindie_agent.sim.prediction.transforms import activation_quantization
 from mindie_agent.sim.prediction.values.rewrite import add_input_ports
@@ -69,6 +70,7 @@ from mindie_agent.sim.schema.operators import (
     OpSpec,
     operator_choice,
 )
+from mindie_agent.sim.schema.tensors import TensorLayout
 
 if TYPE_CHECKING:
     from mindie_agent.sim.catalog.weight_terms import WeightTerm
@@ -510,27 +512,35 @@ def _attention_score(
         mask_bytes = shard.batch * heads * (seq // plan.sparse_block_size) * plan.sparse_keep_blocks * 4
         abi = _SPARSE_ATTENTION_SYMBOL
     pairs = shard.batch * seq * selected
-    shape = (seq, kv_seq, heads, dim)
     tensor_bytes = shard.batch * seq * heads * dim * shard.element_bytes
     read = tensor_bytes + 2 * tensor_bytes * plan.ring + mask_bytes
-    op = OpSpec(
-        precision_abi=EMPTY_SLOT,
-        op_id=f"{prefix}.attention.0", family="attention", phase=PHASE,
-        stage=0, layer=layer, requests=shard.requests,
-        deps=tuple({port['op']: None for port in ports}),
-        semantic_shape=shape,
-        local_shape=shape, padded_shape=shape, launch_shape=shape,
+    dtype_code = parse_dtype_code(shard.dtype)
+    builder = LogicalGraphBuilder(
+        prefix=prefix, layer_idx=layer, role="denoise", stage=0, requests=shard.requests,
+    )
+    q_val = builder.input("q", (shard.batch * seq, heads, dim), dtype_code)
+    k_val = builder.input("k", (kv_seq, heads, dim), dtype_code)
+    v_val = builder.input("v", (kv_seq, heads, dim), dtype_code)
+    builder.attention(
+        q_val, k_val, v_val, kind="attention", v_head_dim=dim, output_dtype=Slot.of(dtype_code),
+        kv_layout="ND", output_layout=Slot.of(TensorLayout.contiguous((shard.batch * seq, heads * dim))),
+        name="attention.0", recipe="dit_flash_attention",
+    )
+    (bridged,) = builder.emit_op_spec_bridge(phase="denoise_step")
+    op = replace(
+        bridged, deps=tuple({port["op"]: None for port in ports}), dtype=shard.dtype,
         flops=4 * pairs * heads * dim, vector_ops=_SOFTMAX_OPS_PER_SCORE * pairs * heads,
         hbm_bytes=read + tensor_bytes, mte2_bytes=read, mte3_bytes=tensor_bytes,
-        recipe="dit_flash_attention", dtype=shard.dtype,
-        ports=OpPortContract(
+        ports=replace(
+            bridged.ports, input_bindings=EMPTY_SLOT,
             primary_output=Slot.of(PortName("out")) if sparse else EMPTY_SLOT,
-            output_shape=Slot.of((shard.batch * seq, heads * dim)),
         ),
         quant=OpQuantContract(kv_cache_dtype=Slot.of(DTypeCode(shard.dtype))),
         execution=OpExecutionContract(
             lowering=OpLoweringContract(abi_id=Slot.of(abi)),
             attention=OpAttentionContract(
+                query_rows=Slot.of(seq), context_rows=Slot.of(kv_seq),
+                heads=Slot.of(heads), head_dim=Slot.of(dim), v_head_dim=Slot.of(dim),
                 noncausal=Slot.of(True), attention_batch=Slot.of(shard.batch), kv_layout=Slot.of("ND"),
                 sequences=(SequenceLengthPair(seq, kv_seq),) * shard.batch, local_pairs=Slot.of(pairs),
                 kv_block_size=Slot.of(plan.sparse_block_size) if plan.sparse_block_size is not None else EMPTY_SLOT,
@@ -660,22 +670,25 @@ def _activation_view(
     shard: _Shard, op_id: str, source: OpSpec, layer: int, shape: tuple[int, ...],
     strides: tuple[int, ...] | None, offset: int,
 ) -> OpSpec:
-    view = OpSpec(
-        precision_abi=EMPTY_SLOT,
-        op_id=op_id, family="tensor_view", phase=PHASE, stage=0, layer=layer,
-        requests=shard.requests, deps=(source.op_id,), semantic_shape=shape,
-        local_shape=shape, padded_shape=shape, launch_shape=shape, recipe="row_view", dtype=shard.dtype,
-    )
+    dtype_code = parse_dtype_code(shard.dtype)
     source_port = source.ports.primary_output.value_or(PortName("output"))
-    return view.with_ports(OpPortContract(
-        primary_output=Slot.of(PortName("output")), materialized=Slot.of(False),
-        alias_of=Slot.of(NodeId(source.op_id)),
-        tensor_outputs=(TensorGeometry(
-            PortName("output"), dtype=Slot.of(DTypeCode(shard.dtype)), shape=Slot.of(shape),
-            layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of(shape), strides=strides or (), offset=offset)),
-            producer=Slot.of(NodeId(source.op_id)), producer_port=Slot.of(source_port), storage_bytes=Slot.of(0),
-        ),),
-    ))
+    lay = TensorLayout(shape=shape, strides=strides, offset=offset) if strides is not None else TensorLayout.contiguous(shape)
+    builder = LogicalGraphBuilder(layer_idx=layer, role="denoise", stage=0, requests=shard.requests)
+    src_val = builder.input("x", shape, dtype_code, producer=NodeId(source.op_id), port=source_port, layout=lay)
+    builder.materialize_view(src_val, name=op_id, recipe="row_view")
+    (bridged,) = builder.emit_op_spec_bridge(phase="denoise_step")
+    return replace(
+        bridged, family="tensor_view", dtype=shard.dtype,
+        ports=OpPortContract(
+            primary_output=Slot.of(PortName("output")), materialized=Slot.of(False),
+            alias_of=Slot.of(NodeId(source.op_id)), tensor_inputs=bridged.ports.tensor_inputs,
+            tensor_outputs=(TensorGeometry(
+                PortName("output"), dtype=Slot.of(dtype_code), shape=Slot.of(shape),
+                layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of(shape), strides=strides or (), offset=offset)),
+                producer=Slot.of(NodeId(source.op_id)), producer_port=Slot.of(source_port), storage_bytes=Slot.of(0),
+            ),),
+        ),
+    )
 
 
 def _gate_residual(

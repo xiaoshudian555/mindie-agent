@@ -200,19 +200,15 @@ def _operand_box(name: str, shape: tuple[int, ...], views: Sequence[TensorGeomet
 
 
 def _attention_work(source: OpSpec) -> tuple[int | None, int, int, int]:
-    attention = source.execution.attention
-    local = source.local_shape
-    call = attention.attention_contract
+    attention, local = source.execution.attention, source.local_shape
+    call, traffic = attention.attention_contract, attention.attention_traffic_plan
     geometry = call.value.geometry if call.present else None
-    traffic = attention.attention_traffic_plan
-    pairs = attention.local_pairs if attention.local_pairs.present else traffic.value.local_pairs if traffic.present else EMPTY_SLOT
-    if not pairs.present:
-        pairs = attention.attention_score_pairs
-    heads = attention.heads.value_or(geometry.num_q_heads if geometry is not None else local[2] if len(local) >= 4 else 0)
-    qk = attention.head_dim.value_or(geometry.head_dim if geometry is not None else local[3] if len(local) >= 4 else 0)
-    pv = attention.v_head_dim.value_or(attention.value_head_dim.value_or(
-        geometry.v_head_dim if geometry is not None else local[4] if len(local) >= 5 else qk,
-    ))
+    pairs = attention.local_pairs if attention.local_pairs.present else traffic.value.local_pairs if traffic.present else attention.attention_score_pairs
+    q_port = next((p.shape.value for p in source.ports.tensor_inputs if p.shape.present and p.port.value in {"q", "query"}), ())
+    out_port = source.ports.tensor_outputs[0].shape.value if source.ports.tensor_outputs and source.ports.tensor_outputs[0].shape.present else ()
+    heads = attention.heads.value_or(geometry.num_q_heads if geometry is not None else local[2] if len(local) >= 4 else q_port[-2] if len(q_port) >= 3 else out_port[-2] if len(out_port) >= 3 else 0)
+    qk = attention.head_dim.value_or(geometry.head_dim if geometry is not None else local[3] if len(local) >= 4 else q_port[-1] if q_port else 0)
+    pv = attention.v_head_dim.value_or(attention.value_head_dim.value_or(geometry.v_head_dim if geometry is not None else local[4] if len(local) >= 5 else out_port[-1] if out_port else qk))
     if geometry is not None:
         qk, pv = geometry.arithmetic_widths()
     elif attention.kv_lora_rank.present and attention.rotary_dim.present and not attention.unabsorbed_mla_prefill.value_or(False):
@@ -331,6 +327,11 @@ def _source_rotary_arithmetic(source: OpSpec, dtype: str) -> tuple[int, int]:
     )
 
 
+def _source_input_shape(source: OpSpec) -> tuple[int, ...]:
+    pts, src = source.ports.tensor_inputs, source.ports.source_layout
+    return pts[0].shape.value if pts and pts[0].shape.present else src.value.shape.value if src.present and src.value.shape.present else source.ports.input_shape.value
+
+
 def _source_vector_arithmetic(source: OpSpec, dtype: str) -> tuple[int, int, int, int] | None:
     shape = source.local_shape
     call = source.execution.attention.attention_contract
@@ -369,13 +370,13 @@ def _source_vector_arithmetic(source: OpSpec, dtype: str) -> tuple[int, int, int
         active_rows = source.execution.token_work.expected_rows.value_or(float(prod(shape[:-1])))
         return (*group_quant_work(active_rows, shape[-1], source.quant.activation_group_size.value), 0, 0)
     if source.recipe == "sequence_parallel_right_pad" and source.ports.target_layout.present:
-        input_rows, width = source.ports.input_shape.value
+        input_rows, width = _source_input_shape(source)
         return sequence_right_pad_work(input_rows, source.ports.target_layout.value.storage_shape.value[0], width), 0, 0, 0
     if source.recipe in {"router_group_score_top2", "router_group_topk", "router_expert_topk"}:
         rows, selected = shape
         mode: RouterTopkMode = ("group_score" if source.recipe == "router_group_score_top2" else
                                 "group_topk" if source.recipe == "router_group_topk" else "expert_topk")
-        return 0, 0, 0, router_topk_work(rows, prod(source.ports.input_shape.value[1:]), selected, mode)
+        return 0, 0, 0, router_topk_work(rows, prod(_source_input_shape(source)[1:]), selected, mode)
     if source.recipe in {"embedding", "markov_embedding"}:
         return (prod(shape[:-1]) if shape else 0), 0, 0, 0
     if source.family == "sigmoid":

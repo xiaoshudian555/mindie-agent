@@ -39,6 +39,7 @@ from mindie_agent.sim.ir.leaf_program import (
     PipePlacement,
     PipeWorkTerm,
     ResourceWorkTerms,
+    StageRole,
     SyncEdge,
     fabric_pipe_work,
 )
@@ -198,6 +199,7 @@ class WireRoundTraffic:
     wire_bytes: int = 0
     status_bytes_per_peer: int = 0
     active_fanout: int = 0
+    reduce_prefix: str = ""
 
     def __post_init__(self) -> None:
         if any(c < 0 for c in (self.reduced_bytes, self.busiest_pair_bytes, self.busiest_endpoint_bytes, self.wire_bytes, self.status_bytes_per_peer, self.active_fanout)):
@@ -218,6 +220,7 @@ class WireExchangeOptions:
     active_aiv_units: int = 0
     aicpu_launch_floor_ms: float = field(default_factory=float)
     charge_aicpu_launch: bool = True
+    collective_stage_labels: bool = False
 
     def __post_init__(self) -> None:
         if self.slice_window_bytes < 0 or self.active_aiv_units < 0 or self.reduce_elements_per_block < 1 or self.reduce_block_bytes < 1:
@@ -735,12 +738,12 @@ def emit_wire_exchange_stages(
         launch_ms = compute_aicpu_launch_ms(
             base_ms, options.captured, len(route.ranks), total_links, outer_slices, route.event_us,
         )
-        _emit(LeafStageSpec("aicpu_p2p_launch" if options.collective in _P2P_COLLECTIVES else "aicpu_launch", ResourceWorkTerms(aicpu_ms=launch_ms), keep_empty=True))
+        _emit(LeafStageSpec("aicpu_p2p_launch" if options.collective in _P2P_COLLECTIVES else "aicpu_launch", ResourceWorkTerms(aicpu_ms=launch_ms), keep_empty=True, stage_role=StageRole.WIRE_LAUNCH))
     if not is_ccu and options.charge_startup:
         if is_aiv and startup_us + route.aiv_barrier_us > 0.0:
-            _emit(LeafStageSpec("aiv_rendezvous", latency_ms=(startup_us + route.aiv_barrier_us) / 1_000.0, keep_empty=True))
+            _emit(LeafStageSpec("aiv_rank_barrier" if options.collective_stage_labels else "aiv_rendezvous", latency_ms=(startup_us + route.aiv_barrier_us) / 1_000.0, keep_empty=True, stage_role=StageRole.RANK_BARRIER))
         elif not is_aiv and startup_us > 0.0:
-            _emit(LeafStageSpec("wire_startup", latency_ms=startup_us / 1_000.0, keep_empty=True))
+            _emit(LeafStageSpec("wire_startup", latency_ms=startup_us / 1_000.0, keep_empty=True, stage_role=StageRole.WIRE_STARTUP))
 
     dup_prefix = len({rd.stage_prefix for _, rd, _, _, _ in active_rounds}) != len(active_rounds)
     round_ports = [(_aggregate_port_bytes(route, rd.outgoing, "tx"), _aggregate_port_bytes(route, rd.incoming, "rx")) for _, rd, _, _, _ in active_rounds]
@@ -752,7 +755,7 @@ def emit_wire_exchange_stages(
             ccu_exec: Literal["ccu_ms", "ccu_sched"] = "ccu_ms" if executor == "ccu_ms" else "ccu_sched"
             pre_us, ccu_red_us, ccu_post_us = _ccu_slice_sync_us(route, ccu_exec, options, slice_shard_bytes=_partition_int(max_pair, outer_slices, s_idx), fast_single_loop=fast_single)
             if options.charge_startup or outer_slices > 1:
-                _emit(LeafStageSpec(f"ccu_presync{s_tag}", latency_ms=pre_us / 1_000.0, keep_empty=True))
+                _emit(LeafStageSpec("publish_peer_buffers" if (options.collective_stage_labels and s_idx == 0) else f"ccu_presync{s_tag}", latency_ms=pre_us / 1_000.0, keep_empty=True, stage_role=StageRole.CCU_PRESYNC))
         for (r_idx, rd, rd_pair, rd_end, rd_wire), (tx_ports, rx_ports) in zip(active_rounds, round_ports, strict=True):
             tag = f"{rd.stage_prefix}.r{r_idx}{s_tag}" if dup_prefix else f"{rd.stage_prefix}{s_tag}"
             tx_terms, s_tx = _slice_port_terms(tx_ports, "hccl_tx", outer_slices, s_idx)
@@ -764,15 +767,16 @@ def emit_wire_exchange_stages(
             hbm_r, hbm_w = (float(s_tx), float(max(0, s_rx - s_red))) if options.charge_memory_copy else (0.0, 0.0)
             work = ResourceWorkTerms(mte2_aiv_bytes=hbm_r if is_aiv else 0.0, mte3_bytes=hbm_w if is_aiv else 0.0, hbm_read_bytes=hbm_r, hbm_write_bytes=hbm_w, extended=(*tx_terms, *rx_terms))
             deliveries = tuple(DeliveryTerm(k, float(v)) for k, v in (("hccl_tx_bytes", s_tx), ("hccl_rx_bytes", s_rx)) if v > 0)
-            _emit(LeafStageSpec(f"{tag}.exchange", work, latency_ms=transit_us / 1_000.0, latency_from_first_service=True, keep_empty=True, placement=aiv_placement, deliveries=deliveries), kind="data")
+            _emit(LeafStageSpec(tag if options.collective_stage_labels else f"{tag}.exchange", work, latency_ms=transit_us / 1_000.0, latency_from_first_service=True, keep_empty=True, placement=aiv_placement, deliveries=deliveries, stage_role=StageRole.WIRE_EXCHANGE), kind="data")
             if s_red > 0:
                 red_ops = (s_red // options.reduce_block_bytes) * options.reduce_elements_per_block
                 rb = float(s_red) if options.charge_memory_copy else 0.0
                 red_work = ResourceWorkTerms(aiv_ops_by_dtype=((options.reduce_precision, float(red_ops)),) if is_aiv and red_ops > 0 else (), mte2_aiv_bytes=rb if is_aiv else 0.0, mte3_bytes=rb if is_aiv else 0.0, hbm_read_bytes=rb, hbm_write_bytes=rb)
                 red_ms = ccu_red_us / 1_000.0 if is_ccu else (route.aiv_barrier_us / 1_000.0 if is_aiv else 0.0)
-                _emit(LeafStageSpec(f"{tag}.reduce", red_work, latency_ms=red_ms, keep_empty=True, placement=aiv_placement), kind="data")
+                red_id = f"{rd.reduce_prefix}{f'.r{r_idx}' if dup_prefix else ''}{s_tag}" if (options.collective_stage_labels and rd.reduce_prefix) else f"{tag}.reduce"
+                _emit(LeafStageSpec(red_id, red_work, latency_ms=red_ms, keep_empty=True, placement=aiv_placement, stage_role=StageRole.WIRE_REDUCE), kind="data")
         if is_ccu and (options.charge_startup or outer_slices > 1):
-            _emit(LeafStageSpec(f"ccu_postsync{s_tag}", latency_ms=ccu_post_us / 1_000.0, keep_empty=True))
+            _emit(LeafStageSpec(f"ccu_postsync{s_tag}", latency_ms=ccu_post_us / 1_000.0, keep_empty=True, stage_role=StageRole.CCU_POSTSYNC))
 
     return WireExchangeEmission(tuple(stages), tuple(edges), link_floor_us, startup_us, total_tx, total_rx, outer_slices)
 

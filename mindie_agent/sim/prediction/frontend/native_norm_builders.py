@@ -22,6 +22,7 @@ from mindie_agent.sim.ir.bindings import DTypeCode, PortName
 from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
 from mindie_agent.sim.ir.leaf_specs import mx_quant_terms, vector_cast
+from mindie_agent.sim.ir.op_contracts import OpQuantContract
 from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
     NativeCallDeclaration,
@@ -223,7 +224,7 @@ def _quant_contract(
         raise ModelingError(
             f"ascend_native_norm_quant_gamma_dtype_mismatch:{family}:{dtype}:{gamma_dtype}")
     output = fields.output_format.text_or("")
-    if family == "add_rmsnorm_quant" and output == "int8":
+    if family in {"add_rmsnorm_quant", "rmsnorm_quant"} and output == "int8":
         if (fields.activation_group_size.value_or(0) != width
                 or fields.activation_scale_format.text_or("") != "fp32"
                 or fields.activation_scale_shape.value_or(()) != (rows,)
@@ -233,8 +234,9 @@ def _quant_contract(
         payload = rows * width
         scale = rows * _FP32_BYTES
         return {
-            "kind": "AddRmsNormDynamicQuant",
-            "family": "add_rmsnorm_quant",
+            "kind": ("AddRmsNormDynamicQuant" if family == "add_rmsnorm_quant"
+                     else "RmsNormDynamicQuant"),
+            "family": family,
             "quant_groups": 1,
             "quant_group_size": width,
             "payload_bytes": payload,
@@ -251,9 +253,6 @@ def _quant_contract(
         if bias:
             raise ModelingError(
                 "ascend_native_norm_mx_quant_beta_not_in_declared_abi")
-    elif family == "rmsnorm_quant" and output == "int8":
-        raise ModelingError(
-            "ascend_native_norm_plain_int8_quant_kernel_not_established")
     else:
         raise ModelingError("ascend_native_norm_quantization_domain_not_supported")
     if (fields.activation_group_size.value_or(0) != _MX_GROUP
@@ -315,6 +314,28 @@ def _native_vector_work(
         operands, native_norm_vector_ops=Slot.of(float(norm)), native_norm_quant_vector_ops=Slot.of(float(quant_work)),
         native_norm_extra_vector_ops=Slot.of(float(extra_work)),
     )
+
+
+def gamma_shift_op(
+    op: OpSpec, width: int, shift: float, dtype: str | None = None, *,
+    op_id: str | None = None, recipe_name: str = "gemma_gamma_shift",
+) -> OpSpec:
+    """The caller-side ``aclnnAdds(gamma, shift)`` launch of a unit-offset (Gemma) RMSNorm weight."""
+    lowering = op.execution.lowering
+    code = dtype or op.dtype
+    gamma = vector_op(
+        op_id=op_id or (op.op_id + ".gamma_shift"), deps=(), stage=op.stage, layer=op.layer,
+        requests=op.requests, elements=width, ops_per_element=1, dtype=code,
+        family="elementwise", phase=op.phase, recipe=recipe_name, shape=Slot.of((width,)),
+        read_bytes_override=Slot.of(width * dtype_bytes(code)),
+        write_bytes_override=Slot.of(width * dtype_bytes(code)),
+        quant_contract=OpQuantContract(weight_offset=Slot.of(shift)),
+        execution=OpExecutionContract(lowering=replace(
+            OpExecutionContract().lowering, native_source=Slot.of(GAMMA_SOURCE),
+            structure_block=lowering.structure_block, structure_role=lowering.structure_role,
+        )),
+    )
+    return replace(gamma, stream=op.stream)
 
 
 def lower_op(
@@ -428,19 +449,8 @@ def lower_op(
     deps = op.deps
     prefix: list[OpSpec] = []
     if shift:
-        gamma = vector_op(
-            op_id=op.op_id + ".gamma_shift", deps=(), stage=op.stage, layer=op.layer,
-            requests=op.requests, elements=width, ops_per_element=1, dtype=op.dtype,
-            family="elementwise", phase=op.phase, recipe="gemma_gamma_shift", shape=Slot.of((width,)),
-            read_bytes_override=Slot.of(width * dtype_bytes(op.dtype)),
-            write_bytes_override=Slot.of(width * dtype_bytes(op.dtype)),
-            quant_contract=replace(op.quant, weight_offset=Slot.of(shift)),
-            execution=OpExecutionContract(lowering=replace(
-                OpExecutionContract().lowering, native_source=Slot.of(GAMMA_SOURCE),
-                structure_block=lowering.structure_block, structure_role=lowering.structure_role,
-            )),
-        )
-        prefix.append(replace(gamma, stream=op.stream))
+        gamma = gamma_shift_op(op, width, shift)
+        prefix.append(gamma)
         deps = (*deps, gamma.op_id)
     selected = replace(
         op, deps=deps, vector_ops=vector_ops,

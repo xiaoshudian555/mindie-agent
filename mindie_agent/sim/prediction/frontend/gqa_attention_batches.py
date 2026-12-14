@@ -54,8 +54,10 @@ from mindie_agent.sim.prediction.frontend.gqa_cache_builders import _view_store_
 from mindie_agent.sim.prediction.frontend.gqa_request_geometry import (
     _build_gqa_requests,
     _gqa_rank_work,
+    _logical_role,
 )
 from mindie_agent.sim.prediction.frontend.gqa_sparse_attention import _emit_qsa_fia_group
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 
 if TYPE_CHECKING:
     from mindie_agent.sim.catalog.cache_format import CacheFormat
@@ -317,6 +319,14 @@ def _bind_dense_fia_prefill_op(
     )
 
 
+def _batch_sequence_pair(op: OpSpec) -> SequenceLengthPair:
+    k_port = next((p for p in op.ports.tensor_inputs if p.port.value in {"k", "key"} and p.shape.present and p.shape.value), None)
+    if k_port is not None:
+        q_rows = op.execution.attention.query_rows.value_or(op.local_shape[0] if op.local_shape else 0)
+        return SequenceLengthPair(q_rows, k_port.shape.value[0])
+    return SequenceLengthPair(op.local_shape[0], op.local_shape[1])
+
+
 def _finalize_gqa_group_batches(
     ops: list[OpSpec], batches: list[OpSpec], *, grp_prefix: str, grp_reqs: tuple[str, ...],
     grp_views: tuple[RequestView, ...], grp_hist_valid: int, indexed_views: _IndexedViews,
@@ -349,7 +359,8 @@ def _finalize_gqa_group_batches(
             default=0,
         )
         max_phys_kv = max((int(v.physical_kv_len) for v in grp_views), default=0)
-        pad_shape = (max(grp_hist_valid, grp_phys), max(max_kv, max_phys_kv), heads, width)
+        pad_q = max(grp_hist_valid, grp_phys)
+        pad_kv = max(rank_rows[sel_r], max_kv, max_phys_kv)
         if TYPE_CHECKING:
             assert key_fmt is not None and value_fmt is not None
         base = batches[0]
@@ -373,7 +384,7 @@ def _finalize_gqa_group_batches(
             use_global_q=chunked_pf_pcp, selected_topk=eff_topk,
             selected_rows_by_view=selected_rows_by_view,
         )
-        sequences = tuple(SequenceLengthPair(op.local_shape[0], op.local_shape[1]) for op in batches)
+        sequences = tuple(_batch_sequence_pair(op) for op in batches)
         query_bytes = max(0.0, sum(op.mte2_bytes for op in batches) - kv_mte2_total)
         traffic = AttentionTrafficPlan(
             sequences=sequences, local_pairs=Slot.of(int(rank_pairs[sel_r])),
@@ -382,16 +393,48 @@ def _finalize_gqa_group_batches(
             output_bytes=Slot.of(sum(op.mte3_bytes for op in batches)),
             score_flops=Slot.of(sum(op.flops for op in batches)), cpa_sharded=Slot.of(eff_cp > 1),
         )
+        out_dtype = parse_dtype_code(base.dtype)
+        q_dtype = base.quant.query_dtype.value_or(out_dtype)
+        kv_dtype = base.quant.kv_cache_dtype.value_or(out_dtype)
+        ssa = LogicalGraphBuilder(
+            layer_idx=base.layer, role=_logical_role(base.phase),
+            stage=base.stage, requests=grp_reqs,
+        )
+        q_val = ssa.input("q", (grp_hist_valid, heads, width), q_dtype)
+        k_val = ssa.input("k", (rank_rows[sel_r], kv_heads, width), kv_dtype)
+        v_val = ssa.input("v", (rank_rows[sel_r], kv_heads, v_width), kv_dtype)
+        ssa.attention(
+            q_val, k_val, v_val, kind="attention", v_head_dim=v_width,
+            output_dtype=Slot.of(out_dtype), return_lse=("lse" in batched_returns),
+            global_kv_rows=Slot.of(max_kv), physical_query_rows=Slot.of(pad_q),
+            physical_kv_rows=Slot.of(pad_kv), name=batched_op_id, recipe=base.recipe,
+        )
+        (bridged,) = ssa.emit_op_spec_bridge()
+        has_view_output = (
+            tensor_view.present and tensor_view.value.output.present
+            and tensor_view.value.output.value.shape.present
+        )
+        batched_port_contract = (
+            replace(base.ports, tensor_inputs=bridged.ports.tensor_inputs,
+                    output_layout=bridged.ports.output_layout)
+            if has_view_output
+            else replace(base.ports, tensor_inputs=bridged.ports.tensor_inputs,
+                         tensor_outputs=bridged.ports.tensor_outputs,
+                         output_layout=bridged.ports.output_layout)
+        )
         batched = replace(
-            base, op_id=batched_op_id, deps=batched_deps, requests=grp_reqs,
-            returns=batched_returns,
-            semantic_shape=(grp_hist_valid, max_kv, heads, width),
-            local_shape=(grp_hist_valid, rank_rows[sel_r], heads, width),
-            padded_shape=pad_shape, launch_shape=pad_shape,
+            bridged,
+            phase=base.phase, deps=batched_deps, returns=batched_returns,
+            dtype=base.dtype, layout=base.layout, stream=base.stream,
+            source_boundary=base.source_boundary, precision_abi=base.precision_abi,
+            semantics=base.semantics, capture=base.capture, provenance=base.provenance,
+            notes=base.notes, quant=base.quant, sharding=base.sharding,
+            ports=batched_port_contract,
             execution=replace(
                 base.execution,
                 attention=replace(
                     base.execution.attention, sequences=sequences, query_rows=Slot.of(grp_hist_valid),
+                    context_rows=Slot.of(max_kv),
                     attention_tensor_view=tensor_view,
                     physical_query_rows=Slot.of(grp_phys), heads=Slot.of(heads), head_dim=Slot.of(width),
                     v_head_dim=Slot.of(v_width), kv_sweeps=Slot.of(sum(sweeps_by_view)),

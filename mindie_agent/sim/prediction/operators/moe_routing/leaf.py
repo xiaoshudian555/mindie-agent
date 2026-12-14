@@ -28,7 +28,7 @@ from typing import Final, Literal, Protocol
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.ir import DieMicroarchSpec, PrimitiveId, ResolvedHardwareEnv
-from mindie_agent.sim.ir.bindings import PortName
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureAndCalibrationLineage,
@@ -892,33 +892,29 @@ def _unpermute(
     return rows, choices, reads, writes, (_vector("weighted_reduce", rows * (ops + casts + top_k), combine_ms),), copies
 
 
+_GROUP_SCORE_INPUT_RANK: Final = 3
+_TOPK_DUAL_OUTPUT_PORTS: Final = 2
+_EXPERT_ID_OUTPUT_PORT: Final = "ids"
+
+
 def _topk_sort_elements(
-    spec: VectorNormKernelSpec | MoeRoutingKernelSpec,
-    op: PhysicalKernelOp,
-    rows: int,
-    width: int,
-    scanned_sort: int,
+    spec: VectorNormKernelSpec | MoeRoutingKernelSpec, op: PhysicalKernelOp,
+    rows: int, width: int, scanned_sort: int,
 ) -> int:
-    """Derive exact sort element-ops from typed TopK spec, recipe, and bound tensor ports."""
+    """Derive exact sort element-ops from typed TopK spec, logical attributes, and bound tensor ports."""
     if scanned_sort:
         return scanned_sort
     if spec.kind != "vector_norm":
         return rows * width
     in_shape = op.input_ports[0].logical_shape if op.input_ports and op.input_ports[0].logical_shape else ()
     input_width = in_shape[-1] if in_shape else width
-    recipe = op.logical_attrs.source_recipe.value_or("")
-    if recipe == "router_group_score_top2":
-        experts = math.prod(in_shape[1:]) if len(in_shape) >= 2 else input_width
-        return router_topk_work(rows, experts, width, "group_score")
-    if recipe == "router_group_topk":
-        return router_topk_work(rows, input_width, width, "group_topk")
-    if recipe in {"router_expert_topk", "select_expert_logits"} or spec.output_dtype in {"int32", "int64"}:
-        selected = op.logical_attrs.top_k.value_or(width)
-        return router_topk_work(rows, input_width, selected, "expert_topk")
-    if len(op.output_ports) == 2:
+    if len(in_shape) >= _GROUP_SCORE_INPUT_RANK and len(op.output_ports) <= 1 and spec.output_dtype not in {DTypeCode.INT32, DTypeCode.INT64}:
+        return router_topk_work(rows, math.prod(in_shape[1:]), width, "group_score")
+    if (spec.output_dtype in {DTypeCode.INT32, DTypeCode.INT64} or op.logical_attrs.top_k.present
+            or any(port.port_name == _EXPERT_ID_OUTPUT_PORT for port in op.output_ports)):
+        return router_topk_work(rows, input_width, op.logical_attrs.top_k.value_or(width), "expert_topk")
+    if len(op.output_ports) == _TOPK_DUAL_OUTPUT_PORTS:
         return rows * input_width * max(1, (width - 1).bit_length())
-    if input_width > width:
-        return router_topk_work(rows, input_width, width, "group_score")
     return router_topk_work(rows, input_width, width, "group_topk")
 
 

@@ -26,8 +26,15 @@ from typing import (
 from mindie_agent.sim.catalog.expert_slots import expert_slot_plan
 from mindie_agent.sim.catalog.ops import barrier_op, vector_op
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
-from mindie_agent.sim.ir.domain_types import AxisName, DTypeFlops, SymbolName
+from mindie_agent.sim.ir.affine_legalize import BITS_PER_BYTE
+from mindie_agent.sim.ir.bindings import (
+    BitAffineIndexMap,
+    DTypeCode,
+    NodeId,
+    PortName,
+    parse_dtype_code,
+)
+from mindie_agent.sim.ir.domain_types import AxisName, DTypeFlops, OpFamilyId, SymbolName
 from mindie_agent.sim.ir.op_contracts import (
     OpPortContract,
     OpQuantContract,
@@ -39,6 +46,7 @@ from mindie_agent.sim.ir.op_domain_contracts import (
     IntSpan,
     MemoryAccessDeclaration,
     MoeTransportGeometry,
+    NativeCallDeclaration,
     TensorGeometry,
     TensorLayoutDeclaration,
 )
@@ -49,6 +57,7 @@ from mindie_agent.sim.ir.op_execution_contracts import (
     OpTokenWorkContract,
 )
 from mindie_agent.sim.ir.op_extended_contracts import OperandExecutionDeclaration
+from mindie_agent.sim.ir.op_semantics import VectorTermBinding
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.frontend.expert_overlap import (
     down_overlap_columns,
@@ -63,7 +72,7 @@ from mindie_agent.sim.prediction.frontend.moe_caller_plan import (
 from mindie_agent.sim.prediction.frontend.moe_caller_plan import MC2_PARTITION_KIND as KIND
 from mindie_agent.sim.prediction.frontend.moe_transport_config import allgather_input_quantization
 from mindie_agent.sim.prediction.operators.moe_routing.leaf import RoutingPolicy
-from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder, SsaBridgePhase
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
 from mindie_agent.sim.schema.datapath import SourceRef
@@ -256,41 +265,57 @@ class _MoeTokenPartition:
                 layer_idx=layer, role=ssa_logical_role(phase), stage=stage, requests=requests,
             )
             if padded:
-                # Source revisions use either a persistent zero tensor or
-                # functional padding. Only concatenation reads the zero rows;
-                # functional padding zero-initializes the full allocation and
-                # copies the valid slice inside one caller operator boundary.
                 pad_id = prefix + suffix.replace("_view", "_pad")
-                payload = self.allocated_rows * columns * dtype_bytes(element_dtype)
                 functional = self.padding_implementation == "pad_v3"
-                source_bytes = self.full_rows * columns * dtype_bytes(element_dtype)
-                prepared.append(vector_op(
-                    op_id=pad_id, deps=(dependency,), stage=stage, layer=layer,
-                    requests=requests, phase=phase, family="tensor_materialization",
-                    recipe="tensor_pad" if functional else "tensor_concat", dtype=element_dtype,
-                    elements=self.allocated_rows * columns,
-                    ops_per_element=0,
-                    shape=Slot.of((self.allocated_rows, columns)),
-                    read_bytes_override=Slot.of(source_bytes if functional else payload),
-                    write_bytes_override=Slot.of(payload),
-                    sharding=self._sharding(),
-                    execution=self._execution(kernel="PadV3" if functional else "ConcatD", vector=True),
-                    ports=OpPortContract(
-                        input_shape=Slot.of((self.full_rows, columns)),
-                        output_shape=Slot.of((self.allocated_rows, columns)),
-                    ),
-                ))
-                dependency = pad_id
-            src_val = builder.input("x", (self.allocated_rows, columns), dtype_code, producer=NodeId(dependency))
+                src_shape, dst_shape = (self.full_rows, columns), (self.allocated_rows, columns)
+                raw_in = builder.input("src", src_shape, dtype_code, producer=NodeId(dependency))
+                if functional:
+                    extra = math.prod(dst_shape) - math.prod(src_shape)
+                    bits = round(BITS_PER_BYTE * dtype_bytes(dtype_code))
+                    placement = Slot.of(BitAffineIndexMap(
+                        src_shape, 0, BitAffineIndexMap.dense_strides(dst_shape, bits), bits,
+                    )) if 0 not in src_shape else EMPTY_SLOT
+                    src_val = builder.vector_ssa(
+                        (
+                            VectorTermBinding("padding", "fill", "constant", (0,), (extra,), dtype_code),
+                            VectorTermBinding("result", "indexed_move", "pad", ("src", "padding"), src_shape, dtype_code, result_shape=Slot.of(dst_shape), destination_index=placement),
+                        ),
+                        ((PortName("src"), raw_in),), output_bindings=((PortName("result"), PortName("output")),),
+                        name=pad_id, recipe="tensor_pad", family=OpFamilyId("tensor_materialization"),
+                    )
+                else:
+                    zeros_in = builder.input("pad_zeros", (self.allocated_rows - self.full_rows, columns), dtype_code)
+                    concat_call = NativeCallDeclaration(
+                        abi_id=Slot.of("ConcatD"), native_kinds=("ConcatD",),
+                        outputs=(TensorGeometry(PortName("output"), Slot.of(dtype_code), Slot.of(dst_shape)),),
+                    )
+                    (src_val,) = builder.native_vector(
+                        ((PortName("src"), raw_in), (PortName("pad_zeros"), zeros_in)),
+                        family=OpFamilyId("tensor_materialization"), native_call=Slot.of(concat_call),
+                        name=pad_id, recipe="tensor_concat",
+                    )
+            else:
+                src_val = builder.input("x", (self.allocated_rows, columns), dtype_code, producer=NodeId(dependency))
             sliced = builder.narrow(src_val, axis=0, start=0, length=self.local_rows)
             builder.materialize_view(sliced, name=prefix + suffix, recipe=f"{self.caller}_tp_token_view")
-            (bridged_view,) = builder.emit_op_spec_bridge()
+            bridged_ops = builder.emit_op_spec_bridge()
+            if padded:
+                bridged_pad, bridged_view = bridged_ops
+                pad_fmt = Slot.of(op_enums.parse_numeric_format(element_dtype))
+                prepared.append(replace(
+                    bridged_pad, phase=phase, dtype=element_dtype, vector_ops=0.0, sharding=self._sharding(),
+                    execution=self._execution(kernel="PadV3" if functional else "ConcatD", vector=True),
+                    quant=OpQuantContract(input_format=pad_fmt, output_format=pad_fmt),
+                    ports=replace(bridged_pad.ports, input_bindings=EMPTY_SLOT),
+                ))
+            else:
+                (bridged_view,) = bridged_ops
             return replace(
                 bridged_view, phase=phase, family="tensor_view", dtype=element_dtype,
                 sharding=self._sharding(), execution=self._execution(),
                 ports=replace(
                     bridged_view.ports, materialization=Slot.of("view"), input_bindings=EMPTY_SLOT,
-                    tensor_inputs=(), tensor_outputs=(), materialized=EMPTY_SLOT,
+                    materialized=EMPTY_SLOT,
                     affine_realizations=bridged_view.ports.affine_realizations if padded else (),
                 ),
             )
@@ -331,7 +356,7 @@ class _MoeTokenPartition:
         gathered = replace(
             bridged_gather, phase=phase, dtype=dtype,
             sharding=gather_sharding, execution=self._execution(),
-            ports=replace(bridged_gather.ports, input_bindings=EMPTY_SLOT, tensor_inputs=(), tensor_outputs=()),
+            ports=replace(bridged_gather.ports, input_bindings=EMPTY_SLOT),
         )
         if not use_rank_materialization:
             return self._trim((gathered,), prefix, width, stage, layer, requests, phase, dtype)
@@ -342,9 +367,16 @@ class _MoeTokenPartition:
                 bridged_rank_op, phase=phase, dtype=dtype,
                 sharding=base_sharding, execution=self._execution(vector=True),
                 ports=replace(
-                    bridged_rank_op.ports, input_bindings=EMPTY_SLOT, tensor_inputs=(), tensor_outputs=(),
+                    bridged_rank_op.ports, input_bindings=EMPTY_SLOT,
                     source_output=Slot.of(PortName("output")),
                     output_layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of((self.local_rows, width)), format="ND")),
+                    tensor_outputs=tuple(
+                        replace(
+                            out,
+                            layout=Slot.of(replace(out.layout.value, format="ND")) if out.layout.present else EMPTY_SLOT,
+                        )
+                        for out in bridged_rank_op.ports.tensor_outputs
+                    ),
                     affine_realizations=tuple(
                         replace(realization, intent="dense_copy")
                         for realization in bridged_rank_op.ports.affine_realizations
@@ -382,7 +414,7 @@ class _MoeTokenPartition:
             sharding=self._sharding(gathered=True), execution=self._execution(),
             ports=replace(
                 bridged_trim.ports, materialization=Slot.of("view"), input_bindings=EMPTY_SLOT,
-                tensor_inputs=(), tensor_outputs=(), materialized=EMPTY_SLOT,
+                materialized=EMPTY_SLOT,
                 affine_realizations=bridged_trim.ports.affine_realizations if ops[-1].family != "barrier" else (),
             ),
         )
@@ -664,8 +696,12 @@ def _scaled_weight_quant(
     )
 
 
+def _transport_bridge_phase(phase: str) -> SsaBridgePhase:
+    return "draft_prefill" if phase == "draft_prefill" else "denoise_step" if phase == "denoise_step" else ssa_logical_role(phase)
+
+
 def _build_ep_alltoall_up_part(
-    up: OpSpec, idx: int, shape: tuple[int, int, int], frac: float, *,
+    up: OpSpec, bridged: OpSpec, idx: int, shape: tuple[int, int, int], frac: float, *,
     view_id: str, physical_start: int, physical_stop: int, first: int, m: int,
 ) -> OpSpec:
     rows, n, k = shape
@@ -704,10 +740,10 @@ def _build_ep_alltoall_up_part(
     if segment_rows:
         lowering = replace(lowering, matrix_group_rows=segment_rows, matrix_groups=Slot.of(sum(bool(value) for value in segment_rows)))
     return replace(
-        up, op_id=part_id, deps=(view_id,), local_shape=shape,
-        semantic_shape=shape if len(up.semantic_shape) == _MATRIX_SHAPE_RANK else up.semantic_shape,
-        launch_shape=shape if len(up.launch_shape) == _MATRIX_SHAPE_RANK else up.launch_shape,
-        padded_shape=tuple(math.ceil(v / _MATRIX_SHAPE_ALIGNMENT) * _MATRIX_SHAPE_ALIGNMENT for v in shape),
+        bridged, family=up.family, deps=(view_id,), dtype=up.dtype, layout=up.layout,
+        returns=up.returns, notes=up.notes, source_boundary=up.source_boundary,
+        precision_abi=up.precision_abi, semantics=up.semantics, provenance=up.provenance,
+        kernel_binding=up.kernel_binding, owner_schedule=up.owner_schedule,
         flops=up.flops * frac, matrix_flops_typed=_scaled_matrix_flops(up, frac), quant=quant,
         sharding=replace(
             up.sharding, ep_alltoall_row_cut=Slot.of(IntSpan(0, first)),
@@ -774,15 +810,25 @@ def split_ep_alltoall_up_overlap(
     precision = up.precision_abi.value if up.precision_abi.present else None
     input_dtype = up.quant.input_format.text_or(precision.input_dtype if precision else up.dtype)
     source = _received_geometry(source_contract or {}, input_dtype=input_dtype, rows=m, width=k)
+    split_builder = LogicalGraphBuilder(
+        layer_idx=up.layer, role=ssa_logical_role(up.phase), stage=up.stage, requests=up.requests,
+    )
+    split_in = split_builder.input("x", (m, k), parse_dtype_code(canonical_format(input_dtype)))
+    split_builder.split_matrix(
+        split_in, weight_shape=(n, k), axis="row", cut=first, transpose_b=True,
+        tile_alignment=_MATRIX_SHAPE_ALIGNMENT, name=up.op_id, recipe=up.recipe,
+        accepts_strided=True, stream=up.stream, capture=up.capture,
+    )
+    bridged_parts = split_builder.emit_op_spec_bridge(phase=_transport_bridge_phase(up.phase))
     result: list[OpSpec] = []
     last_gate = up.op_id
     offset = 0
-    for idx, (shape, frac) in enumerate(zip(shapes, fracs, strict=True)):
+    for idx, (bridged_part, shape, frac) in enumerate(zip(bridged_parts, shapes, fracs, strict=True)):
         physical_start = offset
         physical_stop = physical_start + shape[0]
         view = _received_row_view(up, source, dispatch_overlap_id, idx=idx, start=physical_start, stop=physical_stop, width=k)
         part = _build_ep_alltoall_up_part(
-            up, idx, shape, frac, view_id=view.op_id,
+            up, bridged_part, idx, shape, frac, view_id=view.op_id,
             physical_start=physical_start, physical_stop=physical_stop, first=first, m=m,
         )
         result.extend((view, part))
@@ -803,49 +849,39 @@ def split_ep_alltoall_down_overlap(
     n1, n2 = down_overlap_columns(n, overlap)
     if n < 2 or n1 < 1 or n2 < 1:
         return (down,), down.op_id, down.op_id
-    shapes = ((m, n1, k), (m, n2, k))
     fracs = (n1 / n, n2 / n)
     full_weight_bytes = down.execution.moe.routed_weight_read_bytes.value_or(
         float(down.quant.packed_weight_bytes.value_or(0))
     )
     full_act_read_bytes = max(0.0, float(down.mte2_bytes) - full_weight_bytes)
+    down_precision = down.precision_abi.value if down.precision_abi.present else None
+    down_in_dt = down.quant.input_format.text_or(down_precision.input_dtype if down_precision else down.dtype)
+    down_builder = LogicalGraphBuilder(layer_idx=down.layer, role=ssa_logical_role(down.phase), stage=down.stage, requests=down.requests)
+    down_builder.split_matrix(
+        down_builder.input("x", (m, k), parse_dtype_code(canonical_format(down_in_dt))),
+        weight_shape=(n, k), axis="col", cut=n1, transpose_b=True, tile_alignment=_MATRIX_SHAPE_ALIGNMENT,
+        name=down.op_id, recipe=down.recipe, accepts_strided=True, stream=down.stream, capture=down.capture,
+    )
+    bridged_downs = down_builder.emit_op_spec_bridge(phase=_transport_bridge_phase(down.phase))
     parts = []
-    for idx, (shape, frac) in enumerate(zip(shapes, fracs, strict=True)):
-        # Column-splitting along N splits weights and outputs, while each chunk
-        # reads the full activation rows (reuse is governed by L2 residency).
+    for idx, (bridged_down, frac) in enumerate(zip(bridged_downs, fracs, strict=True)):
         part_mte2 = full_weight_bytes * frac + full_act_read_bytes
         part_mte3 = float(down.mte3_bytes) * frac
         parts.append(replace(
-            down,
-            op_id=down.op_id if idx == 0 else down.op_id + "_overlap",
-            recipe=down.recipe,
-            deps=(down.deps if idx == 0
-                  else tuple({dep: None for dep in (*down.deps, down.op_id)})),
-            local_shape=shape,
-            semantic_shape=shape if len(down.semantic_shape) == _MATRIX_SHAPE_RANK else down.semantic_shape,
-            launch_shape=shape if len(down.launch_shape) == _MATRIX_SHAPE_RANK else down.launch_shape,
-            padded_shape=tuple(math.ceil(v / _MATRIX_SHAPE_ALIGNMENT) * _MATRIX_SHAPE_ALIGNMENT
-                               for v in shape),
-            flops=down.flops * frac,
-            matrix_flops_typed=_scaled_matrix_flops(down, frac),
+            bridged_down, family=down.family, dtype=down.dtype, layout=down.layout,
+            returns=down.returns, notes=down.notes, source_boundary=down.source_boundary,
+            precision_abi=down.precision_abi, semantics=down.semantics, provenance=down.provenance,
+            kernel_binding=down.kernel_binding, owner_schedule=down.owner_schedule,
+            deps=(down.deps if idx == 0 else tuple({dep: None for dep in (*down.deps, down.op_id)})),
+            flops=down.flops * frac, matrix_flops_typed=_scaled_matrix_flops(down, frac),
             sharding=replace(
                 down.sharding, ep_alltoall_column_cut=Slot.of(IntSpan(0, n1)),
                 ep_alltoall_column_span=Slot.of(IntSpan(0, n1) if idx == 0 else IntSpan(n1, n)),
                 ep_alltoall_weight_scale=Slot.of(float(frac)), ep_alltoall_overlap_branch=Slot.of(idx == 1),
             ),
-            ports=replace(
-                down.ports,
-                activation_producer=Slot.of(NodeId("explicit_quantization")) if idx == 1 else down.ports.activation_producer,
-            ),
+            ports=replace(down.ports, activation_producer=Slot.of(NodeId("explicit_quantization")) if idx == 1 else down.ports.activation_producer),
             quant=_scaled_weight_quant(down.quant, frac),
-            execution=replace(
-                down.execution, moe=replace(
-                    down.execution.moe, routed_weight_read_bytes=Slot.of(full_weight_bytes * frac),
-                ),
-            ),
-            hbm_bytes=part_mte2 + part_mte3,
-            vector_ops=down.vector_ops * frac,
-            mte2_bytes=part_mte2,
-            mte3_bytes=part_mte3,
+            execution=replace(down.execution, moe=replace(down.execution.moe, routed_weight_read_bytes=Slot.of(full_weight_bytes * frac))),
+            hbm_bytes=part_mte2 + part_mte3, vector_ops=down.vector_ops * frac, mte2_bytes=part_mte2, mte3_bytes=part_mte3,
         ))
     return (parts[0], parts[1]), parts[0].op_id, parts[1].op_id

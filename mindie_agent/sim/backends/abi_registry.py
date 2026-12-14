@@ -41,7 +41,11 @@ from mindie_agent.contracts.cann_abi import (
     CannVersionSpec,
     parse_cann_version,
 )
-from mindie_agent.sim.ir.bindings import parse_soc_arch
+from mindie_agent.sim.ir.bindings import (
+    DeclaredLaunchPortContract,
+    parse_declared_launch_port,
+    parse_soc_arch,
+)
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.abi import (
     ABI_BACKEND_KINDS,
@@ -52,14 +56,17 @@ from mindie_agent.sim.schema.abi import (
     MODEL_SCOPES,
     RANK_PLACEMENTS,
     SOC_ARCHS,
+    TUPLE_CORE_TYPES,
     AbiCatalogSnapshot,
     AbiQueryKey,
     AbiShapeConstraints,
     AbiSupportVerdict,
     AbiVerdictStatus,
+    DeclaredCoreType,
     OperandPortSig,
     ProbedAbiEntry,
     SocArch,
+    TupleCoreType,
     validate_soc_arch,
 )
 from mindie_agent.sim.schema.common import ModelingError
@@ -399,6 +406,19 @@ def _parse_dtype_rows(raw: JsonValue, key: str) -> tuple[tuple[str, ...], ...]:
     return tuple(tuple(str(token) for token in wire_array(row, reason)) for row in wire_array(raw, reason))
 
 
+def _parse_launch_ports(raw: JsonValue, code: str) -> Slot[DeclaredLaunchPortContract]:
+    if is_wire_null(raw):
+        return EMPTY_SLOT
+    obj = wire_mapping(raw, code)
+    if "inputs" not in obj or "outputs" not in obj:
+        raise ModelingError(f"{code}_keys")
+    ins = tuple(parse_declared_launch_port(str(t)) for t in wire_array(obj["inputs"], f"{code}_inputs"))
+    outs = tuple(parse_declared_launch_port(str(t)) for t in wire_array(obj["outputs"], f"{code}_outputs"))
+    if not ins or not outs:
+        raise ModelingError(f"{code}_empty")
+    return Slot.of(DeclaredLaunchPortContract(ins, outs))
+
+
 def _parse_entry(raw: Mapping[str, JsonValue], *, versioned: bool) -> ProbedAbiEntry:
     raw = STACK_HOOKS.get().normalize_abi_wire(raw)
     minimum, maximum, stamps, provider = _parse_version_window(raw) if versioned else (EMPTY_SLOT, EMPTY_SLOT, (), EMPTY_SLOT)
@@ -449,6 +469,12 @@ def _parse_entry(raw: Mapping[str, JsonValue], *, versioned: bool) -> ProbedAbiE
         max_cann_version=maximum,
         verified_cann_versions=stamps,
         optional_provider_pkg=provider,
+        tuple_core_types=tuple(
+            _literal(ct, TUPLE_CORE_TYPES, "abi_entry_tuple_core_type_invalid")
+            for ct in (wire_array(raw["tuple_core_types"], "abi_entry_tuple_core_types_invalid") if "tuple_core_types" in raw else ())
+        ),
+        launch_ports=_parse_launch_ports(raw["launch_ports"], "abi_entry_launch_ports_invalid") if "launch_ports" in raw else EMPTY_SLOT,
+        tuple_launch_ports=tuple(_parse_launch_ports(i, "abi_entry_tuple_launch_ports_invalid") for i in (wire_array(raw["tuple_launch_ports"], "abi_entry_tuple_launch_ports_invalid") if "tuple_launch_ports" in raw else ())),
     )
 
 
@@ -569,6 +595,32 @@ def _matches_joint_io_signature(
     if not matched_any_input:
         return False, f"rejected_dtype:operand_tuple_mismatch:{entry.entry_id}"
     return False, f"rejected_dtype:output_tuple_mismatch:{entry.entry_id}"
+
+
+def resolve_entry_core_type(
+    entry: ProbedAbiEntry, operands: tuple[OperandPortSig, ...] | None = None, outputs: tuple[OperandPortSig, ...] | None = None,
+) -> Slot[DeclaredCoreType]:
+    """Return the declarative per-tuple core type for ``entry`` and matched I/O ports."""
+    core_types = entry.tuple_core_types
+    if not core_types:
+        return EMPTY_SLOT
+    selected: TupleCoreType = ""
+    if operands is not None and outputs is not None:
+        selected = next((core_types[i] for i, spec in enumerate(entry.dtype_tuple) if _matches_port_row(spec, operands) and _matches_port_row(entry.allowed_output_tuples[i], outputs)), "")
+    elif len(set(core_types)) == 1:
+        selected = core_types[0]
+    return Slot.of(selected) if selected else EMPTY_SLOT
+
+
+def resolve_entry_launch_ports(
+    entry: ProbedAbiEntry, operands: tuple[OperandPortSig, ...] = (), outputs: tuple[OperandPortSig, ...] = (),
+) -> Slot[DeclaredLaunchPortContract]:
+    """Return declarative CANN launch port contract for ``entry`` and matched I/O ports."""
+    if entry.tuple_launch_ports and operands and outputs:
+        matched = next((entry.tuple_launch_ports[i] for i, s in enumerate(entry.dtype_tuple) if _matches_port_row(s, operands) and _matches_port_row(entry.allowed_output_tuples[i], outputs)), EMPTY_SLOT)
+        if matched.present:
+            return matched
+    return entry.launch_ports
 
 
 def _matches_plain_dtype_tuple(
@@ -913,13 +965,19 @@ def _check_matmul_shape_equations(entry: ProbedAbiEntry, query: AbiQueryKey) -> 
 
 
 def _check_weight_only_int4_antiquant(_entry: ProbedAbiEntry, query: AbiQueryKey) -> Slot[str]:
-    """Check the packed ND weight and its per-group scale against CANN CheckParams."""
+    """Check weight-only antiquant (per-group INT4 or per-channel INT8) against CANN CheckParams."""
     if len(query.operands) != 3:
         return Slot.of("rejected_shape_or_align:weight_only_antiquant_requires_scale")
     x, weight, scale = query.operands
-    if x.transposed or len(weight.shape) != _RANK_2D or len(weight.group_shape) != 1:
+    if x.transposed or len(weight.shape) != _RANK_2D:
         return Slot.of("rejected_shape_or_align:weight_only_antiquant_geometry")
     k, n = reversed(weight.shape) if weight.transposed else weight.shape
+    if weight.dtype == "int8" and not weight.group_shape:
+        if scale.shape not in {(n,), (1, n)}:
+            return Slot.of("rejected_shape_or_align:weight_only_antiquant_scale_shape")
+        return EMPTY_SLOT
+    if len(weight.group_shape) != 1:
+        return Slot.of("rejected_shape_or_align:weight_only_antiquant_geometry")
     (group,) = weight.group_shape
     if not 0 < group < k or group % _ANTIQUANT_GROUP_ALIGNMENT:
         return Slot.of("rejected_shape_or_align:weight_only_antiquant_group_size")

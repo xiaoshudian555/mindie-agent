@@ -101,7 +101,7 @@ flowchart LR
 
 ### 3.3 Track A 单一执行核心
 
-`prediction/frontend/` 中的前端构建器组装逻辑图（`LogicalModelGraph`）。`hub/lowering.py` 生成物理算子执行计划，`hub/abi_resolver.py` 解析 CANN ABI，`hub/leaf_registry.py` 将计划绑定到 L3 叶子算子实现。`prediction/operators/` 下的叶子包包含 51 个 Python 模块，其设计职责是根据类型化输入进行纯算子建模。`hub/evaluator.py` 将降阶后的叶子程序提交给 `prediction/runtime/engine.py` 中的离散事件引擎 `Engine`。
+`prediction/frontend/` 中的前端构建器组装逻辑图（`LogicalModelGraph`）。`hub/lowering/` 子包（20 个模块化文件）生成物理算子执行计划，`hub/abi/` 子包（9 个模块，由 `_data/abi/abi_schema_manifest.json` 声明式规格表驱动并经由 `hub/abi_resolver.py` 门面暴露）解析 CANN ABI，`hub/leaf_registry.py` 将计划绑定到 L3 叶子算子实现。`prediction/operators/` 下的叶子包包含 51 个 Python 模块，其设计职责是根据类型化输入进行纯算子建模。`hub/evaluator.py` 将降阶后的叶子程序提交给 `prediction/runtime/engine.py` 中的离散事件引擎 `Engine`。
 
 Wave 4B 退役了 Track B 算子外壳和三个旧注册表（`prediction/operators/registry.py`、`prediction/operators/diffusion/registry.py` 和 `prediction/physical_recipe_registry.py`），并将 `prediction/program/implementation_registry.py` 重构为 L4 前端绑定表 `prediction/frontend/software_bindings.py`。`prediction/execution/` 下的五个文件中，`runner.py`、`lazy_submit.py`、`lazy_dag.py` 和 `state.py` 已退役，`split_barrier.py` 已迁至 `prediction/runtime/split_barrier.py`。`AG015-B` 以 `hub/leaf_registry.py:_DEFAULT_DESCRIPTORS` 为叶子算子可达性校验的见证根。
 
@@ -321,9 +321,11 @@ Sim 预门禁检查完整的模块导入有向无环图（DAG），并强制执�
         "mindie_agent/sim/prediction/streams.py",
         "mindie_agent/sim/prediction/tensors.py",
         "mindie_agent/sim/prediction/lowering.py",
+        "mindie_agent/sim/prediction/ssa/**",
         "mindie_agent/sim/prediction/ssa_builder.py",
         "mindie_agent/sim/prediction/structure_groups.py",
         "mindie_agent/sim/prediction/fusion_regions.py",
+        "mindie_agent/sim/prediction/superkernel_fusion.py",
         "mindie_agent/sim/prediction/ownership.py",
         "mindie_agent/sim/prediction/projections.py",
         "mindie_agent/sim/prediction/rewrite_mhc_rules.py",
@@ -565,6 +567,15 @@ Sim 预门禁检查完整的模块导入有向无环图（DAG），并强制执�
       "layer": "L2",
       "selectors": [
         "mindie_agent/sim/hub/__init__.py",
+        "mindie_agent/sim/hub/abi/__init__.py",
+        "mindie_agent/sim/hub/abi/port_projection.py",
+        "mindie_agent/sim/hub/abi/query_attention.py",
+        "mindie_agent/sim/hub/abi/query_indexer.py",
+        "mindie_agent/sim/hub/abi/resolver.py",
+        "mindie_agent/sim/hub/abi/rule_engine.py",
+        "mindie_agent/sim/hub/abi/signatures.py",
+        "mindie_agent/sim/hub/abi/spec_loader.py",
+        "mindie_agent/sim/hub/abi/types.py",
         "mindie_agent/sim/hub/abi_resolver.py",
         "mindie_agent/sim/hub/feature_resolver.py",
         "mindie_agent/sim/hub/hardware_env.py",
@@ -584,7 +595,26 @@ Sim 预门禁检查完整的模块导入有向无环图（DAG），并强制执�
         "mindie_agent/sim/hub/evaluator.py",
         "mindie_agent/sim/hub/graph_rewrite.py",
         "mindie_agent/sim/hub/leaf_registry.py",
-        "mindie_agent/sim/hub/lowering.py",
+        "mindie_agent/sim/hub/lowering/__init__.py",
+        "mindie_agent/sim/hub/lowering/abi_ports_core.py",
+        "mindie_agent/sim/hub/lowering/abi_ports_native.py",
+        "mindie_agent/sim/hub/lowering/abi_query.py",
+        "mindie_agent/sim/hub/lowering/affine.py",
+        "mindie_agent/sim/hub/lowering/companions.py",
+        "mindie_agent/sim/hub/lowering/compile.py",
+        "mindie_agent/sim/hub/lowering/contractions.py",
+        "mindie_agent/sim/hub/lowering/geometry.py",
+        "mindie_agent/sim/hub/lowering/kernel_spec.py",
+        "mindie_agent/sim/hub/lowering/logical.py",
+        "mindie_agent/sim/hub/lowering/physical_inputs.py",
+        "mindie_agent/sim/hub/lowering/scale_ports.py",
+        "mindie_agent/sim/hub/lowering/seal.py",
+        "mindie_agent/sim/hub/lowering/semantics.py",
+        "mindie_agent/sim/hub/lowering/semantics_vector.py",
+        "mindie_agent/sim/hub/lowering/specs_domain.py",
+        "mindie_agent/sim/hub/lowering/specs_matrix_attn.py",
+        "mindie_agent/sim/hub/lowering/types.py",
+        "mindie_agent/sim/hub/lowering/values.py",
         "mindie_agent/sim/hub/roofline.py",
         "mindie_agent/sim/hub/spine.py"
       ],
@@ -631,8 +661,8 @@ flowchart TD
     L5B_OPT_SOLVE_EXPORT_CLI["L5B_OPT_SOLVE_EXPORT_CLI (L5b)\noptimization/**, sweep/**, solve.py, reporting.py, export/{models,bundle,operator_matrix,matrix_writer,ooxml,*.py}, cli/{matrix,*.py}, public/**, onboarding/**, spine.py\nNeutral Spine (zero dup transport serializer; unconditional CaptureBucketRule projection normalizing graph_buckets & compilation_config), DualTrackBoundSummary,\nPlaced Per-Die ResidentGrantEntry Workspaces (fusion_witness/ladder), One-Way abi_attribution & framework_solver <- L3 Native Port Projectors (AG020), AG018-Pure Export,\nspine.py, reporting.py & export/{models,bundle}.py consume evaluated transport receipt, directional compute_compulsory_hbm_cut (no MTE proration) & HostStaging H2D/RootComplexKey cuts (retiring 5-slot fabric-last zeroing); operator_matrix.py exports BUILDER_TO_CANONICAL_FAMILY_MAP & structured geometry/ABI builder routing (inference/MLA attention, lightning_indexer, legal kv_kernel_block_size vs allocator, 2D vocab_embedding; no hardcoded ring/range(gsize))"]
     L5_OBSERVATIONS_SSOT["L5_OBSERVATIONS_SSOT (L5b)\nL5 observations/**, structure/**, calibration/**, reconciliation/** (incl. campaign_integrity.py), prediction/structure_*.py, study.py\nCANN 9.3 Profiler SSOT, Packaged mindie sim obs {scoreboard,subgraph-parity,bench-packets,reconcile-campaign,diff-campaigns},\ncampaign_reconcile.py sealed cache-alias resolution & CasePredictionReference binding (retiring replay_step_dag_us/L1-median step) consumed by verify_law5_silicon_bands.py with candidate-independent frozen M1/M2/M3b boundaries, cold L1 + same-Engine L2 + transitive Spine DAG check & witnessed ACTIVE=268/268 gate"]
 
-    L2_HUB_RESOLVERS["L2_HUB_RESOLVERS (L2)\nhub/abi_resolver.py resolves CANN ABIs.\nHardware, feature, and checkpoint quantization resolution"]
-    L4_HUB_SPINE["L4_HUB_SPINE (L4)\nTrack A: hub/lowering.py builds physical plans, leaf_registry.py binds L3 leaves,\nand evaluator.py submits programs to the Engine. AG015-B roots leaf reachability at _DEFAULT_DESCRIPTORS.\nGraph rewrites and roofline estimates"]
+    L2_HUB_RESOLVERS["L2_HUB_RESOLVERS (L2)\nhub/abi/** (via hub/abi_resolver.py facade) resolves CANN ABIs.\nHardware, feature, and checkpoint quantization resolution"]
+    L4_HUB_SPINE["L4_HUB_SPINE (L4)\nTrack A: hub/lowering/** builds physical plans, leaf_registry.py binds L3 leaves,\nand evaluator.py submits programs to the Engine. AG015-B roots leaf reachability at _DEFAULT_DESCRIPTORS.\nGraph rewrites and roofline estimates"]
 
     subgraph RETIRED["Retired Shims & Legacy Modules (Excluded from AG015-A Runtime Graph)"]
         W0_RET["Wave 4B retired the Track B operator shell and three legacy registries.\nprediction/program/implementation_registry.py became the L4 binding table prediction/frontend/software_bindings.py.\nFive prediction/execution/ files retired or moved. runner.py, lazy_submit.py, lazy_dag.py, and state.py retired. split_barrier.py moved to prediction/runtime/split_barrier.py."]

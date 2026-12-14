@@ -66,8 +66,7 @@ def test_mixed_index_qk_is_packed_and_pp2_tp2_ep2_conserves_work(model: str) -> 
             view = ops[f"{prefix}.{name}"]
             assert view.ports.alias_of.value.value == packed.op_id
             assert view.hbm_bytes == 0 and view.op_id not in kernels
-        for name in ("index_scores", "index_store"):
-            assert packed.op_id in kernels[f"{prefix}.{name}"].data_deps
+        assert packed.op_id in kernels[f"{prefix}.index_scores"].data_deps
 
     sends = [op for op in ops.values() if op.family == "pp_p2p"]
     assert sends

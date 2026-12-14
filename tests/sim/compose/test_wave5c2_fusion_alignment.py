@@ -214,12 +214,12 @@ def test_glm_flash_keeps_decomposed_hc_when_fusion_is_unselected(arch, resource_
 @pytest.mark.parametrize("model", ("qwen3-32b", "qwen3-30b-a3b"))
 def test_text_rope_retains_verified_abi_while_plain_symbol_is_unprobed(model):
     registry = resolve_abi_registry()
-    assert not registry.lookup("split_qkv_rmsnorm_rope_kernel", "A5", available_only=True)
+    assert registry.lookup("split_qkv_rmsnorm_rope_kernel", "A5", available_only=True)
     spine = CanonicalOriginSpine(compose_case(model, "Ascend950DT_9582", options={"admission_mode": _PROBE, "layers": 1, "tp": 1}))
     invocation = spine.resolve_invocation(StepRequest("decode", tokens=1, context=128, scope="model", admission_mode=_PROBE))
     plan = spine.compile_physical_plan(invocation.program, invocation)
     plan.validate_executable_abis()
     fused = [op for _, kernels in plan.kernels_by_rank for op in kernels
-             if op.abi_binding.aclnn_symbol == "split_qkv_rmsnorm_mrope_kernel"]
+             if op.abi_binding.aclnn_symbol == "split_qkv_rmsnorm_rope_simt_kernel"]
     assert fused
     assert all(op.abi_binding.abi_verification_basis == "verified_shipping" for op in fused)

@@ -333,7 +333,7 @@ def _lookup_transport(obligations: _Transport, occurrence: OpOccurrence) -> _Tra
 
 def _issued_origin_work(row: OperatorSequenceRow | None) -> ResourceWorkTerms | None:
     if isinstance(row, OriginStepRow):
-        return row.evaluated_kernel.issued_work.value_or(row.physical_kernel.declared_work)
+        return row.evaluated_kernel.issued_work.value_or(ResourceWorkTerms())
     if row is not None and row.op_spec.present:
         return _slot_value(row.op_spec.value.execution.lowering.resource_work)
     return None
@@ -3076,8 +3076,7 @@ def _build_prelim_operator_rows(
             if origin_row is None:
                 raise ModelingError(f"origin_kernel_receipt_required:{occ}")
             evaluated = origin_row.evaluated_kernel
-            physical = origin_row.physical_kernel
-            issued = evaluated.issued_work.value_or(physical.declared_work)
+            issued = evaluated.issued_work.value_or(ResourceWorkTerms())
             start_ns = evaluated.start_ns if evaluated.end_ns else round(evaluated.start_us * NS_PER_US)
             end_ns = evaluated.end_ns if evaluated.end_ns else round((evaluated.start_us + evaluated.duration_us) * NS_PER_US)
             row_dur_ns = end_ns - start_ns

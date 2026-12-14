@@ -248,7 +248,7 @@ def _gemm_quant_work(
     declaration: OpQuantContract,
 ) -> tuple[OpQuantContract, float]:
     packed = fmt not in _HIGH_PRECISION_GEMM_FORMATS
-    groupwise_dequant = (fmt in W4A16_WEIGHT_FORMATS and compute != "int8"
+    groupwise_dequant = (fmt in W4A16_WEIGHT_FORMATS and compute not in {"int8", "int4"}
                          and m > 0 and weight_elements > 0)
     if packed:
         declaration = replace(
@@ -338,7 +338,9 @@ def precision_abi_for_gemm(
         if raw_method not in _LINEAR_METHOD_BY_NAME:
             raise ModelingError(f"linear_method_unsupported:{raw_method}")
         method = _LINEAR_METHOD_BY_NAME[raw_method]
-        if fmt in {"mxfp4", "fp4", "fp4_e2m1", "int4", "w4a8"}:
+        if method == "w8a16":
+            weight_block = ()
+        elif fmt in {"mxfp4", "fp4", "fp4_e2m1", "int4", "w4a8"}:
             weight_block = (1, max(1, int(resolved.expert_block)))
         elif (
             len(resolved.weight_block) == 2
@@ -489,7 +491,11 @@ def gemm_op(
             execution.lowering, semantic_family=Slot.of(OpFamilyId(semantic_family or family)),
             matrix_groups=Slot.of(max(1, weight_count)), program_kind=Slot.of("matmul"),
         ),
-        matrix=Slot.of(replace(matrix, quant_category=matrix.quant_category if matrix.quant_category.present else Slot.of(ResourceKey(category)))),
+        matrix=Slot.of(replace(
+            matrix,
+            matrix_shape=matrix.matrix_shape if matrix.matrix_shape.present else Slot.of((m, n, k)),
+            quant_category=matrix.quant_category if matrix.quant_category.present else Slot.of(ResourceKey(category)),
+        )),
     )
     return OpSpec(
         op_id=op_id, family=family, phase=phase, stage=stage, layer=layer,

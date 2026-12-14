@@ -1128,6 +1128,97 @@ def _local_checkpoint_quant_map(
     return None
 
 
+_CURATED_MATCHABLE_QUANTS = frozenset({
+    "w8a8_dynamic", "w8a8_mxfp8", "mxfp8", "w4a4_mxfp4", "mxfp4", "w4a8_dynamic", "w4a8", "w4a8_mxfp",
+})
+
+
+def _curated_matches_explicit_quant(
+    qmap: CheckpointQuantMap,
+    raw_q_str: str,
+    *,
+    declared_preset: str,
+) -> bool:
+    mqt = qmap.model_quant_type.strip().lower()
+    tags = frozenset(
+        rule.raw_tag.strip().lower() for rule in qmap.rules if rule.raw_tag.strip().lower() not in {"", "float"}
+    )
+    if not tags:
+        return False
+    if raw_q_str == "w8a8_dynamic":
+        return mqt == "w8a8_dynamic" and tags <= {"w8a8_dynamic"}
+    if raw_q_str in {"w8a8_mxfp8", "mxfp8"}:
+        return mqt == "w8a8_mxfp8" and tags <= {"w8a8_mxfp8"}
+    if raw_q_str in {"w4a4_mxfp4", "mxfp4"}:
+        return mqt == "w4a4_mxfp4" and "w4a4_mxfp4" in tags and tags <= {"w4a4_mxfp4", "w8a8_mxfp8"}
+    if raw_q_str in {"w4a8_dynamic", "w4a8"}:
+        return (
+            mqt in {"w4a8_dynamic", "w4a8"}
+            and "w4a8_dynamic" in tags
+            and not (tags & {"w4a8_mxfp", "w8a8_mxfp8", "w4a4_mxfp4"})
+        )
+    if raw_q_str == "w4a8_mxfp":
+        return (mqt == "w4a8_mxfp" or declared_preset == "w4a8_mxfp") and any(
+            "mxfp" in tag or "w4a8" in tag for tag in tags
+        )
+    return False
+
+
+def _match_curated_quant_checkpoint(
+    canon: str,
+    raw_q_str: str,
+    *,
+    hw_family: str,
+    has_cache_bits: bool,
+) -> Slot[CheckpointQuantMap]:
+    """Match an explicit quant preset string to the model's curated shipping checkpoint when exact."""
+    canon_low = canon.strip().lower()
+    raw_low = raw_q_str.strip().lower()
+    hw_low = hw_family.strip().lower()
+    if has_cache_bits or not canon_low or raw_low not in _CURATED_MATCHABLE_QUANTS:
+        return EMPTY_SLOT
+    from mindie_agent.sim.catalog.checkpoint_reader import (
+        curated_default_rows,
+        lookup_curated_checkpoint,
+    )
+
+    rows = [
+        (hardware.strip().lower(), repo, preset.strip().lower(), opts)
+        for model, hardware, repo, preset, opts in curated_default_rows()
+        if model.strip().lower() == canon_low
+    ]
+    if not rows:
+        return EMPTY_SLOT
+    ordered = [row for row in rows if row[0] == hw_low] + [row for row in rows if row[0] != hw_low]
+    seen: set[str] = set()
+    for _, repo, preset, opts in ordered:
+        candidates: list[tuple[str, str]] = [(repo, preset)]
+        for key in ("w8a8_repo_id", "w4a8_repo_id"):
+            alt_repo = opts.get(key)
+            if isinstance(alt_repo, str) and alt_repo:
+                candidates.append((alt_repo, ""))
+        raw_alts = opts.get("alternatives")
+        if isinstance(raw_alts, (list, tuple)):
+            for alt_repo in raw_alts:
+                if isinstance(alt_repo, str) and alt_repo:
+                    candidates.append((alt_repo, ""))
+        for cand_repo, decl_preset in candidates:
+            if cand_repo in seen:
+                continue
+            seen.add(cand_repo)
+            found = lookup_curated_checkpoint(cand_repo)
+            if not found.present:
+                continue
+            qmap = found.value
+            if qmap.source_format == "unquantized_native" or not (qmap.rules or qmap.layer_exceptions):
+                continue
+            if qmap.cache_rule.kv_tag or qmap.cache_rule.index_tag:
+                continue
+            if _curated_matches_explicit_quant(qmap, raw_low, declared_preset=decl_preset):
+                return Slot.of(qmap)
+    return EMPTY_SLOT
+
+
 def _explicit_checkpoint_quant_map(
     quant: _QuantInput | None,
     *,
@@ -1136,6 +1227,7 @@ def _explicit_checkpoint_quant_map(
     native_dtype: str,
     lookup_curated: Callable[[str], CheckpointQuantMap | None],
     model_spec: ModelSpec | None = None,
+    hw_family: str = "",
 ) -> tuple[CheckpointQuantMap, QuantSpec | None, str, str | None, str | None] | None:
     """[Cohesive-Pipeline] Single-pass explicit quant resolver mapping strings, mappings, and QuantSpec to CheckpointQuantMap."""
     if isinstance(quant, str):
@@ -1163,7 +1255,7 @@ def _explicit_checkpoint_quant_map(
                         f"invalid_quant_override:{quant} — {_format_quant_suggestions(raw_q_str)}"
                     ) from exc
                 norm_key = recipe.projection_preset
-                if norm_key == "w4a8" or (norm_key == "w4a16" and recipe.weight_dtype == "int8"):
+                if norm_key in {"w4a8", "w8a16"}:
                     exceptions = _build_override_layer_exceptions(recipe.spec, model_spec, eff_native=native_dtype)
                 if recipe.cache_bits.present:
                     source = dict(recipe.spec.source)
@@ -1171,6 +1263,22 @@ def _explicit_checkpoint_quant_map(
                         kv_tag=source["kv_cache_tag"], kv_scale_dtype=source["kv_scale_dtype"],
                         kv_offset_dtype=source["kv_offset_dtype"], provenance="cli_override",
                     )
+                else:
+                    matched_curated = _match_curated_quant_checkpoint(
+                        canon, raw_q_str, hw_family=hw_family, has_cache_bits=False,
+                    )
+                    if matched_curated.present:
+                        from mindie_agent.sim.catalog.checkpoint_reader import (
+                            quant_spec_from_checkpoint_map,
+                        )
+
+                        return (
+                            matched_curated.value,
+                            quant_spec_from_checkpoint_map(matched_curated.value),
+                            "",
+                            None,
+                            None,
+                        )
             return (
                 CheckpointQuantMap(
                     provenance=CheckpointProvenance(
@@ -1357,7 +1465,7 @@ def resolve_checkpoint_quant_map(
         explicit = _explicit_checkpoint_quant_map(
             quant, canon=canon, model_name=model_spec.name,
             native_dtype=native_dtype, lookup_curated=_lookup_explicit_curated_checkpoint,
-            model_spec=model_spec,
+            model_spec=model_spec, hw_family=_arch_key(sku),
         )
         if explicit is not None:
             return explicit
@@ -1530,9 +1638,22 @@ def _build_composition_model(
     return build_model_spec(name, raw, language_model_only=language_model_only, open_modeling=open_modeling)
 
 
+_VISION_ONLY_COVERAGE_GAPS = frozenset({
+    VISION_BACKBONE_ONLY_GAP,
+    "vision_window_attention:full_attention_proxy",
+})
+
+
 def _omits_vision_backbone(model: ModelSpec) -> bool:
     features = entry_value(model.metadata, "unmodeled_features").value_or(JsonNull.NULL)
     return isinstance(features, (list, tuple)) and VISION_BACKBONE_ONLY_GAP in features
+
+
+def _has_vision_only_coverage_gap(model: ModelSpec) -> bool:
+    features = entry_value(model.metadata, "unmodeled_features").value_or(JsonNull.NULL)
+    return isinstance(features, (list, tuple)) and any(
+        isinstance(item, str) and item in _VISION_ONLY_COVERAGE_GAPS for item in features
+    )
 
 
 def validate_plane1_executable_model(
@@ -1570,7 +1691,7 @@ def validate_plane1_executable_model(
     if language_model_only and has_visual_media:
         raise ModelingError(f"model_language_only_rejects_visual_media:{model.name}")
     omitted_vision = _omits_vision_backbone(model)
-    language_model_only |= infer_text_scope and not has_visual_media and omitted_vision
+    language_model_only |= infer_text_scope and not has_visual_media and _has_vision_only_coverage_gap(model)
     if not language_model_only and (omitted_vision or (
         (facts.get("vision_declared") or facts.get("vision_present") or has_visual_media
          or entry_value(model.metadata, "domain").value_or("") == "vlm")
@@ -1639,8 +1760,8 @@ def _scope_resolved_model(model: ModelSpec, language_model_only: bool) -> ModelS
 
 
 def scope_composed_text_model(model: ModelSpec, *, has_declared_workload: bool) -> ModelSpec:
-    """Scope explicit text scenarios and catalog probes with an omitted vision backbone."""
-    if (has_declared_workload or has_builtin_model(model.name)) and _omits_vision_backbone(model):
+    """Scope explicit text scenarios and catalog probes with vision-only coverage gaps."""
+    if (has_declared_workload or has_builtin_model(model.name)) and _has_vision_only_coverage_gap(model):
         return _scope_resolved_model(model, True)
     return model
 
@@ -1918,6 +2039,20 @@ def _apply_quant_override(
         if raw_key in _CHECKPOINT_NATIVE_QUANT_TOKENS:
             _validate_explicit_quant_for_hardware(model_spec, machine, raw_key)
             return model_spec
+        if raw_key in _CURATED_MATCHABLE_QUANTS and not entry_value(model_spec.metadata, "checkpoint_quant_declared").value_or(False):
+            sku_hint = str(machine.get("sku") or machine.get("arch") or "")
+            hw_fam = _arch_key(sku_hint) if sku_hint else ""
+            matched_curated = _match_curated_quant_checkpoint(
+                str(model_spec.name), raw_key, hw_family=hw_fam, has_cache_bits=False,
+            )
+            if matched_curated.present:
+                from mindie_agent.sim.catalog.checkpoint_reader import (
+                    quant_spec_from_checkpoint_map,
+                )
+
+                return _apply_quant_override(
+                    model_spec, quant_spec_from_checkpoint_map(matched_curated.value), machine,
+                )
         try:
             updated = apply_model_overrides(model_spec, {"quantization": raw_key})
         except (ValueError, ModelingError) as exc:

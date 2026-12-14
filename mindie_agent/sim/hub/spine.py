@@ -26,7 +26,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Hashable, Mapping
+from collections.abc import Callable, Hashable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from functools import wraps
 from pathlib import Path
@@ -83,6 +83,7 @@ from mindie_agent.sim.ir.cache_abi import CacheStateABI
 from mindie_agent.sim.ir.conservation import (
     FullComponentStepBoundary,
     LayerSliceBoundary,
+    SourceObligationLedger,
     StepBoundary,
     SyntheticMicroGraphBoundary,
     VerifiedLogicalProgram,
@@ -121,10 +122,13 @@ from mindie_agent.sim.ir.hub_contracts import (
     StackBindingPolicy,
     StepEvaluator,
 )
-from mindie_agent.sim.ir.leaf_linkage import StreamWaitHandle
+from mindie_agent.sim.ir.leaf_linkage import CaptureEligibility, StreamWaitHandle
+from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
 from mindie_agent.sim.ir.logical_graph import (
     LogicalModelGraph,
     LogicalOpNode,
+    LogicalPublishedOutput,
+    LogicalStateEffect,
     ParallelTopology,
     SpeculativeContract,
 )
@@ -394,6 +398,7 @@ from mindie_agent.sim.prediction.structure import normalize_case
 from mindie_agent.sim.prediction.structure import (
     parse_case as engine_parse_case,
 )
+from mindie_agent.sim.prediction.superkernel_fusion import apply_superkernel_scope_fusion
 from mindie_agent.sim.prediction.topology import Topology
 from mindie_agent.sim.prediction.transforms import apply_resource_fusion
 from mindie_agent.sim.primitives.loader import bind_stars_primitive_table
@@ -415,6 +420,7 @@ from mindie_agent.sim.schema.json_wire import (
     plain_json_object,
     project_json,
 )
+from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.model_types import LayerSequence
 from mindie_agent.sim.schema.operators import (
     KernelBinding,
@@ -502,9 +508,7 @@ from .evaluator import (
     replay_primitive_table,
     submit_iteration_plan,
 )
-from .evaluator import (
-    evaluate_physical_plan as evaluate_physical_plan,
-)
+from .evaluator import evaluate_physical_plan as evaluate_physical_plan
 from .feature_resolver import FeatureMechanismResolver, FeatureRequestOptions
 from .graph_rewrite import (
     apply_release_track_isolation,
@@ -518,7 +522,9 @@ from .leaf_registry import DefaultLeafFamilyRegistry
 from .lowering import (
     PlanAbiResolver,
     companion_parent_id,
+    compile_logical_program,
     compile_plan,
+    logical_program_nodes,
     logical_rank_nodes,
     seal_execution,
     seal_request_view,
@@ -566,7 +572,7 @@ class _CompileAbiResolver:
         )
         binding = self._bindings.get(key)
         if binding is None:
-            if logical_op.logical_attrs.source_recipe.value_or("") == "route_normalize" and abi_query.present:
+            if logical_op.execution.moe.ffn_role == Slot.of("route_normalize") and abi_query.present:
                 # The routing op budgets the row sum and division together. Its
                 # native division takes one broadcast denominator per token.
                 query = abi_query.value
@@ -635,6 +641,45 @@ class _IterationAbiResolver(DefaultAbiCapabilityResolver):
             quant_binding=quant_binding, requested_layout=requested_layout, feature_plan=feature_plan,
             abi_query=Slot.of(query) if query is not None else Slot(), manifest_bindings=manifest_bindings,
         )
+
+
+_POST_GRAPH_EAGER_FAMILIES = frozenset({"logits", "sampling", "acceptance"})
+_POST_GRAPH_EAGER_IDS = frozenset({"select_hidden", "logits_hidden_gather", "logits", "logits_gather", "logits_vocab_gather", "sample", "accept"})
+_POST_GRAPH_EAGER_ABIS = frozenset({"_prepare_commit_plan_kernel", "_commit_gdn_state_kernel", "_commit_gdn_state_grouped_kernel", "hcom_send_", "sendAicpuKernel"})
+_PRE_GRAPH_EMBED_IDS = frozenset({"embedding", "embedding.mask", "embedding_allreduce", "embedding_vocab_gather", "embedding_vocab_scatter"})
+_ENGRAM_STAGING_FAMILIES = frozenset({"engram_ids", "engram_query", "engram_rh2d"})
+_ENGRAM_STAGING_ABIS = frozenset({"_engram_req_index_kernel", "_hash_ids_kernel", "_engram_host_uva_gather_dequant_kernel"})
+
+
+def _supports_multimodal_inputs(model: ModelSpec) -> bool:
+    facts = dict(model.catalog_facts)
+    archs = facts.get("architectures")
+    return model.vision.present or facts.get("vision_declared") is True or (
+        isinstance(archs, (list, tuple)) and any(isinstance(n, str) and n.endswith("ForConditionalGeneration") for n in archs)
+    )
+
+
+def _is_eager_capture_boundary(
+    kernel: PhysicalKernelOp, op: OpSpec | None, *, mm_inputs: bool, eager_final_norm: bool, engram_host_eager: bool,
+) -> bool:
+    abi_id = kernel.abi_binding.abi_id
+    if abi_id in _POST_GRAPH_EAGER_ABIS:
+        return True
+    if kernel.family == "aicpu_comm" or abi_id == "_lookup":
+        return False
+    if engram_host_eager and abi_id in _ENGRAM_STAGING_ABIS:
+        return True
+    if op is None:
+        return False
+    if engram_host_eager and op.family in _ENGRAM_STAGING_FAMILIES:
+        return True
+    if kernel.family == "cast" or op.capture_replay.producer_scope == "draft" or op.layer >= 0 or op.op_id.endswith(":local_tp:pad"):
+        return False
+    base_id = op.op_id.split(":local_tp:", 1)[0]
+    return (
+        op.family in _POST_GRAPH_EAGER_FAMILIES or base_id in _POST_GRAPH_EAGER_IDS
+        or (eager_final_norm and op.op_id == "final_norm") or (mm_inputs and base_id in _PRE_GRAPH_EMBED_IDS)
+    )
 
 
 def _physical_replay_bindings(
@@ -1267,7 +1312,7 @@ def _seal_stage_e_plan(plan: PhysicalKernelPlan, case: Case, request: StepReques
 def _bind_body_residual_exit(graph: LogicalModelGraph) -> LogicalModelGraph:
     ranks = []
     for replica, nodes in graph.nodes_by_rank:
-        if nodes and nodes[-1].logical_attrs.source_recipe.value_or("") == "hc_post_mix":
+        if nodes and nodes[-1].execution.pointwise.hc_role == Slot.of("post_mix"):
             nodes = (*nodes[:-1], replace(nodes[-1], is_component_exit=True))
         ranks.append((replica, nodes))
     return replace(graph, nodes_by_rank=tuple(ranks)) if tuple(ranks) != graph.nodes_by_rank else graph
@@ -1483,7 +1528,17 @@ def _feature_request(case: Case, scenario: ScenarioContract, request: StepReques
             sparse_attention_block_size=diffusion_integer("sparse_attention_block_size"),
             sparse_attention_keep_blocks=diffusion_integer("sparse_attention_keep_blocks"),
         ))
-    mc2_request = _config_field(options, "enable_fused_mc2")
+    mc2_downgraded = any(
+        name == "enable_fused_mc2" and status == "downgraded" and reason == "megamoe_model_ineligible"
+        for name, status, reason in scenario.stack_options.dispositions
+    ) and not any(
+        name == "enable_fused_mc2" and status == "rejected"
+        for name, status, _ in scenario.stack_options.dispositions
+    )
+    mc2_request = (
+        _config_field(effective, "enable_fused_mc2") if mc2_downgraded
+        else _config_field(options, "enable_fused_mc2")
+    )
     mc2 = _config_integer(mc2_request, "enable_fused_mc2")
     eplb = _config_text(effective.get("force_eplb_mode", JsonNull.NULL), "force_eplb_mode", "off")
     if eplb != "off":
@@ -1518,6 +1573,7 @@ def _feature_request(case: Case, scenario: ScenarioContract, request: StepReques
         if overlap and not (mc2 or route_mc2 or effective_mc2):
             mso = Override.of(True)
     capture_mode = case.runtime.captured_execution_mode or case.runtime.graph_capture_mode
+    enable_sk = Override.of(flag("enable_super_kernel") and case.runtime.npugraph_ex_enabled) if declared("enable_super_kernel") else Override()
     return FeatureRequestOptions(
         feature_track=Override.of(scenario.stack_options.track),
         optimizations=_config_names(options.get("optimizations", JsonNull.NULL), "optimizations"),
@@ -1525,9 +1581,8 @@ def _feature_request(case: Case, scenario: ScenarioContract, request: StepReques
         sp=Override.of(flag("sp")) if declared("sp") else Override(),
         enable_mlapo=Override.of(flag("enable_mlapo")) if declared("enable_mlapo") else Override(),
         enable_fused_mc2=Override.of(operator_choice(mc2, (0, 1, 2, 3))) if mc2_request not in (None, JsonNull.NULL) else Override(),
-        multistream_overlap_shared_expert=mso,
-        graph_capture_mode=Override.of(capture_mode),
-        force_eplb_mode=operator_choice(eplb, ("off", "sp_mc2", "mc2_tp", "dp_ep")),
+        multistream_overlap_shared_expert=mso, graph_capture_mode=Override.of(capture_mode),
+        enable_super_kernel=enable_sk, force_eplb_mode=operator_choice(eplb, ("off", "sp_mc2", "mc2_tp", "dp_ep")),
         speculative=SpeculativeRecurrentFeatureConfig(
             method=operator_choice(method, ("none", "mtp", "eagle3", "dflash", "dflash2", "ngram", "dspark", "custom", "draft_model")),
             draft_mode=draft_mode,
@@ -1592,32 +1647,36 @@ _KDA_PACKED_BF16_COLUMN_ALIGNMENT = 16
 
 def _bind_packed_kda_allocation(op: OpSpec) -> OpSpec:
     precision = op.precision_abi
-    if (op.recipe != "linear_qkvbfg_a" or not precision.present
+    matrix = op.execution.matrix.value if op.execution.matrix.present else None
+    dims = matrix.matrix_shape.value if matrix is not None and matrix.matrix_shape.present else ()
+    if (op.recipe != "linear_qkvbfg_a" or not precision.present  # TEMP_B1_TO_B4_BRIDGE: KDA packed BF16 emitter
             or precision.value.weight_dtype != "bf16"
-            or not op.ports.packed_projection_slices or len(op.local_shape) != 3):
+            or not op.ports.packed_projection_slices or len(dims) != 3):
         return op
-    rows, columns, reduction = op.local_shape
+    rows, columns, reduction = dims
     padding = -columns % _KDA_PACKED_BF16_COLUMN_ALIGNMENT
     if not padding:
         return op
     shape = (rows, columns + padding, reduction)
     weights = padding * reduction * int(dtype_bytes(precision.value.weight_dtype)) if rows else 0
-    outputs = rows * padding * dtype_bytes(precision.value.output_dtype)
     flops = 2.0 * rows * shape[1] * reduction
     quant = op.quant
+    updated_matrix = replace(matrix, matrix_shape=Slot.of(shape)) if matrix is not None else None
     return replace(
         op, local_shape=shape, launch_shape=shape, flops=flops,
         matrix_flops_typed=tuple(replace(term, flops=flops) for term in op.matrix_flops_typed),
-        hbm_bytes=op.hbm_bytes + weights + outputs, mte2_bytes=op.mte2_bytes + weights,
-        mte3_bytes=op.mte3_bytes + outputs,
         quant=replace(quant,
                       packed_weight_bytes=Slot.of(quant.packed_weight_bytes.value + weights),
                       weight_payload_bytes=Slot.of(quant.weight_payload_bytes.value + weights)),
+        execution=(
+            replace(op.execution, matrix=Slot.of(updated_matrix))
+            if updated_matrix is not None else op.execution
+        ),
     )
 
 
 def _bind_candidate_ports(ops: tuple[OpSpec, ...]) -> tuple[OpSpec, ...]:
-    candidates = tuple(op for op in ops if op.recipe == "candidate_blocks")
+    candidates = tuple(op for op in ops if op.recipe == "candidate_blocks")  # TEMP_B1_TO_B4_BRIDGE: candidate_blocks emitter
     if not candidates:
         return ops
     by_id = {op.op_id: op for op in ops}
@@ -1636,8 +1695,8 @@ def _bind_candidate_ports(ops: tuple[OpSpec, ...]) -> tuple[OpSpec, ...]:
             )
         # The grouping call writes the candidate blocks and each row's length.
         outputs = candidate.ports.tensor_outputs
-        if all(port.port.value != "output" for port in outputs):
-            blocks = TensorGeometry(PortName("output"), Slot.of(DTypeCode.INT32), Slot.of(candidate.local_shape))
+        if all(port.port.value != "output" for port in outputs) and candidate.ports.output_shape.present:
+            blocks = TensorGeometry(PortName("output"), Slot.of(DTypeCode.INT32), candidate.ports.output_shape)
             bound[candidate.op_id] = candidate.with_ports(replace(candidate.ports, tensor_outputs=(blocks, *outputs)))
     return tuple(bound.get(op.op_id, op) for op in ops)
 
@@ -1931,7 +1990,7 @@ def project_origin_step(
         abi = op.abi_binding
         output = next(iter(op.outputs or op.inputs), None)
         dtype = output.dtype if output is not None else ""
-        issued = evaluated.issued_work.value_or(op.declared_work)
+        issued = evaluated.issued_work.value_or(ResourceWorkTerms())
         work_key = (id(issued), dtype, evaluated.vector_ops, evaluated.hbm_read_bytes, evaluated.hbm_write_bytes,
                     evaluated.link_bytes, evaluated.host_dma_bytes, evaluated.fabric_tier,
                     evaluated.l2_hit_bytes,
@@ -2811,7 +2870,8 @@ class CanonicalOriginSpine(StepEvaluator):
         for replica, rank_ops in graphs.items():
             rank_ops = graphs[replica] = _bind_candidate_ports(tuple(map(_bind_packed_kda_allocation, rank_ops)))
             state_inputs = tuple(
-                op for op in rank_ops if op.family == "barrier" and op.recipe == "state_input_ready"
+                op for op in rank_ops
+                if op.family == "barrier" and op.recipe == "state_input_ready"  # TEMP_B1_TO_B4_BRIDGE: state_input_ready emitter
                 and op.layer == -1 and op.deps == ("iteration_input",)
             )
             if state_inputs:
@@ -2862,6 +2922,7 @@ class CanonicalOriginSpine(StepEvaluator):
         ranks = tuple((replica, expand_source_calls(tuple(ops), runtime.kernels))
                       for replica, ops in sorted(graphs.items()))
         logical_ranks = ((replica, _logical_expert_operators(ops)) for replica, ops in ranks) if len(ranks) > 1 else ranks
+        # TEMP_B1_TO_B4_BRIDGE: project unmigrated OpSpec ranks onto LogicalModelGraph.
         logical_graph = _assemble_source_attention(LogicalModelGraph(
             base.case.model.name, environment.checkpoint_quant,
             _parallel_topology(base.case, environment.feature_plan.parallel.sp_enabled,
@@ -2887,6 +2948,124 @@ class CanonicalOriginSpine(StepEvaluator):
             logical_graph = _bind_body_residual_exit(logical_graph)
         program = admit_logical_graph(logical_graph, ledger, materialized_boundary=True)
         return ResolvedInvocation(program, base, graphs, environment, resolved_deployment_sha256, expected_request)
+
+    def admit_logical_nodes(
+        self, request: StepRequest, nodes_by_rank: Iterable[tuple[int, tuple[LogicalOpNode, ...]]], *,
+        environment: ResolvedStepEnvironment | None = None,
+        request_views: Mapping[int, tuple[RequestView, ...]] = MappingProxyType({}),
+        boundary: _SourceBoundary | None = None,
+        ledger: Slot[SourceObligationLedger] = EMPTY_SLOT,
+        state_effects: tuple[LogicalStateEffect, ...] = (),
+        published_outputs: tuple[LogicalPublishedOutput, ...] = (),
+        root_op_ids: tuple[str, ...] = (),
+        lowering_binding_sha256: str = "",
+        materialized_boundary: bool = True,
+    ) -> VerifiedLogicalProgram:
+        """Native Stage-2 SSA admission accepting LogicalOpNode ranks directly without OpSpec."""
+        request = _normalize_step_request(request)
+        if environment is None:
+            environment = self.resolve_environment(request)
+        effective_request = _effective_step_request(self.case, request)
+        phase = _phase(effective_request)
+        views = dict(request_views)
+        batch = sum(len(group) for group in views.values()) or (
+            effective_request.sequences if isinstance(effective_request.sequences, int)
+            else sum(effective_request.sequences)
+        )
+        speculative = _speculative(self.case, effective_request, views, environment.feature_plan)
+        ranked_nodes = logical_program_nodes(nodes_by_rank)
+        binding_digest = lowering_binding_sha256 or canonical_sha256((
+            effective_request, environment.scenario_digest, environment.quant_plan_digest,
+            environment.lowering_plan_digest, environment.feature_plan,
+        ))
+        role: DeploymentRole = operator_choice(
+            environment.stack_policy.role, ("colocated", "pd_prefill", "pd_decode"),
+        )
+        logical_graph = LogicalModelGraph(
+            self.case.model.name, environment.checkpoint_quant,
+            _parallel_topology(self.case, environment.feature_plan.parallel.sp_enabled,
+                               environment.hardware.runtime_env.value.pp_layer_partition.value_or(())),
+            phase, role, batch,
+            effective_request.tokens, effective_request.context, speculative,
+            ranked_nodes, lowering_binding_sha256=binding_digest,
+            state_effects=state_effects, published_outputs=published_outputs,
+        )
+        if ledger.present:
+            resolved_ledger = ledger.value
+        else:
+            count = (
+                effective_request.sequences if isinstance(effective_request.sequences, int)
+                else sum(effective_request.sequences)
+            )
+            source_boundary = boundary if boundary is not None else StepBoundary(
+                effective_request.phase, effective_request.tokens, effective_request.context,
+                count, effective_request.scope,
+            )
+            source_context = replace(
+                ObligationDerivationContext.from_runtime(self.case.runtime),
+                folded_mqsmla=environment.feature_plan.fusions.mqsmla_dsl_544_320,
+                sample_prefill_logits=True,
+            )
+            ledger_request = replace(effective_request, requests=(), requests_by_replica=tuple(sorted(views.items())))
+            resolved_ledger = derive_source_ledger(
+                self.case.model, environment.checkpoint_quant, source_context, ledger_request, source_boundary,
+            )
+            logical_graph = bind_logical_boundary(
+                logical_graph, self.case.model, source_context, ledger_request, source_boundary,
+            )
+        if effective_request.scope == "body":
+            logical_graph = _bind_body_residual_exit(logical_graph)
+        return admit_logical_graph(
+            logical_graph, resolved_ledger, root_op_ids=root_op_ids, materialized_boundary=materialized_boundary,
+        )
+
+    def compile_logical_program(
+        self, program: VerifiedLogicalProgram, *,
+        environment: ResolvedStepEnvironment,
+        request: StepRequest,
+        request_views: Mapping[int, tuple[RequestView, ...]] = MappingProxyType({}),
+        abi_resolver: Slot[PlanAbiResolver] = EMPTY_SLOT,
+        reuse_ranks: bool = True,
+        resource_fusion: bool = False,
+    ) -> PhysicalKernelPlan:
+        """Native Stage-3 SSA entry compiling VerifiedLogicalProgram directly to PhysicalKernelPlan."""
+        graph = program.graph
+        hw = environment.hardware
+        case = _bind_gate_linear_output(_bind_cache_runtime(self.case, environment.checkpoint_quant.cache_state_abi))
+        base_resolver = abi_resolver.value_or(DefaultAbiCapabilityResolver(leaf_registry=self.leaf_registry))
+        resolver: PlanAbiResolver = base_resolver
+        rank_invariant_ep_owner = type(base_resolver) is DefaultAbiCapabilityResolver
+        if type(base_resolver) is DefaultAbiCapabilityResolver:
+            if (environment.feature_plan.moe.force_eplb_mode != "off"
+                    and environment.stack_policy.stack_id != StackReleasePin.IDEAL_TARGET.value):
+                base_resolver = _IterationAbiResolver()
+            resolver = _CompileAbiResolver(base_resolver)
+        plan = compile_logical_program(
+            program, case, hw, environment.stack_policy, environment.abi_snapshot, resolver,
+            request_views=request_views, scope=request.scope, resource_fusion=resource_fusion,
+            feature_plan=Slot.of(environment.feature_plan),
+            rank_invariant_ep_owner=rank_invariant_ep_owner, reuse_ranks=reuse_ranks,
+            primitive_table=self.primitive_table,
+        )
+        views = tuple((replica, tuple(map(seal_request_view, reqs))) for replica, reqs in sorted(request_views.items()))
+        context = PhysicalReplayContext(
+            graph.phase, graph.prompt_tokens, graph.context_tokens, graph.batch_size, graph.parallel,
+            graph.speculative, graph.checkpoint_quant,
+            tuple((replica, node.op_id) for replica, nodes in graph.nodes_by_rank for node in nodes),
+            runner_io=case.runtime.model_runner_v2 and not case.runtime.submission.get("device_only"),
+            graph_capture_keys=case.runtime.graph_capture_keys, graph_capture_mode=case.runtime.graph_capture_mode,
+            role=graph.role, requested_feature_essence=environment.requested_essence.specified,
+            primitive_table_envelope=encode_json(self.primitive_table.value.to_envelope_dict()) if self.primitive_table.present else "",
+        )
+        physical = replace(
+            plan, resolved_deployment_sha256=environment.scenario_digest,
+            resolved_scheduling=Slot.of((hw.dispatch_envelope, environment.feature_plan.essence.capture)),
+            abi_snapshot_digest=canonical_sha256(environment.abi_snapshot),
+            workload_binding_sha256=canonical_sha256((Slot.of(request), views)),
+            memory_bindings_sha256=canonical_sha256((graph.checkpoint_quant, plan.persistent_buffers, views)),
+            requests_by_replica=views, replay_context=Slot.of(context),
+        )
+        return _seal_stage_e_plan(physical, self.case, request)
 
     def compile_physical_plan(
         self, program: VerifiedLogicalProgram, invocation: ResolvedInvocation,
@@ -2932,9 +3111,7 @@ class CanonicalOriginSpine(StepEvaluator):
                 and environment.feature_plan.essence.kv_cache.kv_pool_storage == "flat_slab",
             )
             ops = apply_release_track_isolation(
-                ops,
-                soc_arch=hw.soc_arch,
-                feature_plan=environment.feature_plan,
+                ops, soc_arch=hw.soc_arch, feature_plan=environment.feature_plan,
                 stack_revision=stack_revision_text(environment.stack_state.stack_revision, case.runtime.stack_version),
             )
             if environment.requested_essence.specified:
@@ -2963,30 +3140,26 @@ class CanonicalOriginSpine(StepEvaluator):
             persistent_buffers=(_checkpoint_buffers(case, invocation.base.runtime_quant_plan.value)
                                 if graph.checkpoint_quant.cache_state_abi.gdn_prefill_checkpoint_enabled else ()),
         )
-        kernels_by_rank, capture_segments = self.project_capture_regions(plan.kernels_by_rank, rewritten.executable)
-        plan = replace(plan, kernels_by_rank=kernels_by_rank)
-        views = tuple(
-            (replica, tuple(map(seal_request_view, requests)))
-            for replica, requests in sorted(rewritten.request_views.items())
+        kernels_by_rank, capture_segments = self.project_capture_regions(
+            plan.kernels_by_rank, rewritten.executable, model=case.model, arch_family=case.machine.arch_family,
         )
+        plan = replace(plan, kernels_by_rank=kernels_by_rank)
+        if "enable_super_kernel" in environment.feature_plan.enabled_feature_ids:
+            plan = apply_superkernel_scope_fusion(plan, hw=hw, snapshot=environment.abi_snapshot, feature_plan=environment.feature_plan, abi_resolver=base_resolver if isinstance(base_resolver, DefaultAbiCapabilityResolver) else DefaultAbiCapabilityResolver(leaf_registry=self.leaf_registry), leaf_registry=self.leaf_registry, stack_revision=stack_revision_text(environment.stack_state.stack_revision, case.runtime.stack_version))
+            kernels_by_rank = plan.kernels_by_rank
+        views = tuple((replica, tuple(map(seal_request_view, requests))) for replica, requests in sorted(rewritten.request_views.items()))
         sparse_spans = tuple(
-            (
-                entry.replica, op.op_id, op.execution.attention.sparse_mode,
-                op.execution.attention.indexed_attention_geometry, op.execution.attention.scorer_geometry,
-                op.execution.attention.lightning_indexer_work, op.execution.attention.quant_indexer_work,
-                op.execution.memory.sparse_kv_offload, op.ports.topk_ids_producer, op.quant.topk_ids_dtype,
-            )
+            (entry.replica, op.op_id, op.execution.attention.sparse_mode, op.execution.attention.indexed_attention_geometry,
+             op.execution.attention.scorer_geometry, op.execution.attention.lightning_indexer_work,
+             op.execution.attention.quant_indexer_work, op.execution.memory.sparse_kv_offload,
+             op.ports.topk_ids_producer, op.quant.topk_ids_dtype)
             for entry in rewritten.executable for op in entry.ops
-            if (
-                op.execution.attention.sparse_mode.present
-                or op.execution.attention.indexed_attention_geometry.present
-                or op.execution.attention.scorer_geometry.present
-                or op.execution.attention.lightning_indexer_work.present
-                or op.execution.attention.quant_indexer_work.present
-                or op.execution.memory.sparse_kv_offload.present
-                or op.ports.topk_ids_producer.present
-                or op.quant.topk_ids_dtype.present
-            )
+            if any(slot.present for slot in (
+                op.execution.attention.sparse_mode, op.execution.attention.indexed_attention_geometry,
+                op.execution.attention.scorer_geometry, op.execution.attention.lightning_indexer_work,
+                op.execution.attention.quant_indexer_work, op.execution.memory.sparse_kv_offload,
+                op.ports.topk_ids_producer, op.quant.topk_ids_dtype,
+            ))
         )
         declarations, cuts = _physical_replay_bindings(case, rewritten.executable, kernels_by_rank)
         context = PhysicalReplayContext(
@@ -3070,26 +3243,43 @@ class CanonicalOriginSpine(StepEvaluator):
     def project_capture_regions(
         kernels_by_rank: tuple[tuple[int, tuple[PhysicalKernelOp, ...]], ...],
         executable: tuple[RankOps, ...],
+        *, model: ModelSpec | None = None, arch_family: str = "",
     ) -> tuple[tuple[tuple[int, tuple[PhysicalKernelOp, ...]], ...],
                tuple[tuple[OccurrenceKey, CaptureSegmentKey], ...]]:
         """Attach the admitted capture regions to their physical occurrences."""
-        capture = {}
+        capture, source_ops = {}, {}
         for entry in executable:
             for op in entry.ops:
-                declaration = op.capture_replay
-                if declaration.segment.present:
-                    capture[entry.replica, op.op_id] = declaration
+                source_ops[entry.replica, op.op_id] = op
+                if op.capture_replay.segment.present:
+                    capture[entry.replica, op.op_id] = op.capture_replay
+        mm_inputs = model is not None and _supports_multimodal_inputs(model)
+        norm = declared_field(model.catalog_facts, "normalization").value_or({}) if model is not None else {}
+        eager_final_norm = model is not None and (
+            any(plan.residual_block_size > 0 for plan in model.layer_plans)
+            or (isinstance(norm, Mapping) and norm.get("norm_weight_offset") == 1.0 and norm.get("norm_multiply_before_output_cast") is True)
+        )
+        engram_host_eager = arch_family.upper() != "A5"
         segments: list[tuple[OccurrenceKey, CaptureSegmentKey]] = []
         ranks = []
         for rank, kernels in kernels_by_rank:
             bound = []
             for kernel in kernels:
-                replica = kernel.occurrence_key[0]
-                binding = capture.get((replica, companion_parent_id(kernel)))
-                if binding is not None:
+                key = (kernel.occurrence_key[0], companion_parent_id(kernel))
+                src_op, binding = source_ops.get(key), capture.get(key)
+                if _is_eager_capture_boundary(kernel, src_op, mm_inputs=mm_inputs, eager_final_norm=eager_final_norm, engram_host_eager=engram_host_eager):
+                    if kernel.capture_mode != "eager":
+                        kernel = replace(kernel, capture_mode="eager")
+                elif binding is not None:
                     mode = binding.mode.value_or(kernel.capture_mode)
-                    if mode != kernel.capture_mode:
-                        kernel = replace(kernel, capture_mode=mode)
+                    elig = (
+                        Slot.of(CaptureEligibility(True, mode, "aclgraph_replay", requires_mutable_task_update=binding.requires_mutable_task_update.value_or(False)))
+                        if (mode != "eager" and not kernel.capture_eligibility.present and binding.graph_captured.value_or(False)
+                            and src_op is not None and src_op.capture_replay.producer_scope == "draft")
+                        else kernel.capture_eligibility
+                    )
+                    if mode != kernel.capture_mode or elig is not kernel.capture_eligibility:
+                        kernel = replace(kernel, capture_mode=mode, capture_eligibility=elig)
                     if mode != "eager":
                         segments.append((kernel.occurrence_key, binding.segment.value))
                 bound.append(kernel)

@@ -20,9 +20,12 @@ from typing import TYPE_CHECKING, Literal
 
 from mindie_agent.sim.catalog.expert_slots import expert_slot_plan
 from mindie_agent.sim.catalog.quant import projection_quant
+from mindie_agent.sim.ir.bindings import NodeId, PortName, parse_dtype_code
+from mindie_agent.sim.ir.domain_types import OpFamilyId
 from mindie_agent.sim.ir.logical_graph import LogicalRole
+from mindie_agent.sim.ir.op_domain_contracts import TensorLayoutDeclaration
 from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
-from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.moe_routing.leaf import (
     EplbSlotLedger,
     RoutingPolicy,
@@ -41,6 +44,7 @@ from mindie_agent.sim.prediction.sharding.routing import (
     RoutingRealization,
     SourceForceEplb,
 )
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.json_codec import declared_field
@@ -96,6 +100,8 @@ def ssa_logical_role(phase: str) -> LogicalRole:
             return phase
         case "draft_prefill":
             return "draft"
+        case "denoise_step":
+            return "denoise"
         case _:
             raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
 _CAST_EXPERT_COUNT_BYTES = int(dtype_bytes("int64"))
@@ -679,16 +685,61 @@ class AllGatherExpertCaller(LocalExpertReduce):
         if not allocated or rows == allocated:
             return op
         ratio = local_rows / allocated
-        shape = (rows, width)
         scale = op.quant.activation_scale_shape
         scale_bytes = op.quant.activation_scale_bytes
+        dtype_code = parse_dtype_code(op.dtype)
+        builder = LogicalGraphBuilder(
+            layer_idx=op.layer, role=ssa_logical_role(op.phase),
+            stage=op.stage, requests=op.requests,
+        )
+        src_val = builder.input(
+            "x", (allocated, width), dtype_code,
+            producer=NodeId(op.deps[0]) if op.deps else None,
+        )
+        narrowed = builder.narrow(src_val, axis=0, start=0, length=rows)
+        builder.native_vector(
+            ((PortName("x"), narrowed),),
+            family=OpFamilyId(op.family),
+            output_dtype=Slot.of(dtype_code),
+            name=op.op_id, recipe=op.recipe,
+            accepts_strided=True, stream=op.stream, capture=op.capture,
+        )
+        (bridged,) = builder.emit_op_spec_bridge()
+        ports = replace(
+            bridged.ports,
+            input_bindings=op.ports.input_bindings,
+            control_edges=op.ports.control_edges,
+            activation_producer=op.ports.activation_producer,
+            payload_producer=op.ports.payload_producer,
+            primary_output=op.ports.primary_output,
+            output_layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of((rows, width))))
+            if op.ports.output_layout.present else EMPTY_SLOT,
+            tensor_inputs=op.ports.tensor_inputs or bridged.ports.tensor_inputs,
+            tensor_outputs=bridged.ports.tensor_outputs if op.ports.tensor_outputs else (),
+            affine_realizations=op.ports.affine_realizations,
+        )
         return replace(
-            op, semantic_shape=shape, local_shape=shape, padded_shape=shape, launch_shape=shape,
-            vector_ops=op.vector_ops * ratio, mte2_bytes=op.mte2_bytes * ratio,
-            mte3_bytes=op.mte3_bytes * ratio, hbm_bytes=op.hbm_bytes * ratio,
-            ports=replace(op.ports, output_shape=Slot.of(shape)),
+            bridged,
+            phase=op.phase,
+            deps=op.deps,
+            dtype=op.dtype,
+            layout=op.layout,
+            notes=op.notes,
+            returns=op.returns,
+            source_boundary=op.source_boundary,
+            vector_ops=op.vector_ops * ratio,
+            mte2_bytes=op.mte2_bytes * ratio,
+            mte3_bytes=op.mte3_bytes * ratio,
+            hbm_bytes=op.hbm_bytes * ratio,
+            ports=ports,
+            sharding=op.sharding,
+            execution=op.execution,
+            semantics=op.semantics,
+            precision_abi=op.precision_abi,
+            provenance=op.provenance,
             quant=replace(
-                op.quant, activation_scale_shape=Slot.of((rows, *scale.value[1:])) if scale.present else scale,
+                op.quant,
+                activation_scale_shape=Slot.of((rows, *scale.value[1:])) if scale.present else scale,
                 activation_scale_bytes=Slot.of(scale_bytes.value * ratio) if scale_bytes.present else scale_bytes,
             ),
         )

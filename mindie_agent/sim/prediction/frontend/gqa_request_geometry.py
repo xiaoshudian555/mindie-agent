@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol, TypeAlias
 
 from mindie_agent.sim.catalog.attention_common import _causal_pairs, _long_selected_pairs
@@ -26,8 +27,9 @@ from mindie_agent.sim.catalog.context_parallel import (
     split_sparse_dcp_batch_per_sequence,
 )
 from mindie_agent.sim.catalog.index_pool import selected_tokens as pool_selected_tokens
-from mindie_agent.sim.ir.bindings import DTypeCode, PortName
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import SymbolName
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import (
     AttentionTrafficPlan,
     OpPortContract,
@@ -77,9 +79,9 @@ from mindie_agent.sim.prediction.memory_traffic import (
     plan_attention_traffic,
 )
 from mindie_agent.sim.prediction.prefix_reads import _merged_interval_rows, owned_window_intervals
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.stack import StackPairs
 
 if TYPE_CHECKING:
@@ -93,6 +95,7 @@ if TYPE_CHECKING:
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
     from mindie_agent.sim.schema.model_types import QuantSpec
+    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.parallel import ParallelSpec
     from mindie_agent.sim.schema.physical_mechanisms import MemoryHierarchySpec
     from mindie_agent.sim.schema.workload import RequestView
@@ -487,9 +490,8 @@ def _gqa_request_op(
         )
     cert_hbm_bytes = cert_kv_bytes + query_bytes + output_bytes + selection_bytes
     op_id = op_id_override or f"{prefix}.attention.{orig_idx}"
-    sem_shape = (q_eff, kv_eff, heads, qk_width)
-    pad_q = max(q_eff, q_phys) if chunked_pf_pcp else q_phys
-    pad_shape = (pad_q, max(kv_eff, phys_kv), heads, qk_width)
+    pad_q = max(q_eff, q_phys)
+    pad_kv = max(local_rows, kv_eff, phys_kv)
     history_only = chunked_pf_pcp and traffic_topk <= 0 and not plan.noncausal_attention
     sequences = (
         ((q_eff, local_rows),)
@@ -560,20 +562,66 @@ def _gqa_request_op(
             "paged_slot_index", cache_plane, cache_plane,
             plan.kv_owner_layer_id if plan.kv_owner_layer_id >= 0 else plan.index, EMPTY_SLOT,
         ))
-    op = OpSpec(
-        op_id=op_id, family="attention", phase=mode,
-        stage=stage, layer=plan.index, requests=(view.request_id,),
-        semantic_shape=sem_shape, local_shape=(q_eff, local_rows, heads, qk_width),
-        padded_shape=pad_shape, launch_shape=pad_shape,
+    q_dtype = DTypeCode(canonical_format(model.activation_dtype))
+    kv_dtype = DTypeCode(canonical_format(key_fmt.dtype))
+    out_dtype = parse_dtype_code(model.compute_dtype)
+    ssa = LogicalGraphBuilder(
+        layer_idx=plan.index, role=_logical_role(mode),
+        stage=stage, requests=(view.request_id,),
+    )
+    q_val = ssa.input("q", (q_eff, heads, qk_width), q_dtype)
+    k_val = ssa.input("k", (local_rows, kv_heads, qk_width), kv_dtype)
+    v_val = ssa.input("v", (local_rows, kv_heads, v_width), kv_dtype)
+    ssa.attention(
+        q_val, k_val, v_val, kind="attention", v_head_dim=v_width,
+        output_dtype=Slot.of(out_dtype), global_kv_rows=Slot.of(kv_eff),
+        physical_query_rows=Slot.of(pad_q), physical_kv_rows=Slot.of(pad_kv),
+        semantics=semantics, name=op_id, recipe=attention_recipe,
+    )
+    (bridged,) = ssa.emit_op_spec_bridge()
+    attn_view = execution.attention.attention_tensor_view
+    has_view_output = (
+        attn_view.present and attn_view.value.output.present
+        and attn_view.value.output.value.shape.present
+    )
+    req_shapes = (RequestShapeRecord(view.request_id, (q_eff, max(0, kv_eff - q_eff))),)
+    ports = (
+        OpPortContract(
+            tensor_inputs=bridged.ports.tensor_inputs,
+            output_layout=bridged.ports.output_layout,
+            request_shapes=req_shapes,
+        )
+        if has_view_output
+        else OpPortContract(
+            tensor_inputs=bridged.ports.tensor_inputs,
+            tensor_outputs=bridged.ports.tensor_outputs,
+            output_layout=bridged.ports.output_layout,
+            request_shapes=req_shapes,
+        )
+    )
+    op = replace(
+        bridged,
+        phase=mode,
         flops=flops,
         vector_ops=SOFTMAX_VECTOR_OPS_PER_PAIR * eff_local_pairs * heads,
         hbm_bytes=kv_bytes + query_bytes + output_bytes + selection_bytes,
         mte2_bytes=(kv_refill_bytes + query_bytes + selection_bytes),
         mte3_bytes=output_bytes,
-        deps=attention_deps, recipe=attention_recipe, dtype=model.compute_dtype, precision_abi=EMPTY_SLOT,
-        execution=execution, semantics=semantics,
-        ports=OpPortContract(request_shapes=(RequestShapeRecord(view.request_id, (q_eff, max(0, kv_eff - q_eff))),)),
-        quant=OpQuantContract(query_dtype=Slot.of(DTypeCode(canonical_format(model.activation_dtype))), kv_cache_dtype=Slot.of(DTypeCode(canonical_format(key_fmt.dtype)))),
+        deps=attention_deps,
+        dtype=model.compute_dtype,
+        layout="ND",
+        precision_abi=EMPTY_SLOT,
+        execution=replace(
+            execution,
+            attention=replace(
+                execution.attention,
+                query_rows=Slot.of(q_eff),
+                context_rows=Slot.of(kv_eff),
+            ),
+        ),
+        semantics=semantics,
+        ports=ports,
+        quant=OpQuantContract(query_dtype=Slot.of(q_dtype), kv_cache_dtype=Slot.of(kv_dtype)),
         sharding=OpShardingContract(cp=Slot.of(eff_cp), cp_interleave=Slot.of(cp_interleave_size)),
     )
     if selected:
@@ -595,6 +643,18 @@ def _gqa_request_op(
     if q_prod == query_producer:
         op = add_input_ports(op, ({"op": query_producer, "output": "query"},))
     return op, kv_bytes, kv_refill_bytes
+
+
+def _logical_role(phase: str) -> LogicalRole:
+    match phase:
+        case "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify":
+            return phase
+        case "draft_prefill":
+            return "draft"
+        case "denoise_step":
+            return "denoise"
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
 
 
 def _build_gqa_requests(

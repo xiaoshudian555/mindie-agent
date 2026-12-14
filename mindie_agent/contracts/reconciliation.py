@@ -72,7 +72,7 @@ ObservedKernelFamily = Literal[
     "matrix", "grouped_gemm", "attention", "mla", "mla_prolog", "paged_mla", "mqsmla",
     "sparse_indexer", "kda", "gdn", "linear_attention", "causal_conv", "cache_store", "cache_transfer",
     "moe_routing", "moe_transport", "collective", "norm", "rotary", "quant", "elementwise",
-    "embedding", "sampling", "sdma", "hccl_aicpu_schedule", "unknown",
+    "embedding", "sampling", "sdma", "hccl_aicpu_schedule", "super_kernel", "unknown",
 ]
 OBSERVED_KERNEL_FAMILIES: frozenset[str] = frozenset(cast(tuple[str, ...], get_args(ObservedKernelFamily)))
 DvfsMode = Literal["timestamped", "pmu_saturated_envelope", "nominal_fallback"]
@@ -1120,9 +1120,9 @@ _CANN_FAMILY_PREFIXES: tuple[tuple[ObservedKernelFamily, tuple[str, ...]], ...] 
                    "quantflashattn", "adablocksparseattention", "eagleblocksparseattention",
                    "eaglequantblocksparseattention", "genericblocksparseattention", "rainfusionattention",
                    "ringattentionupdate", "attentionupdate", "sparseattnsharedkv", "sparseattentionscore",
-                   "attnresfwd", "genericblocksparseattentionmetadata", "gbsametadata")),
+                   "attnresfwd", "genericblocksparseattentionmetadata", "gbsametadata", "fuseddcplsecombine")),
     ("kda", ("chunkkda", "recurrentkda", "fusedkdagating", "fusedrecurrentkda", "kda",
-             "flanpustablenpuchunkkda", "chunkgateddeltarulefwdkernelhblockdim64kda")),
+             "flanpustablenpuchunkkda", "chunkgateddeltarulefwdkernelhblockdim64kda", "commitkdastate")),
     ("gdn", ("gateddeltanet", "gateddeltarule", "gdn", "recurrentgateddeltarule",
              "chunkgateddeltarule", "fusedrecurrentgateddeltarule", "fusedgdngating", "commitgdnstate")),
     ("linear_attention", ("linearattention", "chunkfwdh", "chunkfwdo", "mamba")),
@@ -1132,11 +1132,11 @@ _CANN_FAMILY_PREFIXES: tuple[tuple[ObservedKernelFamily, tuple[str, ...]], ...] 
                      "storekv", "cacheupdatekernel", "zerokvblockskernel", "compressor", "scatterpacache",
                      "computeslotmapping", "writemxfp4indexercache")),
     ("cache_transfer", ("kvtransfer", "swapblocks", "pagedcacheload", "copypcpkvcache", "lbprefetchweights",
-                        "gatherpakvcache", "batchmemcpykernel", "copyconvstate")),
+                        "gatherpakvcache", "batchmemcpykernel", "copyconvstate", "compactconvstate")),
     ("norm", ("rmsnorm", "addrmsnorm", "layernorm", "addlayernorm", "adalayernorm", "gemmarmsnorm",
               "normropeconcat", "l2norm", "splitqkvrmsnormmrope", "splitqkvrmsnormrope",
               "splitqkvnormrope", "qsarmsnormmrope",
-              "normforwardkernel")),
+              "normforwardkernel", "fusedehnorm")),
     ("rotary", ("rotarymul", "rotarypositionembedding", "applyrotarypos", "inplacepartialrotarymul", "tritonrope",
                 "interleaverope", "prepareropepositions", "precomputeropecossin")),
     ("quant", ("dynamicquant", "quantize", "dequantize", "antiquant", "ascendquant", "dynamicblockquant",
@@ -1163,7 +1163,8 @@ _CANN_FAMILY_PREFIXES: tuple[tuple[ObservedKernelFamily, tuple[str, ...]], ...] 
                      "rsqrt", "searchsorted", "selectv2", "sigmoid", "softplus", "sqrt", "tanh", "transpose",
                      "hcpost", "hcpre", "hccombine", "hcgatemix", "hcsilukernel", "engramgate", "engramgatea3kernel",
                      "hcinvrms", "hcinverserms", "hcsinkhorn", "hcaffine", "hcnormalizescalebiasgate",
-                     "textgatedresidual", "laurellowrankresidual", "mhcpre")),
+                     "textgatedresidual", "laurellowrankresidual", "mhcpre", "inplaceindexcopy", "netensor")),
+    ("super_kernel", ("superkernel", "skplaceholderkernel", "skscopekernel")),
 )
 # Keep the class name for buffer methods whose bare names are ambiguous.
 _QUALIFIED_KERNEL_FAMILIES: dict[str, ObservedKernelFamily] = {

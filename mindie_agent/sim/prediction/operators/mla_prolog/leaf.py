@@ -156,8 +156,9 @@ def _required_abi_id(symbol: str) -> str:
 
 ABI_V3_NZ = _required_abi_id(cann_symbols.MlaPrologV3WeightNz)
 ABI_V4_NZ = _required_abi_id(cann_symbols.MlaPrologV4WeightNz)
+ABI_MLAPO = "aclnnMlaPreprocess"
 _V3_ABI_ID = _required_abi_id(ABI_V3)
-V3_ABIS = frozenset({ABI_V3, ABI_V3_NZ})
+V3_ABIS = frozenset({ABI_V3, ABI_V3_NZ, ABI_MLAPO})
 LEGACY_V3_IMPLEMENTATION = "ascend_mla_prolog_v3"
 _SYMBOLS_BY_IMPLEMENTATION = {
     LEGACY_V3_IMPLEMENTATION: V3_ABIS,
@@ -166,12 +167,14 @@ _SYMBOLS_BY_IMPLEMENTATION = {
     ABI_V3: frozenset({ABI_V3}),
     ABI_V3_NZ: frozenset({ABI_V3_NZ}),
     ABI_V4_NZ: frozenset({ABI_V4_NZ}),
+    ABI_MLAPO: frozenset({ABI_MLAPO}),
 }
 _DEFERRED_PRIMITIVES = ("superkernel", "load3d", "nddma", "dcci", "updatablegraph", "sqcq")
 _MATRIX_WEIGHT_PORTS = {
-    "mm1_cq": ("weight_dq", "w_dq"), "mm2_ckv_kr": ("weight_dkv_kr", "w_dkv_kr"),
-    "mm3_qc_qr": ("weight_uq_qr", "w_uq_qr"), "mm4_w_uk": ("weight_uk", "w_uk"),
+    "mm1_cq": ("weight_dq", "w_dq", "wdqkv"), "mm2_ckv_kr": ("weight_dkv_kr", "w_dkv_kr", "wdqkv"),
+    "mm3_qc_qr": ("weight_uq_qr", "w_uq_qr", "wuq"), "mm4_w_uk": ("weight_uk", "w_uk", "wuk"),
 }
+_MATRIX_SCALE_PORTS = {"mm1_cq": ("descale_0",), "mm2_ckv_kr": ("descale_0",), "mm3_qc_qr": ("descale_1",)}
 
 
 def _operand_port(ports: tuple[TensorPortContract, ...], *names: str) -> Slot[PortName]:
@@ -242,11 +245,13 @@ class _ChunkGraph:
         )
         weight_names = _MATRIX_WEIGHT_PORTS.get(name, ())
         weight_port = _operand_port(self.input_ports, *weight_names)
-        scale_port = _operand_port(self.input_ports, *(role + "_scale" for role in weight_names))
+        scale_port = _operand_port(
+            self.input_ports, *(role + "_scale" for role in weight_names), *(_MATRIX_SCALE_PORTS.get(name) or ()),
+        )
         if not scale_port.present:
             scale_port = weight_port
         result_port = (
-            _operand_port(self.output_ports, "query_out", "query", "query_nope", "q_nope")
+            _operand_port(self.output_ports, "query_out", "q_out", "query", "query_nope", "q_nope")
             if name == "mm4_w_uk" and not c.query_quant_mode else EMPTY_SLOT
         )
         reads, operands, cubes, publish = [], [], [], []
@@ -272,7 +277,10 @@ class _ChunkGraph:
                 weight_scales: tuple[AddressRun, ...] = ()
             else:
                 weight_payload = (weight[0],)
-                weight_scales = () if per_token else weight[1:]
+                weight_scales = (
+                    (_plane(1, cols * FP32_BYTES),) if c.abi == ABI_MLAPO and dtype == "int8"
+                    else (() if per_token else weight[1:])
+                )
             logical_weight = cols * k * (BF16_BYTES if dtype == "bf16" else 1)
             access = _transfer_operands(
                 owner, "aic", "mte2_aic", name, (
@@ -385,9 +393,9 @@ class _ChunkGraph:
         scale_width = 0
         payload_width = write_rows
         if name == "query_rope":
-            result_port = _operand_port(self.output_ports, "query_rope_out", "query_rope", "q_rope")
+            result_port = _operand_port(self.output_ports, "query_rope_out", "q_rope_out", "query_rope", "q_rope")
         elif name == "query_quant":
-            result_port = _operand_port(self.output_ports, "query_out", "query", "query_nope", "q_nope")
+            result_port = _operand_port(self.output_ports, "query_out", "q_out", "query", "query_nope", "q_nope")
         elif name == "cq_norm" and self.contract.emit_query_norm_out:
             result_port = _operand_port(self.output_ports, "query_norm_out", "query_norm", "q_norm")
             scale_port = _operand_port(self.output_ports, "dequant_scale_q_norm_out", "query_norm_scale")
@@ -428,8 +436,8 @@ class _ChunkGraph:
         rope_ports = (_operand_port(self.input_ports, "rope_sin", "sin"),
                       _operand_port(self.input_ports, "rope_cos", "cos"))
         slot_port = _operand_port(self.input_ports, "slot_mapping", "slot_indices")
-        gamma_cq = _operand_port(self.input_ports, "rmsnorm_gamma_cq", "gamma_cq")
-        gamma_ckv = _operand_port(self.input_ports, "rmsnorm_gamma_ckv", "gamma_ckv")
+        gamma_cq = _operand_port(self.input_ports, "rmsnorm_gamma_cq", "gamma_cq", "gamma_1")
+        gamma_ckv = _operand_port(self.input_ports, "rmsnorm_gamma_ckv", "gamma_ckv", "gamma_2")
         mm1, mm2, mm3, *uk = _products(c)
         mm3_blocks = len(self._slices(mm3))
         cq_bytes, ckv_bytes, qcqr_bytes = (MATMUL_OUTPUT_BYTES[p[-1]] for p in (mm1, mm2, mm3))
@@ -515,6 +523,8 @@ def _physical_prolog(op: PhysicalKernelOp, spec: AttentionKernelSpec, *, arch35:
     allowed_ids = {symbol, abi.implementation_id}
     if symbol == ABI_V3:
         allowed_ids.add(_V3_ABI_ID)
+    elif symbol == ABI_MLAPO:
+        allowed_ids.add("MlaPreprocess")
     if (abi.launch_path != CANN_CALL_NAMESPACE or symbol not in _SYMBOLS_BY_IMPLEMENTATION.get(abi.implementation_id, ())
             or (abi.abi_id and abi.abi_id not in allowed_ids)):
         raise ValueError(f"mla_prolog_abi_binding_mismatch:{abi.implementation_id}:{abi.aclnn_symbol}")
@@ -645,7 +655,7 @@ class MlaPrologLeaf:
         compute_cut = max(cube_cut, vector_cut, fixpipe_cut)
         abi = op.abi_binding
         capture = op.capture_eligibility.value_or(CaptureEligibility(
-            arch35 and spec.phase == "decode" and (abi.aclnn_symbol in V3_ABIS or abi.aclnn_symbol == ABI_V4_NZ),
+            spec.phase == "decode" and (abi.aclnn_symbol in V3_ABIS or (arch35 and abi.aclnn_symbol == ABI_V4_NZ)),
             op.capture_mode, "device_kernel",
         ))
         lineage = CaptureAndCalibrationLineage(

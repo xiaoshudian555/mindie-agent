@@ -188,11 +188,11 @@ def test_a3_mc2_v2_expert_down_quantize_writes_active_rows(compile_options, symb
     assert quantize.abi_binding.aclnn_symbol == symbol
     payload, scales = quantize.output_ports
     assert payload.logical_shape == (5, 768)
-    assert payload.payload_bytes == payload.physical_bytes == 3840
+    assert payload.payload_bytes == 3840 and payload.physical_bytes == 24576
     assert scales.logical_shape == (5,)
     assert scales.physical_bytes == 20
     leaf = spine.lower_kernel(quantize, plan.hardware_env).source
-    assert quantize.declared_work.hbm_write_bytes == 3860
+    assert payload.payload_bytes + scales.physical_bytes == 3860
     assert leaf.total_work.hbm_write_bytes == expect_leaf_write
     assert spine.evaluate(plan).summary.step_span_ns > 0
 

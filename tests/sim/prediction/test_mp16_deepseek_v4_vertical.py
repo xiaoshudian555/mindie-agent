@@ -64,12 +64,17 @@ def test_v4_flash_index_publication(hardware: str, quant: str, context: int) -> 
         op = ops[owner]
         if context == 512:
             assert (resident, written, before) == (16640, 0, 7)
-            assert op.recipe == DSA_INDEX_CARRY and is_zero_kernel_view(op)
-            assert op.execution.lowering.launch_count.value == op.mte3_bytes == 0
-            (backing,) = (source.binding for source in nodes[owner].source_bindings
-                          if source.binding.plane_kind == "dsa_index")
-            assert backing.source_id.value.endswith(f".layer{native}.dsa_index")
-            assert backing.read_version == before
+            if hardware == _A3:
+                assert op.recipe == "index_store" and op.mte3_bytes > 0
+                assert op.execution.memory.slot_table_bytes.value > 0
+                assert not is_zero_kernel_view(op)
+            else:
+                assert op.recipe == DSA_INDEX_CARRY and is_zero_kernel_view(op)
+                assert op.execution.lowering.launch_count.value == op.mte3_bytes == 0
+                (backing,) = (source.binding for source in nodes[owner].source_bindings
+                              if source.binding.plane_kind == "dsa_index")
+                assert backing.source_id.value.endswith(f".layer{native}.dsa_index")
+                assert backing.read_version == before
         else:
             assert written > 0 and op.mte3_bytes > 0
             assert op.execution.memory.slot_table_bytes.value > 0
@@ -156,7 +161,8 @@ def test_engram_request_map_and_hash_bind_separate_physical_launches() -> None:
     assert Counter(
         op.abi_binding.aclnn_symbol
         for _, kernels in plan.kernels_by_rank for op in kernels
-        if op.logical_attrs.source_recipe.value_or("") in {"engram_request_index", "catalog_engram_query"}
+        if op.logical_attrs.native_kind.present
+        and op.logical_attrs.native_kind.value.value in {"_engram_req_index_kernel", "_hash_ids_kernel"}
     ) == Counter({"_engram_req_index_kernel": 1, "_hash_ids_kernel": 1})
 
 

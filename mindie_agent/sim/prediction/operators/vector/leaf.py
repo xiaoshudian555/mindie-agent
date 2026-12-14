@@ -54,6 +54,7 @@ from mindie_agent.sim.ir.leaf_program import (
     PipePlacement,
     PipeWorkTerm,
     ResourceWorkTerms,
+    StageRole,
     SyncEdge,
     TileWaveSpec,
     WavePhaseSpec,
@@ -782,6 +783,14 @@ def _small_op_ssa(spec: VectorNormKernelSpec, op: PhysicalKernelOp) -> VectorSem
                       cann_symbols.ViewCopy, "_flash_attention_gate_kernel"}
     ) else impl
 
+    if symbol == "muls_add_kernel":
+        first, second = input_port(0), input_port(1)
+        muls_add_terms = (
+            VectorTermBinding("scaled", "binary", "mul", ("in_0", 1), shape, first.dtype),
+            VectorTermBinding("y", "binary", "add", ("scaled", "in_1"), shape, first.dtype,
+                              result_dtype=Slot.of(out_port.dtype)),
+        )
+        return VectorSemantics(((PortName("in_0"), first), (PortName("in_1"), second)), muls_add_terms, ((PortName("y"), out_port),))
     if key in _SMALL_BINARY_SSA_OPS:
         kind, operation = _SMALL_BINARY_SSA_OPS[key]
         first, second = input_port(0), input_port(1)
@@ -794,8 +803,9 @@ def _small_op_ssa(spec: VectorNormKernelSpec, op: PhysicalKernelOp) -> VectorSem
         term = VectorTermBinding("y", kind, operation, ("in_0", 1), shape, first.dtype,
                                  result_dtype=Slot.of(out_port.dtype))
         return VectorSemantics(((PortName("in_0"), first),), (term,), ((PortName("y"), out_port),))
-    if (key == cann_symbols.Sigmoid and op.logical_attrs.source_recipe.value_or("") == "clipped_swiglu_sigmoid"
-            and op.semantics.present and isinstance(sem := op.semantics.value, NormPointwiseSemantics)):
+    if (key == cann_symbols.Sigmoid
+            and op.semantics.present and isinstance(sem := op.semantics.value, NormPointwiseSemantics)
+            and sem.activation.kind == "clipped_swiglu"):
         first = input_port(0)
         alpha = sem.activation.alpha
         gate_terms: tuple[VectorTermBinding, ...] = (
@@ -1341,13 +1351,16 @@ def _split_access(access: DirectionalHbmAccess, count: int, fraction: float, *, 
                    dram_service_bytes=dram)
 
 
-def _vector_wave(stages: tuple[LeafStageSpec, ...], edges: tuple[SyncEdge, ...], tiles: _UbTiles) -> TileWaveSpec:
+def _vector_wave(
+    reads: tuple[LeafStageSpec, ...],
+    compute: tuple[LeafStageSpec, ...],
+    writes: tuple[LeafStageSpec, ...],
+    edges: tuple[SyncEdge, ...],
+    tiles: _UbTiles,
+) -> TileWaveSpec:
     # Iteration i reads tile i, computes tile i-1 and stores tile i-2.
     # The input slot becomes free after compute and the output slot after
     # store. The two queues can reuse their slots independently.
-    reads = tuple(stage for stage in stages if stage.stage_id in {"read", "parameter_reload", "weight_scale_reload"})
-    writes = tuple(stage for stage in stages if stage.stage_id in {"residual_store", "write"})
-    compute = tuple(stage for stage in stages if stage not in reads and stage not in writes)
     read_ids, compute_ids, write_ids = ({stage.stage_id for stage in group} for group in (reads, compute, writes))
     intra = tuple(edge for edge in edges if any(
         edge.src_stage in group and edge.dst_stage in group for group in (read_ids, compute_ids, write_ids)
@@ -1398,6 +1411,7 @@ def _vector_wave(stages: tuple[LeafStageSpec, ...], edges: tuple[SyncEdge, ...],
 def _dma_stage(
     name: str, direction: Literal["read", "write"], logical_bytes: int, hw: ResolvedHardwareEnv,
     die: int, active: int, operand_port: Slot[PortName] = EMPTY_SLOT,
+    *, stage_role: StageRole = StageRole.WORK,
 ) -> LeafStageSpec:
     arch = hw.microarch.value
     sector = arch.l2_sector_bytes
@@ -1407,7 +1421,7 @@ def _dma_stage(
     caps = (PipeCapTerm(pipe, arch.chip_pipe_rate(pipe, active_units=Slot.of(active)) / 1_000),) if active else ()
     access = DirectionalHbmAccess(die, direction, logical_bytes, copy, 0, copy, sector, dram, pipe,
                                   operand_port=operand_port)
-    return LeafStageSpec(name, caps=caps, hbm_accesses=(access,))
+    return LeafStageSpec(name, caps=caps, hbm_accesses=(access,), stage_role=stage_role)
 
 
 def _l2_reload(
@@ -1425,7 +1439,7 @@ def _l2_reload(
 
 def _operand_dma(
     name: str, direction: Literal["read", "write"], size: int, ports: tuple[TensorPortContract, ...],
-    hw: ResolvedHardwareEnv, die: int, active: int,
+    hw: ResolvedHardwareEnv, die: int, active: int, *, stage_role: StageRole = StageRole.WORK,
 ) -> LeafStageSpec:
     accesses: list[DirectionalHbmAccess] = []
     separate_scales = _separate_scales(ports)
@@ -1437,7 +1451,7 @@ def _operand_dma(
             accesses.extend(_dma_stage(name, direction, amount, hw, die, active,
                                        Slot.of(PortName(port.port_name))).hbm_accesses)
             size -= amount
-    stage = _dma_stage(name, direction, size, hw, die, active)
+    stage = _dma_stage(name, direction, size, hw, die, active, stage_role=stage_role)
     return replace(stage, hbm_accesses=(*accesses, *stage.hbm_accesses) if size else tuple(accesses))
 
 
@@ -1497,6 +1511,7 @@ def _vector_floor(hw: ResolvedHardwareEnv, *, work: bool) -> LowerBoundFloor:
 def _affine_dma(
     name: str, direction: Literal["read", "write"], layout: BitAffineLayout,
     hw: ResolvedHardwareEnv, die: int, active: int, port: str,
+    *, stage_role: StageRole = StageRole.WORK,
 ) -> LeafStageSpec:
     arch = hw.microarch.value
     logical = layout.payload_bytes if layout.dense else layout.accessed_bytes(1)
@@ -1507,7 +1522,7 @@ def _affine_dma(
     return LeafStageSpec(name, caps=caps, hbm_accesses=(DirectionalHbmAccess(
         die, direction, logical, sectors, 0, sectors, arch.l2_sector_bytes, dram, pipe,
         operand_port=Slot.of(PortName(port)),
-    ),) if logical else ())
+    ),) if logical else (), stage_role=stage_role)
 
 
 def _affine_program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, transfer: AffineTransfer) -> LeafExecutionProgram:
@@ -1517,8 +1532,8 @@ def _affine_program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, transfer: Aff
     stream = op.stream_overlap.value_or(StreamOverlapContract(op.stream_id, "compute_main"))
     touched = max(transfer.source.payload_bytes, transfer.destination.payload_bytes)
     active = min(ceil(touched / arch.l2_sector_bytes), len(stream.aiv_core_partition) or arch.aiv_count)
-    read = _affine_dma("read", "read", transfer.source, hw, die, active, "src")
-    write = _affine_dma("write", "write", transfer.destination, hw, die, active, "output")
+    read = _affine_dma("read", "read", transfer.source, hw, die, active, "src", stage_role=StageRole.DMA_READ)
+    write = _affine_dma("write", "write", transfer.destination, hw, die, active, "output", stage_role=StageRole.DMA_WRITE)
     accesses = (*read.hbm_accesses, *write.hbm_accesses)
     reads = sum(access.dram_service_bytes for access in read.hbm_accesses)
     writes = sum(access.dram_service_bytes for access in write.hbm_accesses)
@@ -1549,7 +1564,8 @@ def _affine_program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, transfer: Aff
         bus_caps = _mixed_copy_caps(hw, reads, writes, total_rate) if total_rate else ()
         if total_rate:
             hbm_us = max(hbm_us, (reads + writes) * 1e6 / total_rate)
-        stages = [LeafStageSpec("transfer", coupled=True, caps=(*read.caps, *write.caps, *bus_caps), hbm_accesses=accesses)]
+        stages = [LeafStageSpec("transfer", coupled=True, caps=(*read.caps, *write.caps, *bus_caps), hbm_accesses=accesses,
+                                stage_role=StageRole.TRANSFER)]
     capture = op.capture_eligibility.value_or(CaptureEligibility(True, op.capture_mode, "device_kernel"))
     lineage = CaptureAndCalibrationLineage(
         op.occurrence_key, op.source_logical_ids, op.family, abi.implementation_id, abi.aclnn_symbol, "AIV", capture,
@@ -1603,10 +1619,21 @@ def _indexed_layout(index: BitAffineIndexMap, port: TensorPortContract) -> BitAf
 def _ssa_ub_tiles(program: VectorSemantics, owners: int, units: int, capacity: int) -> _UbTiles:
     input_names = {name.value for name, _ in program.inputs}
     output_names = {name.value for name, _ in program.outputs}
-    extents = {name.value: (prod(port.logical_shape), port.dtype) for name, port in program.inputs}
+    extents = {
+        name.value: (
+            prod(port.physical_shape) if (
+                program.independent_rows and port.logical_shape[:1] != (units,)
+                and port.physical_shape[:1] == (units,)
+            ) else prod(port.logical_shape),
+            port.dtype,
+        )
+        for name, port in program.inputs
+    }
     extents.update((term.result, (prod(term.output_shape), term.output_dtype)) for term in program.terms)
-    shared = {name.value for name, port in program.inputs
-              if program.independent_rows and port.logical_shape[:1] != (units,)}
+    shared = {
+        name.value for name, port in program.inputs
+        if program.independent_rows and port.logical_shape[:1] != (units,) and port.physical_shape[:1] != (units,)
+    }
     aliases = {name: name for name in input_names}
     last_use: dict[str, int] = {}
     for index, term in enumerate(program.terms):
@@ -1773,13 +1800,14 @@ def _ssa_program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, program: VectorS
     stages, work, vector_us = vector_term_stages(program.terms, hw, owners)
 
     def traffic(direction: Literal["read", "write"], ports: tuple[tuple[PortName, TensorPortContract], ...]) -> LeafStageSpec:
-        stage = LeafStageSpec(direction)
+        role = StageRole.DMA_READ if direction == "read" else StageRole.DMA_WRITE
+        stage = LeafStageSpec(direction, stage_role=role)
         accesses: list[DirectionalHbmAccess] = []
         for _, port in ports:
             if not port.physical_bytes or (direction == "read" and port.onchip_ub_resident):
                 continue
             dma = _dma_stage(direction, direction, port.physical_bytes, hw, die, len(owners),
-                             Slot.of(PortName(port.port_name)))
+                             Slot.of(PortName(port.port_name)), stage_role=role)
             accesses.extend(dma.hbm_accesses)
             stage = replace(dma, placement=(PipePlacement("mte2_aiv" if direction == "read" else "mte3", owners),))
         return replace(stage, hbm_accesses=tuple(accesses))
@@ -1799,7 +1827,7 @@ def _ssa_program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, program: VectorS
         padding_bytes = ceil(prod(padding.iteration_shape) * _bytes_per_element(padding.dtype))
         payload_bytes = ceil(prod(copy.iteration_shape) * _bytes_per_element(copy.dtype))
         initialize = _dma_stage("pad_initialize", "write", padding_bytes, hw, die, len(owners))
-        payload = _dma_stage("write", "write", payload_bytes, hw, die, len(owners))
+        payload = _dma_stage("write", "write", payload_bytes, hw, die, len(owners), stage_role=StageRole.DMA_WRITE)
         envelope = hw.dispatch_envelope
         issue_ms = envelope.value.aiv_first_issue_ms if envelope.present else 0.0
         initialize = replace(initialize, placement=(PipePlacement("mte3", owners),))
@@ -1814,7 +1842,7 @@ def _ssa_program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, program: VectorS
     hbm_us = _directional_hbm_us(arch, read_bytes, write_bytes)
     tiles = _ssa_ub_tiles(program, len(owners), units, usable_ub) if owners else _UbTiles(1, 0, 0)
     edges = tuple(SyncEdge(left.stage_id, right.stage_id) for left, right in pairwise(body))
-    waves = (_vector_wave(body, edges, tiles),) if (
+    waves = (_vector_wave((read,), stages, (write,), edges, tiles),) if (
         not pad_two_launch and tiles.count > 1 and stages and read.hbm_accesses and write.hbm_accesses
     ) else ()
     lineage = CaptureAndCalibrationLineage(
@@ -1897,11 +1925,16 @@ class VectorPhysicsKernel:
         cycle_ms = 1000 / clock if clock else 0.0
         load_startup = work.load_issues * _MTE2_ISSUE_CYCLES * cycle_ms
         store_startup = work.store_issues * _MTE3_ISSUE_CYCLES * cycle_ms
+        read_indices: set[int] = set()
+        write_indices: set[int] = set()
+        parallel_write_indices: set[int] = set()
         if read:
-            read_stage = _operand_dma("read", "read", read - work.auxiliary_read, op.input_ports, hw, die, dma_owners)
+            read_stage = _operand_dma("read", "read", read - work.auxiliary_read, op.input_ports, hw, die, dma_owners,
+                                      stage_role=StageRole.DMA_READ)
             if work.auxiliary_read:
                 auxiliary = _dma_stage("auxiliary", "read", work.auxiliary_read, hw, die, dma_owners)
                 read_stage = replace(read_stage, hbm_accesses=read_stage.hbm_accesses + auxiliary.hbm_accesses)
+            read_indices.add(len(stages))
             stages.append(replace(read_stage, latency_ms=load_startup))
         unrecorded_reload = work.parameter_reload_bytes
         if work.parameter_reload_bytes:
@@ -1912,6 +1945,7 @@ class VectorPhysicsKernel:
             caps = (PipeCapTerm("mte2_aiv", rate.value * owners / 1_000),) if rate.found and rate.value else ()
             gamma = next((port for port in op.input_ports if port.port_name in {"gamma", "weight"}
                           and not port.onchip_ub_resident), None)
+            read_indices.add(len(stages))
             if gamma is not None and abi.implementation_id in _ADD_RMS:
                 reload = _l2_reload("parameter_reload", work.parameter_reload_bytes, hw, die, dma_owners,
                                     Slot.of(PortName(gamma.port_name)), on_copy_pipe=True)
@@ -1927,7 +1961,9 @@ class VectorPhysicsKernel:
             add = _VectorWork(alu=work.residual_add, casts=work.residual_casts)
             _compute_stages(stages, hw, add, precision, vector_peak, active, False,
                             prefix="residual_", cast_precision=cast_precision)
-            residual = _operand_dma("residual_store", "write", work.residual_write, residual_ports, hw, die, dma_owners)
+            residual = _operand_dma("residual_store", "write", work.residual_write, residual_ports, hw, die, dma_owners,
+                                    stage_role=StageRole.RESIDUAL_STORE)
+            parallel_write_indices.add(len(parallel_stages))
             parallel_stages.append(residual)
             parallel_edges.append(SyncEdge(stages[-1].stage_id, residual.stage_id))
         compute = replace(
@@ -1939,12 +1975,14 @@ class VectorPhysicsKernel:
         _compute_stages(stages, hw, compute, precision, vector_peak, active,
                         spec.deepselect_topk.present, cast_precision=cast_precision)
         extended: tuple[PipeWorkTerm, ...] = ()
+        ub_overlap: str | None = None
         if work.ub_read or work.ub_write or work.register_issues or work.flags or work.barriers:
             ub_stage = _ub_stage(hw, work, active)
             extended = ub_stage.work.extended
             if ub_stage.keep_empty or extended:
                 if work.overlap_ub:
                     parallel_stages.append(ub_stage)
+                    ub_overlap = ub_stage.stage_id
                     if ub_predecessor:
                         parallel_edges.append(SyncEdge(ub_predecessor, ub_stage.stage_id))
                 else:
@@ -1964,10 +2002,12 @@ class VectorPhysicsKernel:
                             prefix="quant_", cast_precision=cast_precision)
         if write > work.residual_write:
             outputs = tuple(port for port in op.output_ports if not work.residual_write or port not in residual_ports)
-            write_stage = _operand_dma("write", "write", write - work.residual_write, outputs, hw, die, dma_owners)
+            write_stage = _operand_dma("write", "write", write - work.residual_write, outputs, hw, die, dma_owners,
+                                       stage_role=StageRole.DMA_WRITE)
+            write_indices.add(len(stages))
             stages.append(replace(write_stage, latency_ms=store_startup))
-            if work.overlap_ub and any(stage.stage_id == "ub_passes" for stage in parallel_stages):
-                parallel_edges.append(SyncEdge("ub_passes", "write"))
+            if ub_overlap is not None:
+                parallel_edges.append(SyncEdge(ub_overlap, write_stage.stage_id))
         accesses = tuple(access for stage in (*stages, *parallel_stages) for access in stage.hbm_accesses)
         hit = sum(access.hit_bytes for access in accesses)
         read_copy = sum(access.aligned_bytes for access in accesses if access.direction == "read")
@@ -1987,9 +2027,9 @@ class VectorPhysicsKernel:
         metadata = abi.implementation_id == "gbsa_metadata"
         if metadata:
             if stages:
-                stages = [replace(stage, stage_role="aicpu") for stage in stages]
+                stages = [replace(stage, stage_role=StageRole.AICPU) for stage in stages]
             else:
-                stages = [LeafStageSpec("gbsa_metadata", keep_empty=True, stage_role="aicpu")]
+                stages = [LeafStageSpec("gbsa_metadata", keep_empty=True, stage_role=StageRole.AICPU)]
         # Pointwise and copy kernels are bounded by their issued device work.
         # The profile's ordinary-vector completion minimum is a coarse envelope
         # and exceeds the service time of short pointwise and DMA launches.
@@ -2019,7 +2059,9 @@ class VectorPhysicsKernel:
         if pad_two_launch and write:
             pad_issue_ms = dispatch.value.aiv_first_issue_ms if dispatch.present else vector_floor_ms
             floor_ms += vector_floor_ms
-            stages.insert(0, LeafStageSpec("pad_initialize", latency_ms=pad_issue_ms, keep_empty=True, stage_role="launch"))
+            stages.insert(0, LeafStageSpec("pad_initialize", latency_ms=pad_issue_ms, keep_empty=True, stage_role=StageRole.LAUNCH))
+            read_indices = {i + 1 for i in read_indices}
+            write_indices = {i + 1 for i in write_indices}
         hbm_us = _directional_hbm_us(arch, read_dram, total_write)
         compute_us = total.vector_time_us(peaks)
         capture = op.capture_eligibility.value_or(CaptureEligibility(True, op.capture_mode, "device_kernel"))
@@ -2032,7 +2074,16 @@ class VectorPhysicsKernel:
         )
         body = (*stages, *parallel_stages)
         edges = (*tuple(SyncEdge(a.stage_id, b.stage_id) for a, b in pairwise(stages)), *parallel_edges)
-        waves = (_vector_wave(body, edges, tiles),) if pipelined and tiles else ()
+        wave_reads = tuple(stage for i, stage in enumerate(stages) if i in read_indices)
+        wave_writes = (
+            *(stage for i, stage in enumerate(stages) if i in write_indices),
+            *(stage for i, stage in enumerate(parallel_stages) if i in parallel_write_indices),
+        )
+        wave_compute = (
+            *(stage for i, stage in enumerate(stages) if i not in read_indices and i not in write_indices),
+            *(stage for i, stage in enumerate(parallel_stages) if i not in parallel_write_indices),
+        )
+        waves = (_vector_wave(wave_reads, wave_compute, wave_writes, edges, tiles),) if pipelined and tiles else ()
         prologue_edges = tuple(SyncEdge(a.stage_id, b.stage_id) for a, b in pairwise(prologue))
         if prologue and stages and not waves:
             edges = (SyncEdge(prologue[-1].stage_id, stages[0].stage_id), *edges)

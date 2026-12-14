@@ -46,6 +46,7 @@ from mindie_agent.sim.ir.leaf_program import (
     PipeName,
     PipePlacement,
     ResourceWorkTerms,
+    StageRole,
     SyncEdge,
     TileWaveSpec,
 )
@@ -600,7 +601,8 @@ def _stage_dag(
     if activation_copy_rate is not None:
         read_caps += (PipeCapTerm("mte2_aic", activation_copy_rate / 1000),)
     stages = [LeafStageSpec("gm_read", read, hbm_accesses=accesses, caps=read_caps,
-                            placement=(PipePlacement("mte2_aic", aic),) if native_stream else ())]
+                            placement=(PipePlacement("mte2_aic", aic),) if native_stream else (),
+                            stage_role=StageRole.GM_READ)]
     if cast:
         stages.append(LeafStageSpec(
             "unpack_weight", ResourceWorkTerms(aiv_ops_by_dtype=cast, mte3_bytes=widen_bytes),
@@ -613,12 +615,14 @@ def _stage_dag(
                       ) if scale_bytes else 0),
                       caps=(_aic_pipe_cap(hw, arch, "mte1", len(aic)),),
                       latency_from_first_service=True, placement=(PipePlacement("mte1", aic),)),
-        LeafStageSpec("mmad", cube, caps=cube_caps, placement=(PipePlacement("aic", aic),)),
+        LeafStageSpec("mmad", cube, caps=cube_caps, placement=(PipePlacement("aic", aic),),
+                      stage_role=StageRole.CUBE_COMPUTE),
         LeafStageSpec("fixpipe", publish, placement=(PipePlacement("fixpipe", aic),),
                       caps=(_aic_pipe_cap(hw, arch, "fixpipe", len(aic)),),
                       latency_ms=(hw.primitive_band("P03_fixpipe", "setup_ns").value_or(0)) / _NS_PER_MS
                       if direct_store else 0,
-                      hbm_accesses=(direct_store,) if direct_store else ()),
+                      hbm_accesses=(direct_store,) if direct_store else (),
+                      stage_role=StageRole.RESULT_STORE if direct_store else StageRole.WORK),
     ))
     if vector:
         stages.append(LeafStageSpec("epilogue", ResourceWorkTerms(aiv_ops_by_dtype=vector),
@@ -855,7 +859,8 @@ def _quantizer_program(
     vector: tuple[tuple[ComputePrecision, int], ...] = (("fp32", 4 * rows * width),)
     aiv = stream.aiv_core_partition or tuple(range(arch.aiv_count))
     stages = (
-        LeafStageSpec("gm_read", ResourceWorkTerms(hbm_read_bytes=read), hbm_accesses=accesses),
+        LeafStageSpec("gm_read", ResourceWorkTerms(hbm_read_bytes=read), hbm_accesses=accesses,
+                      stage_role=StageRole.GM_READ),
         *transforms,
         LeafStageSpec("quantize", ResourceWorkTerms(aiv_ops_by_dtype=vector), placement=(PipePlacement("aiv", aiv),)),
         LeafStageSpec("gm_write", ResourceWorkTerms(mte3_bytes=sum(writes), hbm_write_bytes=write)),

@@ -19,9 +19,13 @@ from typing import TYPE_CHECKING, ClassVar, Literal
 from mindie_agent.contracts.ir.types import MeshAxisName
 from mindie_agent.sim.catalog.ops import vector_op
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import NodeId, parse_dtype_code
-from mindie_agent.sim.ir.domain_types import SymbolName
-from mindie_agent.sim.ir.op_domain_contracts import TensorLayoutDeclaration
+from mindie_agent.sim.ir.bindings import NodeId, PortName, parse_dtype_code
+from mindie_agent.sim.ir.domain_types import OpFamilyId, SymbolName
+from mindie_agent.sim.ir.op_domain_contracts import (
+    NativeCallDeclaration,
+    TensorGeometry,
+    TensorLayoutDeclaration,
+)
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
 from mindie_agent.sim.ir.op_extended_contracts import OperandExecutionDeclaration
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
@@ -41,7 +45,6 @@ from mindie_agent.sim.prediction.frontend.moe_communication import (
 from mindie_agent.sim.prediction.frontend.moe_transport_config import (
     allgather_input_quantization,
 )
-from mindie_agent.sim.prediction.runtime.contracts import JsonField
 from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.json_codec import declared_field
@@ -162,11 +165,10 @@ def _dynamic_moe_config(
             or has_runtime_moe_comm(runtime_fields) or has_runtime_moe_comm(feature_declaration)):
         return None
     merged = {**runtime_fields, **feature_declaration}
-    selection_features = MoeSelectionFeatures(
-        tuple(JsonField.snapshot(key, value) for key, value in merged.items()),
-        features.graph_buckets, features.tp, resolved,
+    return MoeCommConfig.from_features(
+        MoeSelectionFeatures((), features.graph_buckets, features.tp, resolved),
+        ep=ep, top_k=top_k, experts=experts, raw_declarations=tuple(merged.items()),
     )
-    return MoeCommConfig.from_features(selection_features, ep=ep, top_k=top_k, experts=experts)
 
 
 def configure_moe_caller(
@@ -186,12 +188,8 @@ def configure_moe_caller(
     force_allgather = kernels.get("force_eplb_source") == {
         "kind": "ascend_allgather_force_eplb", "global_bs": 0,
     }
-    selection_features = MoeSelectionFeatures(
-        tuple(JsonField.snapshot(name, project_json(value)) for name, value in features.declarations),
-        features.graph_buckets, features.tp,
-    ) if features is not None else None
     selection_rows = max(source_rows or (), default=tokens)
-    fallback = (_dynamic_moe_config(runtime, selection_features, top_k=plan.top_k, experts=plan.num_experts, ep=p.ep)
+    fallback = (_dynamic_moe_config(runtime, features, top_k=plan.top_k, experts=plan.num_experts, ep=p.ep)
                 if arch == "A5" and moe_communication.select_native_protocol(kernels) is None else None)
     if (runtime.moe_recipe == "allgather" or force_allgather
             or (fallback is not None and fallback.select(selection_rows, phase=phase) == ALLGATHER)
@@ -215,7 +213,7 @@ def configure_moe_caller(
             or {"expert_dispatch", "expert_combine"} & declared_names(kernels.get("recipes"))):
         return runtime, None
     selected = select_moe_comm(
-        runtime, selection_features, tokens=selection_rows, top_k=plan.top_k,
+        runtime, features, tokens=selection_rows, top_k=plan.top_k,
         experts=plan.num_experts, ep=p.ep, phase=phase,
     )
     if selected is None and (not arch or declared_mode != "alltoall" or plan.attention == "mla"):
@@ -295,23 +293,70 @@ def restore_expert_tp_output(
     comm_axis = _mesh_axis(raw_axis)
     comm_group = reduction.sharding.comm_group_size.value
     payload = unpack.ports.payload_producer
-    unpack = replace(
-        unpack, deps=tuple(reduction.deps[0] if dep == reduce_id else dep for dep in unpack.deps),
-        ports=replace(
-            unpack.ports, payload_producer=Slot.of(NodeId(reduction.deps[0])) if payload.present else payload,
-            input_shape=Slot.of((tokens * top_k, width)), output_shape=Slot.of(out_dims),
-        ),
-    )
+    down_id = reduction.deps[0]
+    in_dims = (tokens * top_k, width)
+    unpack_deps = tuple(down_id if dep == reduce_id else dep for dep in unpack.deps)
+    extra_unpack_deps = tuple(NodeId(dep) for dep in unpack_deps if dep != down_id)
     builder = LogicalGraphBuilder(
         layer_idx=reduction.layer, role=ssa_logical_role(reduction.phase),
         stage=reduction.stage, requests=reduction.requests,
     )
-    reduce_src = builder.input("x", out_dims, reduce_dtype, producer=NodeId(unpack_id))
-    builder.collective(
-        reduce_src, kind="allreduce", axis=comm_axis, group_size=comm_group,
-        name=reduce_id, recipe=reduction.recipe,
+    down_val = builder.input("x", in_dims, parse_dtype_code(unpack.dtype), producer=NodeId(down_id))
+    unpack_out_geom = TensorGeometry(
+        PortName("output"), dtype=Slot.of(reduce_dtype), shape=Slot.of(out_dims),
     )
-    (bridged_reduce,) = builder.emit_op_spec_bridge()
+    (unpacked_val,) = builder.native_vector(
+        ((PortName("x"), down_val),), family=OpFamilyId(unpack.family),
+        output_dtype=Slot.of(reduce_dtype),
+        native_call=Slot.of(NativeCallDeclaration(outputs=(unpack_out_geom,))),
+        extra_deps=extra_unpack_deps, name=unpack_id, recipe=unpack.recipe, stream=unpack.stream,
+    )
+    builder.collective(
+        unpacked_val, kind="allreduce", axis=comm_axis, group_size=comm_group,
+        name=reduce_id, recipe=reduction.recipe, stream=reduction.stream,
+    )
+    bridged_unpack, bridged_reduce = builder.emit_op_spec_bridge()
+    unpack = replace(
+        bridged_unpack,
+        deps=unpack_deps,
+        phase=unpack.phase,
+        dtype=unpack.dtype,
+        flops=unpack.flops,
+        matrix_flops_typed=unpack.matrix_flops_typed,
+        vector_ops=unpack.vector_ops,
+        hbm_bytes=unpack.hbm_bytes,
+        mte2_bytes=unpack.mte2_bytes,
+        mte3_bytes=unpack.mte3_bytes,
+        link_bytes=unpack.link_bytes,
+        returns=unpack.returns,
+        notes=unpack.notes,
+        layout=unpack.layout,
+        stream=unpack.stream,
+        source_boundary=unpack.source_boundary,
+        coverage=unpack.coverage,
+        semantics=unpack.semantics,
+        sharding=unpack.sharding,
+        quant=unpack.quant,
+        execution=unpack.execution,
+        capture=unpack.capture,
+        provenance=unpack.provenance,
+        ports=replace(
+            bridged_unpack.ports,
+            payload_producer=Slot.of(NodeId(down_id)) if payload.present else payload,
+            topk_ids_producer=unpack.ports.topk_ids_producer,
+            activation_producer=unpack.ports.activation_producer,
+            primary_output=unpack.ports.primary_output,
+            input_bindings=unpack.ports.input_bindings,
+            control_edges=unpack.ports.control_edges,
+            retained_ports=unpack.ports.retained_ports,
+            alias_of=unpack.ports.alias_of,
+            source_layout=unpack.ports.source_layout,
+            output_layout=unpack.ports.output_layout,
+            native_tensor_view=unpack.ports.native_tensor_view,
+            native_tensor_views=unpack.ports.native_tensor_views,
+            affine_realizations=unpack.ports.affine_realizations,
+        ),
+    )
     reduction = replace(
         bridged_reduce,
         phase=reduction.phase,
@@ -449,18 +494,10 @@ class AllGatherTokenPartition:
                 f"{prefix}.moe_hidden_gather", f"{prefix}.moe_logits_gather",
             }:
                 keep_bindings = quant is not None and op.op_id == f"{prefix}.moe_hidden_gather"
-                op = op.with_ports(replace(
-                    op.ports,
-                    input_bindings=op.ports.input_bindings if keep_bindings else EMPTY_SLOT,
-                    tensor_inputs=(),
-                    tensor_outputs=(),
-                ))
-            elif op.family == "allgather":
-                op = op.with_ports(replace(op.ports, tensor_inputs=(), tensor_outputs=()))
+                if not keep_bindings:
+                    op = op.with_ports(replace(op.ports, input_bindings=EMPTY_SLOT))
             elif op.family == "quantize":
-                op = op.with_ports(replace(
-                    op.ports, input_bindings=EMPTY_SLOT, tensor_inputs=(),
-                ))
+                op = op.with_ports(replace(op.ports, input_bindings=EMPTY_SLOT))
             normalized.append(op)
         return (*pad_ops, *normalized)
 
@@ -487,7 +524,7 @@ class AllGatherTokenPartition:
         if phase != role:
             bridged = [replace(op, phase=phase) for op in bridged]
         scatter_op = bridged[0].with_ports(replace(
-            bridged[0].ports, input_bindings=EMPTY_SLOT, tensor_inputs=(), tensor_outputs=(),
+            bridged[0].ports, input_bindings=EMPTY_SLOT,
         ))
         ops = [scatter_op]
         if self.full_rows < self.rows_per_rank:
@@ -498,8 +535,6 @@ class AllGatherTokenPartition:
                     trim_op.ports,
                     materialization=Slot.of("view"),
                     input_bindings=EMPTY_SLOT,
-                    tensor_inputs=(),
-                    tensor_outputs=(),
                     materialized=EMPTY_SLOT,
                 ),
             ))

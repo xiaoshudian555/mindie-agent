@@ -43,6 +43,7 @@ from mindie_agent.sim.ir.leaf_program import (
     MemoryFootprintDelta,
     NativePeerProtocolSpec,
     ResourceWorkTerms,
+    StageRole,
 )
 from mindie_agent.sim.ir.leaf_specs import (
     AttentionKernelSpec,
@@ -50,6 +51,7 @@ from mindie_agent.sim.ir.leaf_specs import (
     MoeDispatchKernelSpec,
     PagedAttentionParams,
     SharedKvParams,
+    VectorNormKernelSpec,
 )
 from mindie_agent.sim.ir.logical_graph import SpeculativeContract
 from mindie_agent.sim.ir.op_contracts import (
@@ -339,7 +341,7 @@ def test_embedding_without_a_sealed_abi_fails_closed():
     invocation = spine.resolve_invocation(request, environment=env)
     with pytest.raises(
         UnmodeledCapabilityError,
-        match="executable_abi_unavailable:embedding:embedding:.*symbol_unavailable:aclnnIndex",
+        match="executable_abi_unavailable:embedding:embedding:.*symbol_unavailable:aclnnEmbedding",
     ):
         spine.compile_physical_plan(invocation.program, invocation)
 
@@ -406,7 +408,8 @@ def test_replay_moves_reused_versioned_port_reads_from_hbm_to_l2(compiled):
     port = TensorPortContract("x", "ND", DTypeCode.UINT8, (width,), (width,), width, width,
                               producer_op_id="analysis_input", producer_port_name="output")
     ops = tuple(replace(vector, occurrence_key=(0, 0, rank, f"reader{i}"), data_deps=(), control_deps=(),
-                        input_ports=(port,), declared_work=ResourceWorkTerms(hbm_read_bytes=width),
+                        spec=VectorNormKernelSpec(variant="tensor_move", rows=1, width=width),
+                        input_ports=(port,),
                         stream_overlap=Slot.of(StreamOverlapContract(0, "compute_main"))) for i in range(2))
 
     def lower(op, hw):
@@ -414,7 +417,7 @@ def test_replay_moves_reused_versioned_port_reads_from_hbm_to_l2(compiled):
         access = DirectionalHbmAccess(rank, "read", width, width, 0, width, hw.microarch.value.l2_sector_bytes,
                                       width, "mte2_aiv")
         source = replace(source, total_work=ResourceWorkTerms(hbm_read_bytes=width),
-                         stages=(LeafStageSpec("read", hbm_accesses=(access,)),),
+                         stages=(LeafStageSpec("read", hbm_accesses=(access,), stage_role=StageRole.DMA_READ),),
                          memory_delta=MemoryFootprintDelta(hbm_read_bytes=width, l2_miss_bytes=width))
         return lower_leaf_program(source, hw)
 

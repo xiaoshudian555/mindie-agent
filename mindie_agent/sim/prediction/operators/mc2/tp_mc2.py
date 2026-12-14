@@ -13,7 +13,7 @@
 [Role] Derive TP MC2 compute, memory, L2 weight reuse, and directional collective wire
   work strictly from ``TensorPortContract.logical_shape`` and ``MoeDispatchKernelSpec``,
   assembling double-buffered comm-compute overlap DAGs via ``fabric_physics.py``.
-[Invariants] Zero reads of ``op.declared_work``; fail closed when required typed ports
+[Invariants] Zero reads of legacy OpSpec cost scalars; fail closed when required typed ports
   are absent; strictly directional tx/rx FabricPortKeys.
 [Timeouts & Locks] Pure in-memory geometry and DAG construction; no locks.
 [Side-Effect Policy] Returns immutable LeafStageSpec tuples, SyncEdges, and floors.

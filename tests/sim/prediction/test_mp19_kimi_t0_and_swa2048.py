@@ -147,7 +147,7 @@ def test_swa_draft_dcp4_separate_admission_and_native_fia():
         assert len(calls) == draft.layers
         assert all(call.abi_binding.device_kernel_expansion == ("FusedInferAttentionScore",) for call in calls)
         assert all(call.spec.window_size == _WINDOW for call in calls)
-        contracts.append(tuple((call.spec.sequences, call.declared_work) for call in calls))
+        contracts.append(tuple((call.spec.sequences, call.spec) for call in calls))
     assert contracts[0] == contracts[1] == contracts[2]
     replay = CanonicalOriginSpine(replace(case, runtime=replace(case.runtime, recover_ssm=True)))
     with pytest.raises(ModelingError, match="kda_recoverssm_shipping:MX-10"):

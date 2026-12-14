@@ -23,7 +23,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from typing import Literal, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -47,7 +47,10 @@ from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
 from scripts.dev.audit_stage_e_launch_parity import (
     Launch,
     LaunchComparison,
+    StructuralMetricsV2,
+    aggregate_metrics_v2,
     compare_launches,
+    compare_launches_v2,
     observed_launch,
     plan_launches,
     reject_prediction_overrides,
@@ -77,6 +80,15 @@ class SiliconRow(TypedDict):
     in_dtypes: str
     out_shapes: str
     out_dtypes: str
+    acc: NotRequired[str]
+    in_formats: NotRequired[str]
+    out_formats: NotRequired[str]
+    model_id: NotRequired[str]
+    op_state: NotRequired[str]
+    block_num: NotRequired[int | None]
+    mix_block_num: NotRequired[int | None]
+    concurrent_other_stream: NotRequired[bool | None]
+    overlap_ord_span: NotRequired[list[int] | None]
 
 
 class Trace(TypedDict, total=False):
@@ -151,6 +163,7 @@ class Record(TypedDict, total=False):
     missing_symbols: dict[str, int]
     unexpected_symbols: dict[str, int]
     comparison: LaunchComparison
+    structural_v2: StructuralMetricsV2
 
 
 def _record(value: DeclarationValue) -> _OPTIONS:
@@ -451,6 +464,15 @@ def _silicon_launches(trace: Trace) -> tuple[Launch, ...]:
     return tuple(observed_launch(
         row["type"], row["stream"], row["in_shapes"], row["in_dtypes"],
         row["out_shapes"], row["out_dtypes"], row["dur_us"],
+        in_formats=row.get("in_formats"),
+        out_formats=row.get("out_formats"),
+        core_type=row.get("acc"),
+        model_id=row.get("model_id"),
+        op_state=row.get("op_state"),
+        block_num=row.get("block_num"),
+        mix_block_num=row.get("mix_block_num"),
+        concurrent_other_stream=row.get("concurrent_other_stream"),
+        overlap_ord_span=row.get("overlap_ord_span"),
     ) for row in rows)
 
 
@@ -566,12 +588,14 @@ def evaluate_entry(entry: Entry) -> Record:
             _fill_timing(record["timing"], ev, rank, "spec_method" in options)
         simulated = plan_launches(ev.physical_plan, ev.evaluated_origin, rank)
         comparison = compare_launches(simulated, silicon)
+        structural_v2 = compare_launches_v2(simulated, silicon)
         sim_symbols = tuple(launch.symbol for launch in simulated)
         sil_symbols = tuple(launch.symbol for launch in silicon)
         predicted_counts, observed_counts = Counter(sim_symbols), Counter(sil_symbols)
         symbol_overlap = (predicted_counts & observed_counts).total()
         symbol_lcs = compare_launches(sim_symbols, sil_symbols)["lcs_length"]
-        record.update({"status": "PASS", "comparison": comparison, "passed": comparison["passed"],
+        record.update({"status": "PASS", "comparison": comparison, "structural_v2": structural_v2,
+                       "passed": comparison["passed"],
                        "matched_symbols": symbol_overlap, "symbol_lcs": symbol_lcs,
                        "missing_symbols": dict(observed_counts - predicted_counts),
                        "unexpected_symbols": dict(predicted_counts - observed_counts)})
@@ -673,6 +697,7 @@ def summarize(records: list[Record]) -> dict[str, object]:
         "median_lcs_ratio": statistics.median(ratios) if ratios else None,
         "symbol_ordered_lcs_ratio": symbol_lcs / launch_count if launch_count else None,
         "signature_lcs_ratio": signature_lcs / launch_count if launch_count else None,
+        "structural_v2": aggregate_metrics_v2([r["structural_v2"] for r in compared if "structural_v2" in r]),
         "symbol_counts": {"matched": matched_symbols, "ordered_lcs": symbol_lcs,
                           "signature_lcs": signature_lcs,
                           "observed": observed_symbols, "simulated": simulated_symbols},

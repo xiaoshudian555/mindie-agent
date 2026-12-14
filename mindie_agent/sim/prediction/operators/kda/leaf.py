@@ -41,6 +41,7 @@ from mindie_agent.sim.ir.leaf_program import (
     PipePlacement,
     PipeWorkTerm,
     ResourceWorkTerms,
+    StageRole,
     SyncEdge,
     TileWaveSpec,
     WavePhaseSpec,
@@ -822,7 +823,7 @@ def _native_chunk_stages(
     inverse_setup = aic_depth * heads_per_task * (
         merge_products * (fix + 2 * load_setup) + pair_sync)
     prepare: tuple[LeafStageSpec, ...] = (
-        LeafStageSpec("prepare_launch", latency_ms=issue, keep_empty=True, stage_role="launch"),
+        LeafStageSpec("prepare_launch", latency_ms=issue, keep_empty=True, stage_role=StageRole.LAUNCH),
         LeafStageSpec("gate_prefix", _work(read=head_tokens * d * _BYTES[p.gate_dtype] + gate_read,
                                            write=gate_bytes, vector=gk_ops)),
         LeafStageSpec("gate_score_operands", replace(_work(read=2 * panel + gate_bytes, write=2 * panel,
@@ -859,7 +860,7 @@ def _native_chunk_stages(
                      for length, seed, slot in zip(spec.lengths, init, slots, strict=True) if length)
     tasks = len(requests) * p.heads
     waves = [TileWaveSpec(0, (0,), (WavePhaseSpec(
-        "state_launch", (LeafStageSpec("state_launch", latency_ms=issue + barrier, keep_empty=True, stage_role="launch"),),
+        "state_launch", (LeafStageSpec("state_launch", latency_ms=issue + barrier, keep_empty=True, stage_role=StageRole.LAUNCH),),
     ),), slots_depth=1)]
 
     def stage(
@@ -983,7 +984,7 @@ def _native_chunk_stages(
             waves.append(TileWaveSpec(len(waves), owners[:1], phases, slots_depth=1, wave_repeats=end - previous))
             previous = end
     finalize = (
-        LeafStageSpec("finalize_launch", latency_ms=issue, keep_empty=True, stage_role="launch"),
+        LeafStageSpec("finalize_launch", latency_ms=issue, keep_empty=True, stage_role=StageRole.LAUNCH),
         LeafStageSpec("finalize_output", (fin_work := replace(_work(
             read=2 * panel + score_bytes + head_chunks * h_snapshot,
             write=panel, cube=2 * (head_tokens * d * d + sum(count * rows**2 * d for rows, count in chunks.items())),

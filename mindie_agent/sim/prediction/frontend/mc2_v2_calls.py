@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import AxisName, NodeId, PortName, SymbolName
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import PortBindingRecord
 from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
@@ -33,7 +34,7 @@ from mindie_agent.sim.ir.op_extended_contracts import (
     TransportExecutionDeclaration,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.ssa_builder import MatmulParams, infer_outputs
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder, MatmulParams, infer_outputs
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
 
@@ -57,6 +58,19 @@ if TYPE_CHECKING:
 
 LOCAL = "arch22_v2_caller_local"
 NETWORK = "arch22_v2_declared_peer_channel"
+
+
+def _ssa_role(phase: str) -> LogicalRole:
+    match phase:
+        case ("prefill" | "decode" | "mixed" | "denoise"
+              | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify"):
+            return phase
+        case "draft_prefill":
+            return "draft"
+        case "denoise_step":
+            return "denoise"
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
 
 _FP32_BYTES = 4
 _INT32_BYTES = 4
@@ -182,7 +196,7 @@ def lower_v2(
             raise ModelingError("arch22_v2_requires_float_expert_return")
     activation = by_id.get(prefix + ".expert_act")
     full_activation = activation is not None and activation.local_shape[0] == capacity
-    for name in (".expert_up", ".expert_act", ".expert_down"):
+    for name in (".expert_up", ".expert_act", ".expert_down.quantize", ".expert_down"):
         op = by_id.get(prefix + name)
         if op is not None:
             matrix = op.execution.matrix.value_or(MatrixExecutionDeclaration())
@@ -191,6 +205,7 @@ def lower_v2(
             output_width = width if name == ".expert_down" else (
                 op.local_shape[1] if name == ".expert_up" else op.local_shape[-1]
             )
+            logical_rows = op.local_shape[0] if op.local_shape else math.ceil(received_assignments)
             input_capacity = (
                 Slot.of((capacity, width)) if name == ".expert_up" else
                 Slot.of((capacity, op.local_shape[-1])) if name == ".expert_down" and full_activation else
@@ -211,7 +226,13 @@ def lower_v2(
                     op.ports, output_layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of(inferred_out.shape))),
                 )
             else:
-                op_ports = op.ports
+                op_ports = replace(
+                    op.ports,
+                    output_layout=Slot.of(TensorLayoutDeclaration(
+                        shape=Slot.of((logical_rows, output_width)),
+                        storage_shape=Slot.of((capacity, output_width)),
+                    )),
+                )
             by_id[op.op_id] = replace(
                 op,
                 ports=op_ports,
@@ -352,9 +373,32 @@ def _make_native_protocol_builder(
             comm_axis=Slot.of(AxisName("ep")), comm_group_size=Slot.of(ep),
             reverse_of_collective=Slot(), reverse_of_collective_parts=(),
         )
+        all_deps = tuple(dict.fromkeys((*deps, *final_deps), False))
+        builder = LogicalGraphBuilder(
+            layer_idx=original.layer, role=_ssa_role(original.phase),
+            stage=original.stage, requests=original.requests,
+        )
+        src_val = builder.input(
+            "x", shape, parse_dtype_code(dtype),
+            producer=NodeId(all_deps[0]) if all_deps else None,
+        )
+        builder.moe_transport(
+            src_val,
+            kind="mc2_protocol",
+            axis="ep",
+            world_size=ep,
+            stage="dispatch" if dispatching else "combine",
+            output_dtype=Slot.of(parse_dtype_code(out_dtype)),
+            name=exit_id,
+            recipe=LOCAL,
+            stream=original.stream,
+            capture=original.capture,
+        )
+        (bridged,) = builder.emit_op_spec_bridge()
         ports = replace(
             original.ports,
             output_layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of(out_dims))),
+            tensor_inputs=original.ports.tensor_inputs or bridged.ports.tensor_inputs,
             tensor_outputs=outputs,
         )
         if not dispatching:
@@ -364,10 +408,25 @@ def _make_native_protocol_builder(
                   for name in ("assist_info", "ep_send_counts", "expand_scales")),
             )))
         return (replace(
-            original, op_id=exit_id, deps=tuple(dict.fromkeys((*deps, *final_deps), False)),
-            family="mc2_protocol", recipe=LOCAL, dtype=dtype, source_boundary="kernel",
-            local_shape=shape, semantic_shape=shape, padded_shape=shape, launch_shape=shape,
-            returns=returns, execution=execution, quant=quant, sharding=sharding, ports=ports,
+            bridged,
+            phase=original.phase,
+            deps=all_deps,
+            dtype=dtype,
+            source_boundary="kernel",
+            hbm_bytes=original.hbm_bytes,
+            mte2_bytes=original.mte2_bytes,
+            mte3_bytes=original.mte3_bytes,
+            link_bytes=original.link_bytes,
+            vector_ops=original.vector_ops,
+            flops=original.flops,
+            layout=original.layout,
+            notes=original.notes,
+            returns=returns,
+            execution=execution,
+            quant=quant,
+            sharding=sharding,
+            ports=ports,
+            provenance=original.provenance,
         ),)
 
     return native

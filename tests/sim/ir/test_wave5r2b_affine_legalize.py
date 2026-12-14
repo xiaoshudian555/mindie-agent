@@ -264,7 +264,8 @@ def test_host_and_physical_affine_lowering(shape, storage, strides, dense):
     if not dense:
         assert kernels[0].abi_binding.device_kernel_expansion == ("Slice",)
         assert kernels[1].input_ports[0].producer_op_id == "slice"
-        assert kernels[0].declared_work.hbm_read_bytes == kernels[0].declared_work.hbm_write_bytes > 0
+        slice_leaf = VectorPhysicsKernel().build_program(kernels[0], plan.hardware_env)
+        assert slice_leaf.total_work.hbm_read_bytes > 0 and slice_leaf.total_work.hbm_write_bytes > 0
 
 
 @pytest.mark.parametrize(("family", "dtype", "symbol", "conversion"), [
@@ -675,7 +676,7 @@ def test_typed_affine_1_to_1_kernels_directional_service_and_strict_supply():
         ))
         assert leaf.total_work.aiv_ops == 0
     assert plan.verify_work_conservation().present
-    broken = replace(sliced, declared_work=replace(sliced.declared_work, hbm_read_bytes=0))
+    broken = replace(sliced, inputs=(replace(sliced.inputs[0], affine_version=Slot.of(-1)),))
     with pytest.raises(ModelingError, match="post_lowering_work_conservation_violation:affine_transfer"):
         replace(plan, kernels_by_rank=((0, (broken, transposed, cast)),)).verify_work_conservation()
     proved = sliced.spec.affine_transfer.value

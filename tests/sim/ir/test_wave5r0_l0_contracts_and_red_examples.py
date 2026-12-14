@@ -294,8 +294,9 @@ def test_closed_operator_families_are_canonical_records():
         ir.SpeculationSamplingSemantics("draft_propose", False, "none", 1),
         ir.EmbeddingSemantics(0, 128, 0), ir.AuxiliaryModelSemantics("vit_patch_conv"),
         ir.CollectiveSemantics("allreduce", "tp", (0, 1)), ir.TransferOffloadSemantics(),
+        ir.op_semantics.VectorSemantics((), (), ()),
     )
-    assert len(branches) == len(ir.OP_SEMANTICS_FAMILY_TAGS) == len({ir.canonical_sha256(op) for op in branches}) == 12
+    assert len(branches) == len(ir.OP_SEMANTICS_FAMILY_TAGS) == len({ir.canonical_sha256(op) for op in branches}) == 13
     assert {op.family_tag for op in branches} == ir.OP_SEMANTICS_FAMILY_TAGS
     for spec in (*branches, ir.TopkScoreSelector(), ir.HashTableIdSelector(), ir.UniformConstantWeightLaw(0.5)):
         assert [name for name, _ in ir.canonical_json_value(spec)["fields"]] == [field.name for field in fields(spec)]
@@ -342,7 +343,7 @@ def test_logical_admission_rejects_phantom_nodes_and_swapped_ports(qwen):
     )
     cache = replace(
         producer, op_id="cache", semantic_kind="cache_store", logical_outputs=(),
-        logical_attrs=LogicalOpAttributes(source_recipe=ir.Slot.of("kv_store"), cache_kind=ir.Slot.of("gqa")),
+        logical_attrs=LogicalOpAttributes(cache_store_kind=ir.Slot.of("gqa_kv"), cache_kind=ir.Slot.of("gqa")),
     )
     nodes = (producer, consumer, cache)
     graph = replace(base, nodes_by_rank=((0, nodes),), state_effects=(), published_outputs=())

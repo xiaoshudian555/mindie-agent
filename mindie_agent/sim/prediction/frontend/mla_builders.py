@@ -63,6 +63,11 @@ from mindie_agent.sim.prediction.frontend.mla_view_preparation import (
     _resolve_mla_dcp_flags,
     _resolve_mla_geometry,
 )
+from mindie_agent.sim.prediction.frontend.mla_window_dispatch import (
+    apply_sparse_indexer_aux_stream,
+    apply_window_mla_kv_stream,
+    attach_control_predecessor,
+)
 from mindie_agent.sim.prediction.memory_traffic import require_machine_memory_hierarchy
 from mindie_agent.sim.prediction.operators.paged_mla.paged_mla_dispatch import FIA_ABI, FLASH_ABI
 
@@ -221,6 +226,30 @@ def dense_mla_default(
 
 
 
+
+
+def reorder_fused_index_slices(ops: list[OpSpec], *, prefix: str) -> None:
+    """Order ``index_k``/``index_norm`` slice before ``index_weights`` slice off ``k_weights_proj``."""
+    if (not any(op.op_id == f"{prefix}.k_weights_proj" for op in ops)
+            or any(op.stream for op in ops if op.op_id.startswith(f"{prefix}.index_"))):
+        return
+    weights_id, key_id, norm_id = f"{prefix}.index_weights", f"{prefix}.index_k", f"{prefix}.index_norm"
+    weights_idx = next((i for i, op in enumerate(ops) if op.op_id == weights_id), None)
+    norm_idx = next((i for i, op in enumerate(ops) if op.op_id == norm_id), None)
+    if weights_idx is None or norm_idx is None:
+        return
+    if weights_idx < norm_idx:
+        moved_ids = {weights_id}
+        for op in ops[weights_idx + 1 : norm_idx + 1]:
+            if any(dep in moved_ids for dep in op.deps):
+                moved_ids.add(op.op_id)
+        if key_id in moved_ids or norm_id in moved_ids:
+            return
+        kept = [op for op in ops if op.op_id not in moved_ids]
+        insert_at = next(i for i, op in enumerate(kept) if op.op_id == norm_id) + 1
+        ops[:] = kept[:insert_at] + [op for op in ops if op.op_id in moved_ids] + kept[insert_at:]
+        weights_idx = next(i for i, op in enumerate(ops) if op.op_id == weights_id)
+    ops[weights_idx] = attach_control_predecessor(ops[weights_idx], norm_id)
 
 
 def _memory_hierarchy(
@@ -517,6 +546,14 @@ def mla(
         unabsorbed_outputs=tuple(unabsorbed_outputs))
     cache_store = long_store or store
     ops: list[OpSpec] = b.ops
+    apply_window_mla_kv_stream(
+        ops, prefix=prefix, plan=plan, mode=mode, parallel=parallel,
+        is_v41=is_v41, runtime=runtime,
+    )
+    apply_sparse_indexer_aux_stream(
+        ops, prefix=prefix, plan=plan, mode=mode, layer_dcp=layer_dcp, runtime=runtime,
+    )
+    reorder_fused_index_slices(ops, prefix=prefix)
     return AttentionResult(
         ops=ops, last=last,
         cache_store_id=Slot.of(cache_store) if cache_store is not None else EMPTY_SLOT,

@@ -29,6 +29,7 @@ from mindie_agent.sim.ir.op_execution_contracts import (
     OpExecutionContract,
     OpLoweringContract,
     OpRuntimeContract,
+    OpTokenWorkContract,
 )
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.operators.mla_prolog.prolog_physics import SCATTER_CACHE_ABI
@@ -390,6 +391,7 @@ def prepare_gqa_context(
             ports=OpPortContract(
                 control_edges=Slot.of(tuple(ControlEdgeRecord(NodeId(dep)) for dep in ready_deps)),
             ),
+            execution=OpExecutionContract(token_work=OpTokenWorkContract(embedding_role=Slot.of("draft_query"))),
             **common,
         )
         ops.append(embedding)

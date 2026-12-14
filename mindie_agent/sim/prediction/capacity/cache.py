@@ -34,12 +34,14 @@ from mindie_agent.sim.catalog.cache_components import _context_shard_blocks
 from mindie_agent.sim.catalog.cache_format import gqa_kv_formats
 from mindie_agent.sim.catalog.cache_pages import CachePageGroup
 from mindie_agent.sim.catalog.cache_pools import (
+    REGIME_SHARED_SLAB_PRIVATE_AUX,
     REGIME_UNIFORM_INDEPENDENT,
     HybridPoolReceipt,
     _ceil_div,
     _draft_is_dcp_sharded,
     _draft_row_bytes_int,
     evaluate_hybrid_pool_receipt,
+    resolve_pool_allocator_contract,
 )
 from mindie_agent.sim.catalog.config import entry_value
 from mindie_agent.sim.catalog.context_parallel import (
@@ -848,15 +850,44 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
             if block_size_override is not None and int(block_size_override) > 0
             else cp_interleave(Slot.of(case.runtime))
         )
+        shard_qsa = False
+        qsa_parallel = p
+        qsa_rows = tokens
+        if p.pcp > 1 and not self.paired_sfa and not self.pages.groups and any(
+            lp.attention == "gqa" and lp.indexer for lp in model.layer_plans
+        ):
+            contract = resolve_pool_allocator_contract(
+                model, p,
+                block_size=Slot.of(block_size_override) if block_size_override is not None else EMPTY_SLOT,
+                runtime=Slot.of(case.runtime),
+                query_tokens=Slot.of(q_tok) if q_tok is not None else EMPTY_SLOT,
+                phase=phase,
+            )
+            if contract.pool_regime == REGIME_SHARED_SLAB_PRIVATE_AUX and contract.context_shards > 1:
+                shard_qsa = True
+                qsa_parallel = ParallelSpec.from_mapping({
+                    **p.to_dict(), "cp": 1, "dcp": 1, "pcp": 1, "cp_plan": "none",
+                    "prefill_cp_plan": "none", "decode_cp_plan": "none",
+                })
+                cp_rank = 0 if rank is None else (
+                    ((int(rank) // max(1, int(p.tp))) % max(1, int(p.pcp))) * max(1, int(p.cp))
+                    + (int(rank) % max(1, int(p.cp)))
+                ) % contract.context_shards
+                qsa_rows = (
+                    owned_positions(0, tokens - 1, contract.context_shards, contract.normalized_block_size, cp_rank)
+                    if tokens > 0 else 0
+                )
         stages: list[_CacheStageParts] = [
             {"payload": 0.0, "scale": 0.0, "total": 0.0, "components": {}}
             for _ in range(p.pp)
         ]
         for layer in model.layer_plans:
+            qsa = shard_qsa and layer.attention == "gqa" and layer.indexer
             components = layer_cache_components(
-                model, layer, p, tokens, capacity_padded=padded,
+                model, layer, qsa_parallel if qsa else p, qsa_rows if qsa else tokens, capacity_padded=padded,
                 interleave=interleave, block_size=Slot.of(block_size_override) if block_size_override is not None else EMPTY_SLOT,
-                rank=Slot.of(rank) if rank is not None else EMPTY_SLOT, owner_spans=Slot.of(self.rank_token_owners) if self.rank_token_owners is not None else EMPTY_SLOT,
+                rank=EMPTY_SLOT if qsa else (Slot.of(rank) if rank is not None else EMPTY_SLOT),
+                owner_spans=EMPTY_SLOT if qsa else (Slot.of(self.rank_token_owners) if self.rank_token_owners is not None else EMPTY_SLOT),
                 runtime=Slot.of(case.runtime), query_tokens=Slot.of(q_tok) if q_tok is not None else EMPTY_SLOT, phase=phase,
             )
             covered = self.pages.covered.get(layer.index, ()) if skip_covered else ()

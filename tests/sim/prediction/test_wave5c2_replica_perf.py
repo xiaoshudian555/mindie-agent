@@ -73,7 +73,7 @@ def test_replica_graph_plan_and_receipt_equivalence(counts, spec_k, force_eplb):
         primitive_table=shared_spine.primitive_table,
     )
     kernels_by_rank, _ = shared_spine.project_capture_regions(
-        independent_plan.kernels_by_rank, rewritten.executable,
+        independent_plan.kernels_by_rank, rewritten.executable, model=resolved_case.model,
     )
     independent_plan = replace(independent_plan, kernels_by_rank=kernels_by_rank)
 

@@ -57,6 +57,7 @@ from mindie_agent.sim.ir.leaf_program import (
     PipePlacement,
     PipeWorkTerm,
     ResourceWorkTerms,
+    StageRole,
     SyncEdge,
 )
 from mindie_agent.sim.ir.leaf_specs import (
@@ -217,6 +218,7 @@ _SUPPORTED_ABIS = MappingProxyType({
 })
 _MX_SCALE_BLOCK = 32
 _ACCUMULATOR_BYTES = 4
+_DEQUANT_CAST_OPS_PER_OUTPUT = 2  # INT32->FP32 cast on both gate and up halves.
 _GROUP_OFFSET_OPS = 3  # A, B and C offsets per live group.
 _INT4_UNPACK_OPS_PER_BYTE = 3
 _LEGACY_TILE_M = 128
@@ -798,13 +800,17 @@ def _output(op: PhysicalKernelOp, spec: MatrixKernelSpec, epilogue: MxQuantEpilo
     return port, payload + scale_bytes
 
 
-def _epilogue_ops(live: int, width: int, *, mx_output: bool, scaled_inputs: bool, smooth_scale: bool) -> int:
+def _epilogue_ops(
+    live: int, width: int, *, mx_output: bool, scaled_inputs: bool, smooth_scale: bool,
+    dequant_cast: bool = False,
+) -> int:
     items = live * width
     # SiLU: negate, exp, add, divide, then multiply by the other half.
     # Quantization: abs, reduction, scale, normalize and convert the dtype.
     scale_groups = live * (2 * _ceildiv(width, 64) if mx_output else 1)
     reductions = items - (live * _ceildiv(width, _MX_SCALE_BLOCK) if mx_output else live)
     aiv_ops = 5 * items + 3 * items + reductions + scale_groups + 4 * items * scaled_inputs
+    aiv_ops += _DEQUANT_CAST_OPS_PER_OUTPUT * items * dequant_cast
     return aiv_ops + items * smooth_scale
 
 
@@ -1011,7 +1017,7 @@ def _program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: MatrixKernelSp
             # The controller computes addresses once per owned output tile.
             # Keep scalar dispatch separate from the independently pipelined copies.
             append(LeafStageSpec("tile_dispatch", latency_ms=matrix.owner_tiles * _TILE_OFFSET_OPS * 1_000
-                                 / arch.clock_hz, stage_role="launch"))
+                                 / arch.clock_hz, stage_role=StageRole.LAUNCH))
         if matrix.owner_load_bytes:
             aic_copy_rate = arch.chip_pipe_rate("mte2_aic") / arch.aic_count
             load = replace(load, latency_ms=matrix.owner_load_bytes * 1_000 / aic_copy_rate,
@@ -1100,7 +1106,7 @@ def _program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: MatrixKernelSp
         items = live * width
         epilogue_ops = _epilogue_ops(live, width, mx_output=port.scale_plane == "e8m0_block1x32",
                                      scaled_inputs=dequant or _dtype(spec.compute_dtype) == "int8",
-                                     smooth_scale=epilogue.has_smooth_scale)
+                                     smooth_scale=epilogue.has_smooth_scale, dequant_cast=dequant)
         read = []
         if dequant or not arch.has_l0c_to_ub:
             read.append(_read(die, arch, accumulator, vector=True, operand_port=activation_port if dequant else EMPTY_SLOT))

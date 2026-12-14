@@ -41,6 +41,7 @@ from mindie_agent.sim.ir.leaf_program import (
     LowerBoundFloor,
     MemoryFootprintDelta,
     ResourceWorkTerms,
+    StageRole,
     SyncEdge,
     fabric_pipe_work,
 )
@@ -313,28 +314,7 @@ def _to_wire_round(step: int, phase: _Round, *, reducing: bool, remote_signal: b
         busiest_pair_bytes=phase.busiest_pair, busiest_endpoint_bytes=phase.busiest_endpoint,
         wire_bytes=phase.wire, status_bytes_per_peer=1 if (remote_signal and phase.wire == 0) else 0,
         active_fanout=phase.active_fanout,
-    )
-
-
-def _canonical_stage_id(stage_id: str) -> str:
-    if stage_id in {"ccu_presync", "ccu_presync.s0"}:
-        return "publish_peer_buffers"
-    if stage_id == "aiv_rendezvous":
-        return "aiv_rank_barrier"
-    if stage_id.endswith(".exchange"):
-        return stage_id.removesuffix(".exchange")
-    if stage_id.startswith("exchange.") and stage_id.endswith(".reduce"):
-        return "reduce." + stage_id.removeprefix("exchange.").removesuffix(".reduce")
-    return stage_id
-
-
-def _remap_emission(
-    stages: tuple[LeafStageSpec, ...], edges: tuple[SyncEdge, ...],
-) -> tuple[list[LeafStageSpec], list[SyncEdge]]:
-    rename = {stage.stage_id: _canonical_stage_id(stage.stage_id) for stage in stages}
-    return (
-        [replace(stage, stage_id=rename[stage.stage_id]) for stage in stages],
-        [replace(edge, src_stage=rename[edge.src_stage], dst_stage=rename[edge.dst_stage]) for edge in edges],
+        reduce_prefix=f"reduce.{step}",
     )
 
 
@@ -392,7 +372,7 @@ def _expand_p2p_handshake_stages(
 
     step = 0
     for st in em_stages:
-        if not st.stage_id.startswith("exchange."):
+        if st.stage_role is not StageRole.WIRE_EXCHANGE:
             _push(st, "control")
             continue
         tx_bytes = round(next((d.amount for d in st.deliveries if d.counter_id == "hccl_tx_bytes"), 0.0))
@@ -515,7 +495,7 @@ def _build_aicpu_comm_program(
     wire, link_floor_us = _build_aicpu_wire_stages(op, spec, hw, mode, op.occurrence_key[2])
     stages = (
         LeafStageSpec("comm_ready", keep_empty=True),
-        LeafStageSpec("expand_descriptors", ResourceWorkTerms(aicpu_ms=expansion_ms), keep_empty=True, stage_role="aicpu"),
+        LeafStageSpec("expand_descriptors", ResourceWorkTerms(aicpu_ms=expansion_ms), keep_empty=True, stage_role=StageRole.AICPU),
         LeafStageSpec("expand_ready", keep_empty=True),
         *wire,
         LeafStageSpec("wire_done", keep_empty=True),
@@ -743,9 +723,10 @@ class CollectiveLeaf:
                     reduce_block_bytes=block, ccu_single_loop=ccu_single_loop,
                     aicpu_launch_floor_ms=route.aicpu_launch_floor_ms,
                     charge_aicpu_launch=not spec.aicpu_launch_externalized,
+                    collective_stage_labels=True,
                 ),
             )
-            em_stages, em_edges = _remap_emission(emission.stages, emission.sync_edges)
+            em_stages, em_edges = list(emission.stages), list(emission.sync_edges)
             if p2p_handshake and em_stages:
                 em_stages, em_edges = _expand_p2p_handshake_stages(em_stages, hw, eff_route, executor, collective, hop)
             prefix_stages: list[LeafStageSpec] = []
@@ -757,19 +738,23 @@ class CollectiveLeaf:
                     hccs_direct_mesh=(aiv_mesh_reduce and tier.protocol == "HCCS_DIRECT_K8_MESH"),
                 )
                 reduce_barriers_us = sum(
-                    st.latency_ms * 1_000.0 for st in em_stages if st.stage_id.startswith("reduce.")
+                    st.latency_ms * 1_000.0 for st in em_stages if st.stage_role is StageRole.WIRE_REDUCE
                 )
                 residual_sync_us = max(0.0, sync_us - reduce_barriers_us)
                 if collective == "allgather" and em_stages:
                     em_stages[0] = replace(em_stages[0], latency_ms=max(em_stages[0].latency_ms, residual_sync_us / 1_000.0))
                 elif residual_sync_us > 0.0:
                     prev_prefix = "aiv_rank_barrier"
-                    prefix_stages.append(LeafStageSpec(prev_prefix, latency_ms=residual_sync_us / 1_000.0, keep_empty=True))
+                    prefix_stages.append(LeafStageSpec(
+                        prev_prefix, latency_ms=residual_sync_us / 1_000.0, keep_empty=True,
+                        stage_role=StageRole.RANK_BARRIER,
+                    ))
             if aiv_oneshot:
                 if a3_mesh_pull:
                     prefix_stages.append(LeafStageSpec(
                         "publish_operand", _memory_work(True, spec.payload_bytes, 2 * spec.payload_bytes),
                         latency_ms=route.aiv_barrier_us / 1_000.0 if switched_reduce else 0.0,
+                        stage_role=StageRole.PUBLISH_OPERAND,
                     ))
                     if prev_prefix is not None:
                         prefix_edges.append(SyncEdge(prev_prefix, "publish_operand"))
@@ -777,19 +762,33 @@ class CollectiveLeaf:
                     read += spec.payload_bytes
                     write += 2 * spec.payload_bytes
                 flag_us = hop + route.event_us + route.aiv_barrier_us if switched_reduce else max(hop, route.event_us)
-                prefix_stages.append(LeafStageSpec("wait_rank_flags", latency_ms=flag_us / 1_000.0, keep_empty=True))
+                prefix_stages.append(LeafStageSpec(
+                    "wait_rank_flags", latency_ms=flag_us / 1_000.0, keep_empty=True,
+                    stage_role=StageRole.RANK_BARRIER,
+                ))
                 if prev_prefix is not None:
                     prefix_edges.append(SyncEdge(prev_prefix, "wait_rank_flags"))
                 prev_prefix = "wait_rank_flags"
-                for idx, st in enumerate(em_stages):
-                    if st.stage_id == "reduce.0" and switched_reduce:
-                        em_stages[idx] = replace(st, latency_ms=st.latency_ms + route.event_us / 1_000.0)
-                    elif a5_oneshot and st.stage_id in {"exchange.0", "reduce.0"}:
-                        add_b = float(spec.payload_bytes)
-                        em_stages[idx] = replace(st, work=replace(
-                            st.work, mte2_aiv_bytes=st.work.mte2_aiv_bytes + add_b, mte3_bytes=st.work.mte3_bytes + add_b,
-                            hbm_read_bytes=st.work.hbm_read_bytes + add_b, hbm_write_bytes=st.work.hbm_write_bytes + add_b,
-                        ))
+                if emission.outer_slice_count == 1:
+                    first_exchange_done = first_reduce_done = False
+                    for idx, st in enumerate(em_stages):
+                        if st.stage_role is StageRole.WIRE_REDUCE and not first_reduce_done:
+                            first_reduce_done = True
+                            if switched_reduce:
+                                em_stages[idx] = replace(st, latency_ms=st.latency_ms + route.event_us / 1_000.0)
+                            elif a5_oneshot:
+                                add_b = float(spec.payload_bytes)
+                                em_stages[idx] = replace(st, work=replace(
+                                    st.work, mte2_aiv_bytes=st.work.mte2_aiv_bytes + add_b, mte3_bytes=st.work.mte3_bytes + add_b,
+                                    hbm_read_bytes=st.work.hbm_read_bytes + add_b, hbm_write_bytes=st.work.hbm_write_bytes + add_b,
+                                ))
+                        elif a5_oneshot and st.stage_role is StageRole.WIRE_EXCHANGE and not first_exchange_done:
+                            first_exchange_done = True
+                            add_b = float(spec.payload_bytes)
+                            em_stages[idx] = replace(st, work=replace(
+                                st.work, mte2_aiv_bytes=st.work.mte2_aiv_bytes + add_b, mte3_bytes=st.work.mte3_bytes + add_b,
+                                hbm_read_bytes=st.work.hbm_read_bytes + add_b, hbm_write_bytes=st.work.hbm_write_bytes + add_b,
+                            ))
             if prev_prefix is not None and em_stages:
                 prefix_edges.append(SyncEdge(prev_prefix, em_stages[0].stage_id))
             stages.extend((*prefix_stages, *em_stages))
@@ -799,11 +798,11 @@ class CollectiveLeaf:
                 self_stage = LeafStageSpec("self_copy", _memory_work(is_aiv, local, local))
                 read += local
                 write += local
-                if stages and stages[0].stage_id == "publish_peer_buffers":
+                if stages and stages[0].stage_role is StageRole.CCU_PRESYNC:
                     stages.insert(1, self_stage)
-                    edges.append(SyncEdge("publish_peer_buffers", "self_copy"))
-                    if stages[-1].stage_id.startswith("ccu_postsync"):
-                        edges.append(SyncEdge("self_copy", stages[-1].stage_id))
+                    edges.append(SyncEdge(stages[0].stage_id, self_stage.stage_id))
+                    if stages[-1].stage_role is StageRole.CCU_POSTSYNC:
+                        edges.append(SyncEdge(self_stage.stage_id, stages[-1].stage_id))
                 else:
                     stages.insert(0, self_stage)
 
@@ -830,7 +829,7 @@ class CollectiveLeaf:
             arrival = "wait_rank_ready_skew"
             successors = {edge.dst_stage for edge in edges}
             edges.extend(SyncEdge(arrival, stage.stage_id, "control") for stage in stages if stage.stage_id not in successors)
-            stages.insert(0, LeafStageSpec(arrival, latency_ms=skew_ns / 1_000_000.0))
+            stages.insert(0, LeafStageSpec(arrival, latency_ms=skew_ns / 1_000_000.0, stage_role=StageRole.RANK_READY_SKEW))
         hbm = (
             _hbm_floor(hw, min(read, spec.payload_bytes), min(write, spec.payload_bytes))
             if collective == "allreduce" and not spec.payload_matrix_bytes else _hbm_floor(hw, read, write)

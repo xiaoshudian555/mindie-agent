@@ -26,12 +26,13 @@ from mindie_agent.sim.schema.stack import StackPairs, StackValue
 
 if TYPE_CHECKING:
     from mindie_agent.sim.ir.feature_plan import ResolvedMoeComm
+    from mindie_agent.sim.prediction.frontend.features import _FeatureFields
     from mindie_agent.sim.schema.json_codec import FrozenJsonValue
 
 
 class _MoeFeatures(Protocol):
     @property
-    def metadata(self) -> StackPairs: ...
+    def metadata(self) -> StackPairs | _FeatureFields: ...
 
     @property
     def graph_buckets(self) -> Sequence[int]: ...
@@ -358,10 +359,16 @@ class MoeCommConfig:
             raise ModelingError(f"moe_comm_config_invalid:{error}") from None
 
     @classmethod
-    def from_features(cls, features: MoeSelectionFeatures, *, ep: int, top_k: int,
-                      experts: int, mode: str = "") -> MoeCommConfig | None:
+    def from_features(
+        cls, features: MoeSelectionFeatures, *, ep: int, top_k: int,
+        experts: int, mode: str = "", raw_declarations: StackPairs | None = None,
+    ) -> MoeCommConfig | None:
         """Build the selector input from normalized deployment features."""
-        declarations = tuple((field.name, field.to_wire()) for field in features.declarations)
+        declarations = (
+            raw_declarations
+            if raw_declarations is not None
+            else tuple((field.name, field.to_wire()) for field in features.declarations)
+        )
         deployment = dict(declarations)
         additional = _additional(deployment)
         resolved = features.resolved_moe_comm

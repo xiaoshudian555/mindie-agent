@@ -187,27 +187,50 @@ def test_kimi_swa_checkpoint_round_trip_and_window(tmp_path):
         assert not indices.execution.attention.noncausal.value
         attention = [op for op in by_id.values() if op.family == "attention"]
         assert attention and all(indices.op_id in op.deps for op in attention)
-        assert all(op.local_shape[1] == 2048 for op in attention)
+        assert all(op.local_shape == (3, 96, 64) for op in attention)
+        assert all(op.execution.attention.context_rows.value == 2048 for op in attention)
+        assert all(
+            port.shape.value[0] == 2048
+            for op in attention
+            for port in op.ports.tensor_inputs
+            if port.port.value in {"k", "v"}
+        )
         attention_work.append([(op.flops, op.hbm_bytes) for op in attention])
         assert by_id["draft0.markov_gemm_0"].local_shape[-1] == 512
     assert attention_work[0] == attention_work[1]
 
 
 def test_kimi_mla_flashcomm1_passes_hidden_rows_to_sp():
-    case = _case(
+    # Dense MLA DSpark drafts (Kimi-K3.1) intentionally bypass SP and run full-row TP allreduce.
+    kimi_case = _case(
         _KIMI, "dspark", 3, layers=13, tp=4, ep=4, sp=True, enable_flashcomm1=True,
     )
-    by_id = _by_id(_regions(case, (_view("req", 3),)))
+    kimi_by_id = _by_id(_regions(kimi_case, (_view("req", 3),)))
+    assert "draft0.sp_shard" not in kimi_by_id
+    kimi_embed = kimi_by_id["draft0.query_embedding"]
+    assert kimi_embed.family == "embedding"
+    assert kimi_embed.local_shape == (3, kimi_case.model.hidden_size)
+    kimi_norm = kimi_by_id["draft0.s0.l0.norm1"]
+    kimi_norm_inputs = producer_input_values(kimi_norm, {kimi_embed.op_id: produced_values(kimi_embed)})
+    assert tuple(kimi_norm_inputs[0]["logical_shape"]) == (3, kimi_case.model.hidden_size)
+    assert not any(op_id.endswith(".attention.sp_gather") for op_id in kimi_by_id)
+    assert not any(op.family == "reduce_scatter" for op in kimi_by_id.values())
+
+    # MoE MLA DSpark drafts (DeepSeek-V4-Flash) keep SP right-padding and sharded hidden-row handoff.
+    moe_case = _case(
+        "deepseek-v4-flash-0731", "dspark", 3, layers=4, tp=4, ep=4, sp=True, enable_flashcomm1=True,
+    )
+    by_id = _by_id(_regions(moe_case, (_view("req", 3),)))
     shard = by_id["draft0.sp_shard"]
-    embedding = by_id[shard.deps[0]]
+    prev = by_id[shard.deps[0]]
+    embedding = by_id[prev.deps[0]] if prev.family == "allreduce" else prev
     assert embedding.family == "embedding"
-    assert embedding.local_shape == (3, case.model.hidden_size)
+    assert embedding.local_shape == (3, moe_case.model.hidden_size)
     assert shard.family == "pad"
-    shard_inputs = producer_input_values(shard, {embedding.op_id: produced_values(embedding)})
+    shard_inputs = producer_input_values(shard, {prev.op_id: produced_values(prev)})
     assert tuple(shard_inputs[0]["logical_shape"]) == embedding.local_shape
-    norm = by_id["draft0.s0.l0.norm1"]
-    norm_inputs = producer_input_values(norm, {shard.op_id: produced_values(shard)})
-    assert tuple(norm_inputs[0]["logical_shape"]) == (1, case.model.hidden_size)
+    assert shard.local_shape == (1, moe_case.model.hidden_size)
+    assert by_id["draft0.s0.l0.norm1"].local_shape == (1, moe_case.model.hidden_size)
     assert any(op_id.endswith(".attention.sp_gather") for op_id in by_id)
     assert any(op.family == "reduce_scatter" for op in by_id.values())
 

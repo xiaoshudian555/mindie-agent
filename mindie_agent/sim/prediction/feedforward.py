@@ -41,7 +41,6 @@ from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, ResolvedAbiCapability
 from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
 from mindie_agent.sim.ir.hub_contracts import MoeTransportBindingContract
-from mindie_agent.sim.ir.leaf_specs import clipped_swiglu_gate_passes
 from mindie_agent.sim.ir.op_contracts import (
     ControlEdgeRecord,
     OpPortContract,
@@ -58,9 +57,14 @@ from mindie_agent.sim.ir.op_execution_contracts import (
 )
 from mindie_agent.sim.ir.op_extended_contracts import (
     ActivationInputSegment,
+    MatrixExecutionDeclaration,
     OperandExecutionDeclaration,
 )
-from mindie_agent.sim.ir.op_semantics import ActivationScalarSpec, NormPointwiseSemantics
+from mindie_agent.sim.ir.op_semantics import (
+    ActivationScalarSpec,
+    NormPointwiseSemantics,
+    VectorSemantics,
+)
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.frontend import moe_payloads, moe_transport_config
 from mindie_agent.sim.prediction.frontend.body_spec import norm
@@ -77,6 +81,7 @@ from mindie_agent.sim.prediction.frontend.expert_parallelism import (
 from mindie_agent.sim.prediction.frontend.features import FeatureConfig
 from mindie_agent.sim.prediction.frontend.gated_activation import (
     declare_situ_quant,
+    expand_a5_clipped_swiglu_chain,
     gated_activation,
     situ_eager_chain,
     unfused_geglu,
@@ -95,6 +100,8 @@ from mindie_agent.sim.prediction.frontend.moe_builders import (
     build_transport_quantizer,
     cann_native_active,
     dispatch_quantizes_internally,
+    moe_only_sp_gather,
+    moe_only_sp_shard,
     with_effective_moe_protocol,
 )
 from mindie_agent.sim.prediction.frontend.moe_builders import select_moe_comm as select_moe_comm
@@ -107,6 +114,7 @@ from mindie_agent.sim.prediction.frontend.moe_native_calls import lower_native_m
 from mindie_agent.sim.prediction.frontend.moe_payloads import _PeerRouteId
 from mindie_agent.sim.prediction.frontend.moe_router_builders import (
     has_parallel_dense_moe,
+    resolve_router_dtypes,
     sandwich_router_input,
     sandwich_router_selection,
 )
@@ -122,6 +130,8 @@ from mindie_agent.sim.prediction.operators.moe_routing.leaf import (
     kernel_moe_token_unpermute_work,
 )
 from mindie_agent.sim.prediction.runtime.contracts import JsonField
+from mindie_agent.sim.prediction.transforms import activation_quantization
+from mindie_agent.sim.prediction.values.typed import rebind_op_precision
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes, inclusion_probability
 from mindie_agent.sim.schema.json_codec import JsonValue, declared_field
@@ -236,6 +246,7 @@ class _FfnProjection(TypedDict):
     phase: str
     recipe: NotRequired[str]
     family: NotRequired[str]
+    output_dtype: NotRequired[str]
     execution: NotRequired[OpExecutionContract]
     weight_bytes_override: NotRequired[Slot[float]]
 
@@ -408,6 +419,9 @@ def validate_m10_moe_activation_legality(plan: LayerPlan) -> None:
 
 
 _CLIPPED_CLAMP_OPS_PER_ELEM = 3
+_SHARED_GATE_SIGMOID_OPS_PER_ELEM = 4
+_MOE_MULS_ADD_OPS_PER_ELEM = 2
+_MOE_MULS_ADD_KERNEL = SymbolName("muls_add_kernel")
 _CLIPPED_CLAMP_GATE_UP_FACTOR = 2
 _FLOAT_LINEAR_FORMATS = frozenset({"bf16", "bfloat16", "fp16", "float16", "fp32", "float32"})
 _SITU_UNFUSED_CLIPPED_KERNELS: tuple[str, ...] = (
@@ -418,27 +432,8 @@ _SITU_UNFUSED_PLAIN_KERNELS: tuple[str, ...] = (
     "Cast", "Slice", "RealDiv", "Tanh", "Mul", "Slice", "Sigmoid", "Mul",
     "Slice", "Mul", "Cast",
 )
-_SITU_GATE_SLICE_RECIPES: frozenset[str] = frozenset({
-    "situ_gate_slice", "situ_sig_slice", "situ_up_slice",
-})
 _SITU_FP32_DTYPES: frozenset[str] = frozenset({"fp32", "float32"})
 _SITU_SLICE_AXIS = -1
-_SITU_EAGER_RECIPE_ABI: Mapping[str, str] = MappingProxyType({
-    "situ_cast_fp32": cann_symbols.Cast,
-    "situ_gate_slice": cann_symbols.InplaceCopy,
-    "situ_sig_slice": cann_symbols.InplaceCopy,
-    "situ_up_slice": cann_symbols.InplaceCopy,
-    "situ_gate_div": cann_symbols.Divs,
-    "situ_up_div": cann_symbols.Divs,
-    "situ_gate_tanh": cann_symbols.Tanh,
-    "situ_up_tanh": cann_symbols.Tanh,
-    "situ_gate_scale": cann_symbols.Muls,
-    "situ_up_scale": cann_symbols.Muls,
-    "situ_gate_sigmoid": cann_symbols.Sigmoid,
-    "situ_gate_mul": cann_symbols.Mul,
-    "situ_prod_mul": cann_symbols.Mul,
-    "situ_cast_out": cann_symbols.Cast,
-})
 
 
 def _is_unquantized_linear(layer_quant: QuantSpec | None, category: str) -> bool:
@@ -476,6 +471,26 @@ def _clipped_swiglu_eager_chain(
       product pass (3*T*W*dt HBM), totaling 3 HBM round-trips (9*T*W*dt = 3x fused).
     * Plain clamped ``silu`` terminates directly in the downstream SwiGLU op (7*T*W*dt).
     """
+    if _is_swigluoai_plan(plan):
+        act = gated_activation(
+            plan=plan, rows=rows, width=width, op_id=op_id, deps=deps,
+            stage=stage, requests=requests, dtype=dtype, phase=phase, recipe=recipe,
+        )
+        expanded = expand_a5_clipped_swiglu_chain((_with_activation_role(act, "dense"),))
+        if len(expanded) > 1:
+            if len(deps) > 1:
+                expanded = tuple(
+                    replace(step, deps=deps) if step.deps == (deps[0],) else step
+                    for step in expanded
+                )
+            terminal = expanded[-1]
+            terminal = terminal.with_execution(replace(
+                terminal.execution,
+                pointwise=replace(terminal.execution.pointwise, activation=Slot.of("swigluoai")),
+                moe=act.execution.moe,
+            ))
+            return (*expanded[:-1], terminal)
+        return (act,)
     elem_b = dtype_bytes(dtype)
     out_elems = max(0, int(rows)) * max(0, int(width))
     gate_up_elems = out_elems * _CLIPPED_CLAMP_GATE_UP_FACTOR
@@ -499,44 +514,6 @@ def _clipped_swiglu_eager_chain(
             pointwise=OpPointwiseContract(clipped_swiglu_stage=Slot.of("clamp_gate_up")),
         ),
     )
-    if _is_swigluoai_plan(plan):
-        alpha = float(plan.swiglu_alpha or 1.0)
-        sig_ops = clipped_swiglu_gate_passes(alpha)
-        gate_sigmoid = vector_op(
-            op_id=op_id + ".gate_sigmoid",
-            deps=(clamp.op_id,),
-            stage=stage,
-            layer=plan.index,
-            requests=requests,
-            elements=out_elems,
-            ops_per_element=sig_ops,
-            dtype=dtype,
-            family="elementwise",
-            phase=phase,
-            recipe="clipped_swiglu_sigmoid",
-            shape=Slot.of((int(rows), int(width))),
-            read_bytes_override=Slot.of(out_elems * elem_b),
-            write_bytes_override=Slot.of(out_elems * elem_b),
-            execution=OpExecutionContract(
-                lowering=OpLoweringContract(
-                    native_kinds=tuple(SymbolName(kind) for kind in ("Mul", "Sigmoid", "Mul")),
-                    vector_sfu_primitive=Slot.of("P08_vec_sfu"), vector_launch_ownership=Slot.of("row_owned"),
-                ),
-                pointwise=OpPointwiseContract(clipped_swiglu_stage=Slot.of("gate_sigmoid")),
-            ),
-        )
-        act = gated_activation(
-            plan=plan, rows=rows, width=width, op_id=op_id, deps=(gate_sigmoid.op_id,),
-            stage=stage, requests=requests, dtype=dtype, phase=phase, recipe=recipe,
-        )
-        act = replace(
-            act,
-            vector_ops=max(
-                0.0,
-                float(act.vector_ops) - float(clamp.vector_ops) - float(gate_sigmoid.vector_ops),
-            ),
-        )
-        return (clamp, replace(gate_sigmoid, semantics=act.semantics), act)
     act = gated_activation(
         plan=plan, rows=rows, width=width, op_id=op_id, deps=(clamp.op_id,),
         stage=stage, requests=requests, dtype=dtype, phase=phase, recipe=recipe,
@@ -557,10 +534,14 @@ def _linear_act_dtype(layer_quant: QuantSpec | None, category: str) -> str:
 
 
 _SITU_ABI_PROBE_DEFAULT_WIDTH = 256
+_SITU_MX_SYMBOL = "_C_ascend.situ_mx_quant"
+_SITU_MX_ACT_DTYPES = frozenset({"fp8_e4m3", "fp8_e5m2", "mxfp8"})
+_SITU_MX_SCALE_DTYPES = frozenset({"fp8_e8m0", "e8m0", "ue8m0"})
 
 
 def _verify_dequant_situ_quant_abi(
-    reg: ProbedAbiRegistry, arch: str, *, width: int = _SITU_ABI_PROBE_DEFAULT_WIDTH, input_dtype: str = "bf16",
+    reg: ProbedAbiRegistry, arch: str, *, width: int = _SITU_ABI_PROBE_DEFAULT_WIDTH,
+    input_dtype: str = "bf16", input_quant_mode: str = "",
 ) -> bool:
     """Verify full input+output ``aclnnDequantSituQuant`` tuple via ``ProbedAbiRegistry.verify``."""
     from mindie_agent.sim.schema.abi import AbiQueryKey, OperandPortSig
@@ -571,8 +552,11 @@ def _verify_dequant_situ_quant_abi(
     if not norm_in:
         raise ModelingError("situ_abi_input_dtype_required")
     eff_in = {"bfloat16": "bf16", "float16": "fp16", "float32": "fp32"}.get(norm_in, norm_in)
-    in_qmode = "per_token_int8" if eff_in in {"int8", "int32"} else "dense"
-    in_scale = "fp32" if eff_in in {"int8", "int32"} else "none"
+    if input_quant_mode == "dense":
+        in_qmode, in_scale = "dense", "none"
+    else:
+        in_qmode = "per_token_int8" if eff_in in {"int8", "int32"} else "dense"
+        in_scale = "fp32" if eff_in in {"int8", "int32"} else "none"
     in_scale_shape = (1,) if in_scale != "none" else ()
     query = AbiQueryKey.create(
         soc_arch=arch,
@@ -673,8 +657,17 @@ def _activation_abi_lowering(
                 kernels=("DequantSituQuant",),
                 output_dtypes=(DTypeCode.INT8, DTypeCode.FP32),
             )
+        act_scale_fmt = layer_quant.for_category(category).activation_scale_format.strip().lower()
+        can_fuse_situ_mx = (
+            not is_unquantized
+            and arch == "A5"
+            and act_fmt in _SITU_MX_ACT_DTYPES
+            and act_scale_fmt in _SITU_MX_SCALE_DTYPES
+            and bool(reg.lookup(_SITU_MX_SYMBOL, arch))
+        )
+        unfuse_situ = is_unquantized or not can_fuse_situ_mx
         kernels: tuple[str, ...] = ()
-        if is_unquantized:
+        if unfuse_situ:
             has_linear_beta = plan.activation_situ_linear_beta.present
             kernels = (
                 _SITU_UNFUSED_CLIPPED_KERNELS
@@ -687,7 +680,7 @@ def _activation_abi_lowering(
                 kernels = kernels[1:]
             if out_dtype in _SITU_FP32_DTYPES and kernels and kernels[-1] == "Cast":
                 kernels = kernels[:-1]
-        return _ActivationAbi(unfuse_situ=is_unquantized, kernels=kernels)
+        return _ActivationAbi(unfuse_situ=unfuse_situ, kernels=kernels)
     is_oai = _is_swigluoai_plan(plan)
     has_clip = act == "swigluoai" or (act == "silu" and float(plan.swiglu_limit or 0) > 0.0)
     if has_clip:
@@ -759,6 +752,82 @@ def _bind_dequant_situ_quant_outputs(activation: OpSpec, *, rows: float, width: 
     )
 
 
+def _shared_situ_int32_ready(
+    plan: LayerPlan, category: str, layer_quant: QuantSpec, gate_cat: str,
+    *, tokens: int, gate_width: int, runtime: Software | None,
+) -> bool:
+    """True when A3 INT8 shared ``gate_up`` can feed INT32 directly to ``aclnnDequantSituQuant``."""
+    if (plan.ffn_activation != "situ" or category != "shared_expert"
+            or tokens <= 0 or gate_width <= 0 or is_raw_eager(runtime)):
+        return False
+    q = layer_quant.for_category(gate_cat)
+    if q.format_for(gate_cat) != "int8" or q.activation_format != "int8":
+        return False
+    arch = _runtime_arch_upper(runtime)
+    return bool(arch and _verify_dequant_situ_quant_abi(
+        resolve_abi_registry(), arch, width=gate_width,
+        input_dtype="int32", input_quant_mode="dense",
+    ))
+
+
+def _bind_shared_situ_int32(
+    gate: OpSpec, activation: OpSpec, *, source_dtype: str,
+) -> tuple[list[OpSpec], OpSpec]:
+    """Bind A3 INT8 shared ``gate_up`` INT32 accumulator into native ``aclnnDequantSituQuant``."""
+    symbol = activation.execution.lowering.aclnn_symbol
+    if (not symbol.present or symbol.value.value != cann_symbols.DequantSituQuant
+            or not gate.precision_abi.present
+            or gate.precision_abi.value.output_dtype != "int32"
+            or gate.ports.activation_producer.present):
+        return [gate], activation
+    quantized = activation_quantization([gate], source_dtype)
+    if len(quantized) != 2:
+        return [gate], activation
+    quant_op, q_gate = quantized
+    _, gate_width, _ = q_gate.local_shape
+    scale_dtype = q_gate.quant.weight_scale_format.text_or("fp32")
+    scale_bytes = float(gate_width) * dtype_bytes(scale_dtype)
+    matrix = replace(
+        q_gate.execution.matrix.value_or(MatrixExecutionDeclaration()),
+        matrix_output_contract=Slot.of(op_enums.parse_matrix_output_contract("int32_quant_matmul_without_epilogue")),
+    )
+    new_gate = replace(
+        q_gate,
+        quant=replace(
+            q_gate.quant, output_format=Slot.of("int32"), matrix_epilogue=EMPTY_SLOT,
+            activation_scale_shape=EMPTY_SLOT, activation_scale_format=EMPTY_SLOT,
+            activation_scale_bytes=EMPTY_SLOT,
+        ),
+        ports=replace(
+            q_gate.ports,
+            input_bindings=Slot.of(tuple(
+                b for b in q_gate.ports.input_bindings.value_or(()) if b.port.value != "activation_scales"
+            )),
+        ),
+        execution=replace(q_gate.execution, matrix=Slot.of(matrix), operands=Slot.of(replace(
+            q_gate.execution.operands.value_or(OperandExecutionDeclaration()),
+            activation_scale_producer=EMPTY_SLOT, activation_scale_in_mte2=EMPTY_SLOT,
+        ))),
+    )
+    new_gate_abi = replace(
+        new_gate.precision_abi.value,
+        output_dtype="int32", weight_scale_dtype="", weight_scale_bytes=0,
+        act_group_size=0, act_scale_dtype="", act_scale_pack="", activation_quant_mode="none",
+    )
+    new_gate = rebind_op_precision(new_gate, new_gate_abi)
+    new_gate = replace(new_gate, quant=replace(
+        new_gate.quant,
+        weight_scale_format=Slot.of(op_enums.parse_scale_format(scale_dtype)),
+        weight_scale_bytes=Slot.of(scale_bytes),
+        weight_scale_shape=Slot.of((gate_width,)),
+    ))
+    new_act = replace(
+        activation,
+        quant=replace(activation.quant, input_format=Slot.of("int32")),
+    )
+    return [quant_op, new_gate], new_act
+
+
 def _bind_explicit_quantized_consumer(consumer: OpSpec, activation: OpSpec) -> OpSpec:
     """Mark a quantized matrix consumer as already fed by native ``aclnnDequantSituQuant``."""
     act_quant, cons_quant = activation.quant, consumer.quant
@@ -806,21 +875,22 @@ def _normalize_situ_eager_chain(
     input_dtype: str,
     output_dtype: str,
 ) -> list[OpSpec]:
-    """Bind canonical CANN ``aclnn*`` symbols and slice/cast metadata on eager SiTU ops.
-
-    Preserves the exact ``SituAndMul.forward_native`` FP32 eager decomposition while
-    ensuring strided slice materializations (``situ_{gate,sig,up}_slice``) stay
-    explicitly bound to ``tensor_copy`` / ``aclnnInplaceCopy`` (never ``aclnnClamp``).
-    """
+    """Bind canonical CANN ``aclnn*`` symbols and cast formats on eager SiTU ops."""
+    del input_dtype
     normalized = []
     for op in act_ops:
         execution = op.execution
-        cann_sym = _SITU_EAGER_RECIPE_ABI.get(op.recipe)
         lowering = execution.lowering
-        if cann_sym:
-            lowering = replace(lowering, aclnn_symbol=Slot.of(SymbolName(cann_sym)))
-        if op.recipe in _SITU_GATE_SLICE_RECIPES:
-            lowering = replace(lowering, tensor_copy_kind=Slot.of("strided_slice"))
+        native_call = lowering.native_call
+        if native_call.present and native_call.value.abi_id.present:
+            lowering = replace(lowering, aclnn_symbol=Slot.of(SymbolName(native_call.value.abi_id.value)))
+        semantics = op.semantics.value if op.semantics.present else None
+        is_output_cast = (
+            isinstance(semantics, VectorSemantics)
+            and len(semantics.terms) == 1
+            and semantics.terms[0].conversion.present
+            and semantics.terms[0].conversion.value.dst_dtype != DTypeCode.FP32
+        )
         normalized.append(replace(
             op,
             execution=replace(
@@ -829,8 +899,8 @@ def _normalize_situ_eager_chain(
             ),
             quant=replace(
                 op.quant,
-                input_format=Slot.of(op_enums.parse_numeric_format(input_dtype) if op.recipe == "situ_cast_fp32" else "fp32"),
-                output_format=Slot.of(op_enums.parse_numeric_format(output_dtype) if op.recipe == "situ_cast_out" else "fp32"),
+                input_format=Slot.of("fp32"),
+                output_format=Slot.of(op_enums.parse_numeric_format(output_dtype) if is_output_cast else "fp32"),
             ),
         ))
     return normalized
@@ -860,16 +930,15 @@ def _dense_projection_quant_signature(layer_quant: QuantSpec, category: str) -> 
 
 
 def _resolve_dense_ffn_categories(layer_quant: QuantSpec | None, category: str) -> tuple[str, str, str, bool]:
-    """Resolve ``(gate_cat, up_cat, down_cat, split_gate_up)`` preserving flat ``dense_mlp`` when uniform."""
-    if category != "dense_mlp" or layer_quant is None:
+    """Resolve ``(gate_cat, up_cat, down_cat, split_gate_up)`` preserving flat parent when uniform."""
+    if category not in {"dense_mlp", "shared_expert"} or layer_quant is None:
         return category, category, category, False
-    parent_sig = _dense_projection_quant_signature(layer_quant, "dense_mlp")
-    gate_sig = _dense_projection_quant_signature(layer_quant, "dense_mlp.gate")
-    up_sig = _dense_projection_quant_signature(layer_quant, "dense_mlp.up")
-    down_sig = _dense_projection_quant_signature(layer_quant, "dense_mlp.down")
+    gate_cat, up_cat, down_cat = f"{category}.gate", f"{category}.up", f"{category}.down"
+    parent_sig = _dense_projection_quant_signature(layer_quant, category)
+    gate_sig, up_sig, down_sig = (_dense_projection_quant_signature(layer_quant, c) for c in (gate_cat, up_cat, down_cat))
     if gate_sig == up_sig == down_sig == parent_sig:
-        return "dense_mlp", "dense_mlp", "dense_mlp", False
-    return "dense_mlp.gate", "dense_mlp.up", "dense_mlp.down", gate_sig != up_sig
+        return category, category, category, False
+    return gate_cat, up_cat, down_cat, gate_sig != up_sig
 
 
 def _cast_split_branch(
@@ -983,11 +1052,13 @@ def dense(
             requests=requests, m=tokens, n=2 * width, k=model.hidden_size,
             quant=layer_quant, category=gate_cat, phase=mode,
             family="gate_up_projection", recipe="dense_gate_up",
+            output_dtype="int32" if _shared_situ_int32_ready(plan, category, layer_quant, gate_cat, tokens=tokens, gate_width=2 * width, runtime=runtime) else "",
             execution=OpExecutionContract(moe=OpMoeContract(ffn_role=Slot.of("gate_up"), ffn_category=Slot.of(op_enums.parse_ffn_category(category)))),
         )
-        gate_ops = [gate]
-        act_deps = (gate.op_id,)
-        gate_in_dtype = _projection_output_format(gate, model.activation_dtype)
+        gate_ops, act_deps, gate_in_dtype = [gate], (gate.op_id,), _projection_output_format(gate, model.activation_dtype)
+        if gate_in_dtype not in {model.activation_dtype, "int32"}:
+            gate_cast = _cast_split_branch(gate, suffix=".output_cast", src_dtype=gate_in_dtype, dst_dtype=model.activation_dtype, tokens=tokens, width=2 * width, stage=stage, layer=plan.index, requests=requests, phase=mode)
+            gate_ops, act_deps, gate_in_dtype = [gate, gate_cast], (gate_cast.op_id,), model.activation_dtype
     act_id = prefix + (".situ" if plan.ffn_activation == "situ" else ".swiglu")
     activation_abi = _activation_abi_lowering(
         plan, runtime, layer_quant, down_cat,
@@ -1037,6 +1108,10 @@ def dense(
             )
         activation = _with_activation_abi(_with_activation_role(activation, category), activation_abi)
         activation = _bind_dequant_situ_quant_outputs(activation, rows=tokens, width=width)
+        if not split_gate_up and len(gate_ops) == 1:
+            gate_ops, activation = _bind_shared_situ_int32(
+                gate_ops[0], activation, source_dtype=model.activation_dtype,
+            )
         act_ops = [activation]
     down = gemm_op(
         op_id=prefix + ".down", deps=(activation.op_id,), stage=stage, layer=plan.index,
@@ -1194,7 +1269,7 @@ def _pack_routed_inputs(
     *, prefix: str, plan: LayerPlan, stage: int, requests: tuple[str, ...], model: ModelSpec, parallel: ParallelSpec, mode: str, runtime: Software | None,
     deps: str, tokens: int, full_tokens: int, hidden: int, latent: int, transport: moe_transport_config.Transport | None, token_partition: _TokenPartition | None, sequence_plan: SequenceParallelPlan | None,
     routing_realization: _Realization | None, local_rows: float, partitions: int, caller: LocalExpertReduce | None, ep_owner: int | None = None,
-    tp_lane: int | None = None, router_input: str | None = None,
+    tp_lane: int | None = None, router_input: str | None = None, post_router_sp: bool = False,
 ) -> tuple[list[OpSpec], OpSpec, str, int, str, float, str | None, _ExchangeOptions, float, _SourceTraffic | None, int, float | None, str | None]:
     zero_experts = _zero_expert_count(plan, model)
     router_plan = (
@@ -1227,15 +1302,18 @@ def _pack_routed_inputs(
     partition_views: tuple[OpSpec, ...] = ()
     if token_partition:
         partition_views = token_partition.prepare(
-            prefix=prefix, input_id=latent_source, logits_id=router.op_id, width=latent,
-            experts=router_plan.num_experts, stage=stage, layer=plan.index,
-            requests=requests, phase=mode, dtype=model.activation_dtype,
-            logits_dtype=weight_dtype)
+            prefix=prefix, input_id=latent_source, logits_id=router.op_id, width=latent, experts=router_plan.num_experts,
+            stage=stage, layer=plan.index, requests=requests, phase=mode, dtype=model.activation_dtype, logits_dtype=weight_dtype)
         routed_input, logits_input = (op.op_id for op in partition_views[-2:])
         tokens = token_partition.local_rows
         if partition_views[-1].dtype:
-            logits_dtype = partition_views[-1].dtype
-            logits_bytes = dtype_bytes(logits_dtype)
+            logits_dtype, logits_bytes = partition_views[-1].dtype, dtype_bytes(partition_views[-1].dtype)
+    elif post_router_sp and sequence_plan is not None:
+        partition_views = (
+            moe_only_sp_shard(sequence_plan, op_id=prefix + ".moe_sp_input_view", dep=latent_source, stage=stage, layer=plan.index, requests=requests, phase=mode, width=latent, dtype=model.activation_dtype, pad=False),
+            moe_only_sp_shard(sequence_plan, op_id=prefix + ".moe_sp_logits_view", dep=router.op_id, stage=stage, layer=plan.index, requests=requests, phase=mode, width=router_plan.num_experts, dtype=weight_dtype, pad=False),
+        )
+        routed_input, logits_input, tokens = partition_views[0].op_id, partition_views[1].op_id, sequence_plan.tokens_local
     selection_args: _SelectionInputs = {
         "prefix": prefix, "plan": router_plan, "logits_input": logits_input,
         "stage": stage, "requests": requests, "tokens": tokens, "mode": mode,
@@ -1244,10 +1322,7 @@ def _pack_routed_inputs(
     if router_input is not None:
         selection_ops, select, ids_producer, weights_producer = sandwich_router_selection(**selection_args)
     else:
-        selection = build_selection(
-            **selection_args, weight_dtype=logits_dtype, weight_bytes=logits_bytes, runtime=runtime,
-            vocab_size=model.vocab_size,
-        )
+        selection = build_selection(**selection_args, weight_dtype=logits_dtype, weight_bytes=logits_bytes, runtime=runtime, vocab_size=model.vocab_size)
         if selection.select is None:
             raise ModelingError("moe_selection_operator_required")
         select, selection_ops = selection.select, list(selection.ops)
@@ -1259,37 +1334,27 @@ def _pack_routed_inputs(
     )
     weight_bytes = dtype_bytes(weight_dtype)
     # An idle cohort representative owns no local hidden-state row.
-    partition_ops = [*latent_ops, *partition_views] if token_partition else []
+    partition_ops = [*latent_ops, *partition_views] if partition_views else []
     ops = [*router_prefix, router, *partition_ops, *selection_ops] if tokens else []
     if not tokens:
         ids_producer, weights_producer = select.op_id, None
     exchange_options = resolve_exchange_options(runtime, transport, layer_scope=plan.scope)
     exchange_factor = ep_exchange_factor(
-        options=exchange_options, ep=parallel.ep, top_k=plan.top_k,
-        tokens=tokens, hidden=latent,
-        dtype_bytes_val=(transport.element_bytes(latent) if transport is not None
-                         else dtype_bytes(model.activation_dtype)),
+        options=exchange_options, ep=parallel.ep, top_k=plan.top_k, tokens=tokens, hidden=latent,
+        dtype_bytes_val=(transport.element_bytes(latent) if transport is not None else dtype_bytes(model.activation_dtype)),
         num_experts=plan.num_experts)
     source_traffic, payload_tokens = source_issuance(
-        routing_realization=routing_realization, token_partition=token_partition,
-        sequence_plan=sequence_plan, plan=plan, tokens=tokens,
-        full_tokens=full_tokens, ep_owner=ep_owner, tp_lane=tp_lane, parallel=parallel)
-    transport_rows = None
-    transport_histogram_gather = None
+        routing_realization=routing_realization, token_partition=token_partition, sequence_plan=sequence_plan,
+        plan=plan, tokens=tokens, full_tokens=full_tokens, ep_owner=ep_owner, tp_lane=tp_lane, parallel=parallel)
+    transport_rows, transport_histogram_gather = None, None
     if transport is not None:
-        # Count/quantize the same valid source rows the pack and explicit peer
-        # ledger use.  ``tokens`` may be a graph bucket while an exact route
-        # owns fewer valid source rows; reusing the bucket multiplies both
-        # histogram and FP32/INT8 scale work without any routed payload.
-        transport_rows = moe_transport_config.transport_source_rows(
-            payload_tokens, plan.top_k, partitions)
+        # Count/quantize valid source rows the pack and explicit peer ledger use.
+        transport_rows = moe_transport_config.transport_source_rows(payload_tokens, plan.top_k, partitions)
         transport_ops, transport_histogram_gather = build_transport_histogram(
-            prefix=prefix, plan=plan, stage=stage, requests=requests,
-            rows=transport_rows, ep=parallel.ep, deps=deps,
-            ids_producer=ids_producer if tokens else None,
-            realization=routing_realization, mode=mode, transport=transport)
+            prefix=prefix, plan=plan, stage=stage, requests=requests, rows=transport_rows, ep=parallel.ep,
+            deps=deps, ids_producer=ids_producer if tokens else None, realization=routing_realization, mode=mode, transport=transport)
         ops.extend(transport_ops)
-    if not token_partition:
+    if not partition_views:
         ops.extend(latent_ops)
     source = routed_input
     act_elem_bytes = dtype_bytes(model.activation_dtype)
@@ -1317,6 +1382,7 @@ def _pack_routed_inputs(
         ),
         execution=OpExecutionContract(
             moe=OpMoeContract(
+                ffn_role=Slot.of("route_pack"),
                 num_experts=Slot.of(plan.num_experts), top_k=Slot.of(plan.top_k),
                 assignment_ledger=expert_assignment_ledger(routing_realization),
                 routing_basis=Slot.of(op_enums.parse_moe_routing_basis(routing_realization.basis) if routing_realization is not None else "probability_moments"),
@@ -1413,13 +1479,14 @@ def _dispatch_explicit_transport(
                 ),
             )
             mask_pad_consumed = True
-        if exchange_op.recipe == "expert_scale_dispatch":
+        exchange_role = exchange_op.execution.moe.ffn_role.text_or("")
+        if exchange_role == "expert_scale_dispatch":
             stages = scale_exchange_stages(
                 exchange_op, exchange_factor * exchange_options["eplb"],
                 exchange_options, ep=parallel.ep, top_k=plan.top_k,
                 num_experts=plan.num_experts)
             ops.extend(stages)
-        elif exchange_op.recipe == "expert_quantized_dispatch":
+        elif exchange_role == "expert_quantized_dispatch":
             stages = scale_exchange_stages(
                 exchange_op, exchange_factor * exchange_options["eplb"],
                 exchange_options, ep=parallel.ep, top_k=plan.top_k,
@@ -1431,7 +1498,7 @@ def _dispatch_explicit_transport(
             split_ops, dispatch_overlap_id = split_ep_alltoall_dispatch_overlap(
                 final_stage, _overlap_options(exchange_options), row_cut=transport_cut)
             ops.extend(split_ops)
-        elif exchange_op.recipe == "moe_receive_reorder":
+        elif exchange_role == "receive_reorder":
             if dispatch_overlap_id is not None:
                 exchange_op = replace(
                     exchange_op,
@@ -1659,22 +1726,19 @@ def _emit_routed_activation(
             stage=stage, requests=requests, dtype=model.activation_dtype,
             phase=mode, recipe="grouped_swiglu",
         )]
-    act_ops[-1] = _with_activation_abi(act_ops[-1], activation_abi, eager_situ=is_eager_situ)
+    act_ops[-1] = _with_activation_abi(
+        act_ops[-1], activation_abi,
+        eager_situ=is_eager_situ or (activation_abi.unfuse_clipped and _is_swigluoai_plan(plan)),
+    )
     if not is_eager_situ and not activation_abi.unfuse_clipped:
         act_ops[-1] = _bind_dequant_situ_quant_outputs(
             act_ops[-1], rows=activation_rows, width=expert_width,
         )
     if gate_segments:
-        elided_situ_cast = is_eager_situ and act_ops[0].recipe == "situ_gate_slice"
-        consumer_indices = (
-            tuple(idx for idx, op in enumerate(act_ops) if op.recipe in _SITU_GATE_SLICE_RECIPES)
-            if elided_situ_cast else (0,)
-        )
-        width_divisor = 2 if elided_situ_cast else 1
         segments = tuple(
             ActivationInputSegment(
                 NodeId(op.op_id), op.sharding.ep_alltoall_physical_row_start,
-                op.sharding.ep_alltoall_physical_row_stop, op.local_shape[0], op.local_shape[1] // width_divisor,
+                op.sharding.ep_alltoall_physical_row_stop, op.local_shape[0], op.local_shape[1],
             ) for op in gate_segments
         )
         accesses = tuple(
@@ -1684,15 +1748,14 @@ def _emit_routed_activation(
                 residency=Slot.of("local"),
             ) for op, segment in zip(gate_segments, segments, strict=True)
         )
-        for idx in consumer_indices:
-            op = act_ops[idx]
-            execution = op.execution
-            operands = execution.operands.value_or(OperandExecutionDeclaration())
-            act_ops[idx] = op.with_execution(replace(
-                execution,
-                operands=Slot.of(replace(operands, activation_input_segments=segments)),
-                memory=replace(execution.memory, memory_accesses=(*execution.memory.memory_accesses, *accesses)),
-            ))
+        op = act_ops[0]
+        execution = op.execution
+        operands = execution.operands.value_or(OperandExecutionDeclaration())
+        act_ops[0] = op.with_execution(replace(
+            execution,
+            operands=Slot.of(replace(operands, activation_input_segments=segments)),
+            memory=replace(execution.memory, memory_accesses=(*execution.memory.memory_accesses, *accesses)),
+        ))
     activation = act_ops[-1]
     if caller is not None:
         activation = caller.tag_activation(activation, local_rows)
@@ -1971,6 +2034,7 @@ def _combine_routed_outputs(
         sharding=OpShardingContract(ep=Slot.of(int(parallel.ep))),
         execution=OpExecutionContract(
             moe=OpMoeContract(
+                ffn_role=Slot.of("route_unpack"),
                 top_k=Slot.of(plan.top_k),
                 routing_basis=Slot.of(op_enums.parse_moe_routing_basis(routing_realization.basis) if routing_realization is not None else "probability_moments"),
             ),
@@ -2008,6 +2072,23 @@ def _combine_routed_outputs(
         ops.append(projection)
         last = projection.op_id
     return last, tokens, routed_tokens
+
+
+def _uses_moe_muls_add(plan: LayerPlan, runtime: Software | None) -> bool:
+    """Upstream MulsAddPass fuses ``routed * routed_scaling_factor + shared`` on compiled MoE joins."""
+    if (
+        runtime is None
+        or not runtime.enable_torch_compile
+        or is_raw_eager(runtime)
+        or plan.shared_expert_gate
+        or plan.hyper_connections
+        or plan.hc_lowrank > 0
+        or plan.hc_final_collapse != "learned"
+        or float(plan.routed_scaling_factor) == 1.0
+    ):
+        return False
+    fuse_opt = declared_field(runtime.metadata, "fuse_muls_add")
+    return not (fuse_opt.present and fuse_opt.value is False)
 
 
 def _join_routed_and_shared(
@@ -2059,6 +2140,41 @@ def _join_routed_and_shared(
             runtime=runtime, reduce_output=not reduce_after_join and sequence_plan is None,
         )
         shared = shared_prefix + shared
+        down = shared[-1]
+        if plan.shared_expert_gate:
+            from mindie_agent.sim.catalog.quant import projection_quant
+
+            act_bytes = dtype_bytes(model.activation_dtype)
+            gate = gemm_op(
+                op_id=prefix + ".shared_gate", deps=(shared_input,), stage=stage, layer=plan.index,
+                requests=requests, m=(rows := tokens if shared_dp else shared_tokens), n=1, k=hidden,
+                quant=projection_quant(model.quant.value, plan),
+                category="router", phase=mode, recipe="shared_gate", family="router")
+            gate_sigmoid = vector_op(
+                op_id=prefix + ".shared_gate_sigmoid", deps=(gate.op_id,),
+                stage=stage, layer=plan.index, requests=requests, elements=rows,
+                ops_per_element=_SHARED_GATE_SIGMOID_OPS_PER_ELEM, dtype=model.activation_dtype, family="sigmoid",
+                phase=mode, recipe="sigmoid", shape=Slot.of((rows, 1)),
+                read_bytes_override=Slot.of(rows * act_bytes),
+                write_bytes_override=Slot.of(rows * act_bytes),
+                execution=OpExecutionContract(lowering=OpLoweringContract(
+                    aclnn_symbol=Slot.of(SymbolName(cann_symbols.Sigmoid)),
+                    native_kinds=(SymbolName("Sigmoid"),),
+                )),
+            )
+            applied = vector_op(
+                op_id=prefix + ".shared_gate_apply", deps=(shared_last, gate_sigmoid.op_id),
+                stage=stage, layer=plan.index, requests=requests, elements=rows * hidden,
+                ops_per_element=1, dtype=model.activation_dtype, family="elementwise",
+                phase=mode, recipe="shared_gate_apply",
+                shape=Slot.of((rows, hidden)),
+                read_bytes_override=Slot.of(rows * (hidden + 1) * act_bytes),
+                write_bytes_override=Slot.of(rows * hidden * act_bytes),
+                ports=OpPortContract(input_tensor_count=Slot.of(2)),
+                execution=OpExecutionContract(moe=OpMoeContract(ffn_role=Slot.of("shared_gate"))),
+            )
+            shared.extend((gate, gate_sigmoid, applied))
+            shared_last = applied.op_id
         if sequence_plan and not shared_dp:
             scatter_deps = (shared_last,)
             shared_pad = emit_reduce_scatter_pad(
@@ -2075,7 +2191,6 @@ def _join_routed_and_shared(
                 plan=sequence_plan, op_id=prefix + ".shared.sp_scatter", deps=scatter_deps,
                 stage=stage, layer=plan.index, requests=requests, phase=mode,
                 width=hidden, dtype=model.activation_dtype)
-            down = shared[-1]
             if shared_pad is None and not mmrs_eligible(
                 tp=sequence_plan.tp, dtype=model.activation_dtype, has_bias=False,
                 k_dim=down.local_shape[-1], enable_mmrs_fusion=True,
@@ -2085,32 +2200,25 @@ def _join_routed_and_shared(
                 scattered = replace(scattered, source_boundary="kernel")
             shared.append(scattered)
             shared_last = scattered.op_id
-        if plan.shared_expert_gate:
-            from mindie_agent.sim.catalog.quant import projection_quant
-
-            gate = gemm_op(
-                op_id=prefix + ".shared_gate", deps=(deps,), stage=stage, layer=plan.index,
-                requests=requests, m=tokens, n=1, k=hidden,
-                quant=projection_quant(model.quant.value, plan),
-                category="router", phase=mode, recipe="shared_gate", family="router")
-            applied = vector_op(
-                op_id=prefix + ".shared_gate_apply", deps=(shared_last, gate.op_id),
-                stage=stage, layer=plan.index, requests=requests, elements=tokens * hidden,
-                ops_per_element=2, dtype=model.activation_dtype, family="elementwise",
-                phase=mode, recipe="shared_gate_apply")
-            shared.extend((gate, applied))
-            shared_last = applied.op_id
         if overlap_shared:
             shared = [replace(op, stream="shared_stream") for op in shared]
         ops.extend(shared)
+        use_muls_add = _uses_moe_muls_add(plan, runtime)
+        join_lowering = OpLoweringContract(
+            native_kind=Slot.of(_MOE_MULS_ADD_KERNEL), native_kinds=(_MOE_MULS_ADD_KERNEL,),
+        ) if use_muls_add else OpLoweringContract()
+        join_execution = OpExecutionContract(moe=OpMoeContract(ffn_role=Slot.of("shared_join")), lowering=join_lowering)
         join = vector_op(
             op_id=prefix + ".join", deps=(last, shared_last), stage=stage, layer=plan.index,
-            requests=requests, elements=tokens * hidden, ops_per_element=1,
-            dtype=model.activation_dtype, family="elementwise", phase=mode, recipe="expert_add",
+            requests=requests, elements=tokens * hidden,
+            ops_per_element=_MOE_MULS_ADD_OPS_PER_ELEM if use_muls_add else 1,
+            dtype=model.activation_dtype, family="elementwise", phase=mode,
+            recipe="moe_muls_add" if use_muls_add else "expert_add",
             shape=Slot.of((tokens, hidden)),
             read_bytes_override=Slot.of(2 * tokens * hidden * dtype_bytes(model.activation_dtype)),
             write_bytes_override=Slot.of(tokens * hidden * dtype_bytes(model.activation_dtype)),
             ports=OpPortContract(input_tensor_count=Slot.of(2)),
+            execution=join_execution,
         )
         ops.append(join)
         last = join.op_id
@@ -2191,10 +2299,11 @@ def alltoall(
     reduce_after_join = reduce_after_join or (caller is not None and caller.reduce_after_join)
     hidden = model.hidden_size
     parallel_dense = has_parallel_dense_moe(plan) and tokens > 0
-    router_plan = (
-        replace(plan, router_dtype=model.activation_dtype, router_output_dtype="fp32")
-        if parallel_dense else plan
-    )
+    if parallel_dense:
+        router_plan = replace(plan, router_dtype=model.activation_dtype, router_output_dtype="fp32")
+    else:
+        eff_router_in, eff_router_out = resolve_router_dtypes(plan, model)
+        router_plan = replace(plan, router_dtype=eff_router_in, router_output_dtype=eff_router_out)
     token_partition = select_token_partition(
         runtime, parallel=parallel, plan=router_plan, model=model, tokens=tokens,
         sequence_plan=sequence_plan, reduce_after_join=reduce_after_join)
@@ -2234,35 +2343,37 @@ def alltoall(
         group_tokens=group_tokens, ep_owner=ep_owner, price_owner=price_owner,
     )
     branch_ops: list[OpSpec] = []
-    dense_norm = None
-    router_input = None
+    dense_norm, router_input, orig_deps = None, None, deps
+    moe_only_sp = (
+        sequence_plan is not None and not sequence_plan.stage_entry_active
+        and token_partition is None and caller is None and tokens > 0
+    )
+    pre_router_sp = moe_only_sp and not plan.num_shared_experts and not parallel_dense and not router_plan.router_dtype
     if parallel_dense:
         residual_input = pre_ffn_residual or deps
         branch_ops, dense_output = dense(
             prefix=prefix + ".shared", plan=replace(plan, intermediate_size=plan.shared_intermediate_size),
-            deps=deps, stage=stage, requests=requests, tokens=tokens, model=model,
-            parallel=parallel, mode=mode, category="shared_expert", runtime=runtime,
+            deps=deps, stage=stage, requests=requests, tokens=tokens, model=model, parallel=parallel, mode=mode, category="shared_expert", runtime=runtime,
         )
-        norm_args: _NormInputs = {
-            "stage": stage, "layer": plan.index, "requests": requests, "tokens": tokens,
-            "width": hidden, "model": model, "mode": mode,
-        }
+        norm_args: _NormInputs = {"stage": stage, "layer": plan.index, "requests": requests, "tokens": tokens, "width": hidden, "model": model, "mode": mode}
         dense_norm = norm(name=prefix + ".post_dense_norm", deps=(dense_output,), **norm_args)
         experts_norm = norm(name=prefix + ".pre_experts_norm", deps=(residual_input,), **norm_args)
         router_norm = norm(name=prefix + ".router_norm", deps=(residual_input,), **norm_args)
         router_ops = sandwich_router_input(prefix=prefix, normalized=router_norm)
         branch_ops.extend((dense_norm, experts_norm, *router_ops))
         deps, router_input = experts_norm.op_id, router_ops[-1].op_id
+    elif pre_router_sp:
+        assert sequence_plan is not None
+        sp_shard = moe_only_sp_shard(sequence_plan, op_id=prefix + ".moe_sp_shard", dep=deps, stage=stage, layer=plan.index, requests=requests, phase=mode, width=hidden, dtype=model.activation_dtype, pad=True)
+        branch_ops.append(sp_shard)
+        deps, tokens = sp_shard.op_id, sequence_plan.tokens_local
     (ops, packing, last, tokens, weight_dtype, weight_bytes, weights_producer,
      exchange_options, exchange_factor, source_traffic, payload_tokens,
      transport_rows, transport_histogram_gather) = _pack_routed_inputs(
-        prefix=prefix, plan=router_plan, stage=stage, requests=requests,
-        model=model, parallel=parallel, mode=mode, runtime=runtime,
-        deps=deps, tokens=tokens, full_tokens=full_tokens, hidden=hidden, latent=latent,
-        transport=transport, token_partition=token_partition, sequence_plan=sequence_plan,
-        routing_realization=realized, local_rows=local_rows, partitions=partitions,
-        caller=caller, ep_owner=ep_owner,
-        tp_lane=tp_lane, router_input=router_input,
+        prefix=prefix, plan=router_plan, stage=stage, requests=requests, model=model, parallel=parallel, mode=mode, runtime=runtime,
+        deps=deps, tokens=tokens, full_tokens=full_tokens, hidden=hidden, latent=latent, transport=transport, token_partition=token_partition,
+        sequence_plan=sequence_plan, routing_realization=realized, local_rows=local_rows, partitions=partitions, caller=caller,
+        ep_owner=ep_owner, tp_lane=tp_lane, router_input=router_input, post_router_sp=(moe_only_sp and not pre_router_sp),
     )
     ops = branch_ops + ops
     mc2_mask_pad_id = None
@@ -2270,10 +2381,7 @@ def alltoall(
     if (parallel.ep > 1 and (transport is not None or exchange)
             and sequence_plan is not None and sequence_plan.mc2_active_mask_active):
         from .sharding.sequence_parallel import emit_mc2_mask_pad
-        mask_pad = emit_mc2_mask_pad(
-            plan=sequence_plan, op_id=prefix + ".mc2_mask_pad", deps=(deps,),
-            stage=stage, layer=plan.index, requests=requests, phase=mode,
-        )
+        mask_pad = emit_mc2_mask_pad(plan=sequence_plan, op_id=prefix + ".mc2_mask_pad", deps=(orig_deps,), stage=stage, layer=plan.index, requests=requests, phase=mode)
         if mask_pad is not None:
             ops.append(mask_pad)
             mc2_mask_pad_id = mask_pad.op_id
@@ -2346,10 +2454,18 @@ def alltoall(
         down_column_split=down_column_split,
         default_reorder_id=default_reorder_id,
     )
+    if moe_only_sp:
+        assert sequence_plan is not None
+        sp_gathered = moe_only_sp_gather(
+            sequence_plan, prefix=prefix, source=last, stage=stage, layer=plan.index,
+            requests=requests, phase=mode, width=hidden, dtype=model.activation_dtype, output_rows=pre_sp_tokens,
+        )
+        ops.extend(sp_gathered)
+        last, tokens = sp_gathered[-1].op_id, pre_sp_tokens
     last = _join_routed_and_shared(
         ops, last, prefix=prefix, plan=replace(plan, num_shared_experts=0) if parallel_dense else plan, stage=stage, requests=requests,
-        model=model, parallel=parallel, mode=mode, runtime=runtime,
-        deps=deps, tokens=tokens, hidden=hidden, sequence_plan=sequence_plan,
+        model=model, parallel=parallel, mode=mode, runtime=runtime, deps=orig_deps, tokens=tokens, hidden=hidden,
+        sequence_plan=(sequence_plan if (sequence_plan and sequence_plan.stage_entry_active) else None),
         overlap_shared=overlap_shared, reduce_after_join=reduce_after_join, caller=caller,
     )
     if (has_slots and runtime is not None and int(plan.num_experts) > 0
@@ -2400,6 +2516,7 @@ def alltoall(
             requests=requests, elements=full_tokens * hidden, ops_per_element=1, dtype=model.activation_dtype,
             family="add", phase=mode, recipe="expert_add", shape=Slot.of((full_tokens, hidden)),
             read_bytes_override=Slot.of(2 * full_tokens * hidden * dtype_bytes(model.activation_dtype)),
+            execution=OpExecutionContract(moe=OpMoeContract(ffn_role=Slot.of("shared_join"))),
         )
         ops.extend((expert_norm, joined))
         last = joined.op_id
@@ -2425,7 +2542,7 @@ def _absorb_redundant_mc2_unpack(ops: list[OpSpec], last: str, *, prefix: str, r
     by_id = {op.op_id: op for op in ops}
     combine = by_id.get(prefix + ".combine")
     unpack = by_id.get(prefix + ".unpack")
-    if combine is None or unpack is None or unpack.recipe != "route_unpack":
+    if combine is None or unpack is None or unpack.execution.moe.ffn_role != Slot.of("route_unpack"):
         return ops, last
     entries = runtime.metadata if runtime is not None else ()
     comm_mode = str(declared_field(entries, "moe_comm_mode").value_or("") or "").strip().lower()
@@ -2555,7 +2672,7 @@ def reorder_overlapped_shared(ops: list[OpSpec], *, staged_prefix: str = "") -> 
         return ops
     dispatch_index = next(
         (index for index, op in enumerate(routed)
-         if op.recipe == "expert_dispatch" or op.family == "alltoall"),
+         if op.execution.moe.ffn_role == Slot.of("expert_dispatch") or op.family == "alltoall"),
         len(routed),
     )
     insert_index = max(last_producer + 1, min(dispatch_index, first_consumer))
@@ -2700,13 +2817,14 @@ def chunked_mc2(*, prefix: str, tokens: int, global_tokens: int | None = None,
                               global_tokens=global_local, caller=caller, **chunk_kwargs)
         phase = "prepare"
         for op in part:
-            if op.recipe == "expert_dispatch":
+            role = op.execution.moe.ffn_role.text_or("")
+            if role == "expert_dispatch":
                 phase = "dispatch"
             elif op.family == "grouped_gemm":
                 phase = "experts"
-            elif op.recipe == "expert_combine":
+            elif role == "expert_combine":
                 phase = "combine"
-            elif op.recipe == "route_unpack":
+            elif role == "route_unpack":
                 phase = "finish"
             target_stream = (op.stream if op.stream == "shared_stream"
                              else f"mc2:{phase}")

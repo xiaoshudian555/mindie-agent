@@ -14,7 +14,7 @@
   ``tp_mc2`` while preserving the live ``contract()`` / ``native_peer_bytes()`` ->
   ``dispatch_plan()`` / ``combine_plan()`` chain and public exports.
 [Invariants] Bound row geometry, directional wire exchanges, and work conservation
-  to the declared rank domain; zero ``op.declared_work`` reads.
+  to the declared rank domain; zero pre-baked cost-scalar reads.
 [Timeouts & Locks] Bounded in-memory calculations with no locks.
 [Side-Effect Policy] Return immutable scheduling, protocol, and feasibility records.
 """

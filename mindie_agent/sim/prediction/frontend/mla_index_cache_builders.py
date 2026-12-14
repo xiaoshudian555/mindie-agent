@@ -46,6 +46,7 @@ from mindie_agent.sim.prediction.frontend.mla_epilog_builders import (
     MXFP4_INDEXER_NATIVE_KIND,
     NATIVE_KEYPOOL_IMPLEMENTATION,
     _resolve_arch,
+    native_fusion_active,
     raw_eager_requested,
 )
 from mindie_agent.sim.prediction.frontend.mla_index_operand_builders import (
@@ -68,6 +69,7 @@ from mindie_agent.sim.prediction.frontend.mla_view_geometry import owned_complet
 from mindie_agent.sim.prediction.frontend.mla_window_dispatch import (
     uses_v41_partial_rotary,
 )
+from mindie_agent.sim.prediction.frontend.rotary_builders import text_rotary
 from mindie_agent.sim.prediction.frontend.software_bindings import Selection, select
 from mindie_agent.sim.prediction.projections import emit_affine_view
 from mindie_agent.sim.prediction.values.rewrite import set_input_ports
@@ -309,6 +311,8 @@ def _emit_index_cache_store(
             )
     else:
         index_store_rows = index_rows
+    if quant_rows > 0 and index_store_rows <= 0:
+        index_store_rows = quant_rows
     store_phase = b.placement["phase"]
     total_row_b = index_row_bytes(model, plan.index_dim, plan=Slot.of(plan), phase=store_phase or "")
     arch = _resolve_arch(runtime, machine)
@@ -415,12 +419,17 @@ def _produce_index_cache(
         normalized: str
         if plan.compress_ratio > 1 and plan.index_input == "hidden":
             from mindie_agent.sim.prediction.frontend.mla_compression_builders import compressor
+            arch = _resolve_arch(runtime, machine)
             normalized = compressor(
                 b, name="index_compress", source=deps, tokens=valid, padded_tokens=q,
                 valid_rows=index_rows, width=plan.index_dim, plan=plan, model=model,
-                fused=fused_compressor, arch=_resolve_arch(runtime, machine),
+                fused=fused_compressor, arch=arch,
                 tokens_by_view=[v.q_len for v in views], shipping_available=shipping_available)
             quant_rows = index_rows
+            if (not quant_rows and valid > 0 and native_indexer
+                    and plan.compressor_kind == "weighted_pool" and arch == "A3"
+                    and not cache_format(model, "window", plan=Slot.of(plan), phase=b.placement["phase"]).group_size):
+                quant_rows, index_rows, index_rows_by_view = 1, 1, [1]
         else:
             if c2_token_aligned:
                 # Upstream ``deepseek_v41/indexer.py:85`` creates ``wk`` as unquantized BF16 nn.Linear.
@@ -527,11 +536,14 @@ def _produce_index_cache(
                         read_bytes_override=Slot.of(producer_rows * (
                             index_rope * act_b + index_rope * CANDIDATE_BYTES)),
                         write_bytes_override=Slot.of(producer_rows * index_rope * act_b))
+                    if native_fusion_active(runtime, machine):
+                        b.ops[-1] = text_rotary(b.ops[-1], index_rope, fused=False)
             quant_rows = producer_rows
         if quant_rows:
             normalized = _represent_index(
                 b, "index_key", normalized, quant_rows, plan.index_dim,
-                quant=quant, model=model, rotate_basis=_indexer_rotates_basis(plan, model))
+                quant=quant, model=model,
+                rotate_basis=_indexer_rotates_basis(plan, model) and plan.compressor_kind != "weighted_pool")
         index_store = _emit_index_cache_store(
             b, plan, views, model, quant, normalized,
             ratio=ratio, index_rows=index_rows, index_rows_by_view=index_rows_by_view,

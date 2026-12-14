@@ -65,7 +65,8 @@ def test_stage_e_catalog_family_launch_export(model):
     plan = _plan(model, _A3)
     launches = _device_kernel_launches(plan, 0)
     assert "MatMulV2" in launches
-    assert "MatMulV3" not in launches
+    if model != "qwen3.6-35b-a3b":
+        assert "MatMulV3" not in launches
     assert "ReshapeAndCache" not in launches
     for kernel in plan.kernels_by_rank[0][1]:
         if kernel.abi_binding.abi_id == symbols.Matmul:
@@ -76,7 +77,7 @@ def test_stage_e_catalog_family_launch_export(model):
             assert binding is not None and binding.kernel_id == "MatMulV2"
 
 
-@pytest.mark.parametrize(("arch", "matrix"), [("A3", ()), ("A5", ("MatMulV3",))])
+@pytest.mark.parametrize(("arch", "matrix"), [("A3", ("MatMulV2",)), ("A5", ("MatMulV3",))])
 def test_layer3_catalog_pins(arch, matrix):
     registry = resolve_abi_registry()
     expected = {

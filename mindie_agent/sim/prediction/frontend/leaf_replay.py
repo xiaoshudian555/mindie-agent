@@ -25,7 +25,6 @@ from mindie_agent.sim.hub.lowering import (
     _communication_group,
     _compile_rank,
     _kernel_spec,
-    _matrix_precision,
     _rank_inputs,
     logical_nodes,
     validate_standalone_leaf_family,
@@ -39,7 +38,6 @@ from mindie_agent.sim.ir.bindings import (
     parse_dtype_code,
 )
 from mindie_agent.sim.ir.hub_contracts import StackBindingPolicy
-from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
 from mindie_agent.sim.ir.leaf_specs import (
     LeafKernelSpec,
     MoeRoutingKernelSpec,
@@ -347,17 +345,9 @@ class LeafReplayPrograms:
         rank = geometry.rank if geometry.rank is not None else self.case.machine.dies[0].rank
         comm_group = (_communication_group(self.topology, geometry.replica, op, self.hw, owner_rank=rank)
                       if op.family == "mc2_protocol" or op.recipe == "megamoe_arch35" else EMPTY_SLOT)
-        matrix_work = tuple((item.dtype.value, item.flops) for item in op.matrix_flops_typed) or op.matrix_flops
-        fixpipe = op.quant.fixpipe_bytes.value_or(0.0)
         return leaf_occurrence(PhysicalKernelOp(
             (geometry.replica, op.stage, rank, op.op_id), (op.op_id,), parse_kernel_family(op.family), abi,
             (), (), spec, 0, comm_group, 0, "eager", (), (),
-            declared_work=ResourceWorkTerms(
-                aic_flops=tuple((_matrix_precision(dtype), work) for dtype, work in matrix_work if work),
-                aiv_ops=op.vector_ops, hbm_read_bytes=op.mte2_bytes,
-                mte3_bytes=op.mte3_bytes, fixpipe_bytes=fixpipe,
-                hbm_write_bytes=op.mte3_bytes + fixpipe, hccl_bytes=op.link_bytes,
-            ),
         ), self.registry)
 
     def prepare(self, op: OpSpec, geometry: Geometry, /) -> tuple[OpSpec, Recipe]:

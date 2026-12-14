@@ -20,12 +20,14 @@
     types in ``sim/ir/`` and ``sim/schema/tensors.py``.
   * ``AG023``: Cap hand-emitted ``Slice`` / ``ViewCopy`` / ``InplaceCopy`` /
     ``TensorMove`` ops under ``sim/prediction/frontend/``.
-  * ``AG024``: Cap ``OpSpec`` / ``declared_work`` cost-scalar reads in
-    ``sim/hub/lowering.py`` and ``sim/prediction/operators/`` while excluding
-    legitimate ``ResourceWorkTerms`` accesses.
-  * ``AG025``: Cap legacy hand-filled parallel shape fields (keyword, positional
-    ``OpSpec`` args 6..9, and attribute writes) and direct ``OpSpec(...)``
-    construction under ``sim/prediction/frontend/``.
+  * ``AG024``: Ban ``OpSpec`` / ``declared_work`` cost-scalar reads across all
+    of ``sim/hub/`` and ``sim/prediction/operators/`` (excluding legitimate
+    ``ResourceWorkTerms`` accesses), and ban legacy ``OpSpec`` parallel/flat
+    shape reads across ``sim/prediction/operators/`` and non-lowering
+    ``sim/hub/``.
+  * ``AG025``: Permanently lock legacy hand-filled parallel shape fields and
+    direct ``OpSpec(...)`` construction under ``sim/prediction/frontend/`` to
+    ``(0, 0)``.
 
 [Invariants]
   * Baselines decrease monotonically toward zero; unlisted files have an
@@ -68,10 +70,11 @@ EXIT_OK: Final[int] = 0
 EXIT_VIOLATIONS: Final[int] = 1
 
 _SIM_IR_DIR: Final[str] = "mindie_agent/sim/ir"
+_SIM_HUB_DIR: Final[str] = "mindie_agent/sim/hub"
 _SIM_OPERATORS_DIR: Final[str] = "mindie_agent/sim/prediction/operators"
 _SIM_FRONTEND_DIR: Final[str] = "mindie_agent/sim/prediction/frontend"
 _SCHEMA_TENSORS_REL: Final[str] = "mindie_agent/sim/schema/tensors.py"
-_HUB_LOWERING_REL: Final[str] = "mindie_agent/sim/hub/lowering.py"
+_HUB_LOWERING_PREFIX: Final[str] = "mindie_agent/sim/hub/lowering/"
 
 _AG021_ALLOWED_BASES: Final[frozenset[str]] = frozenset({
     "ValidatedDomainId", "Protocol", "Enum", "StrEnum", "IntEnum", "Generic", "TypedDict",
@@ -98,6 +101,13 @@ _AG023_SYMBOL_MODULES: Final[frozenset[str]] = frozenset({"cann_symbols", "symbo
 _AG024_OPSPEC_SCALARS: Final[frozenset[str]] = frozenset({
     "flops", "hbm_bytes", "mte2_bytes", "mte3_bytes", "vector_ops",
 })
+_AG024_OPSPEC_PARALLEL_SHAPES: Final[frozenset[str]] = frozenset({
+    "semantic_shape", "local_shape", "padded_shape", "launch_shape",
+})
+_AG024_OPSPEC_FLAT_SHAPES: Final[frozenset[str]] = frozenset({
+    "batch_size", "seq_len", "rows", "cols", "k_dim", "hidden_size",
+    "heads", "kv_heads", "head_dim",
+})
 _AG024_DECLARED_WORK_ATTRS: Final[frozenset[str]] = frozenset({
     "aic_flops", "aiv_ops", "aiv_ops_by_dtype", "total_aiv_ops", "hbm_read_bytes",
     "hbm_write_bytes", "mte1_bytes", "mte2_bytes", "mte2_aiv_bytes", "mte2_aic_bytes",
@@ -106,6 +116,8 @@ _AG024_DECLARED_WORK_ATTRS: Final[frozenset[str]] = frozenset({
 _AG024_OPSPEC_RECEIVERS: Final[frozenset[str]] = frozenset({
     "op", "source", "spec_op", "left", "right", "dense", "node", "declared",
     "prev", "next_op", "entry", "call_op", "fusion_op", "tail", "member",
+    "mix", "post", "combine", "norm", "up", "down", "candidate", "allreduce",
+    "logical_op", "raw_op", "src_op",
 })
 _AG025_PARALLEL_SHAPE_FIELDS: Final[frozenset[str]] = frozenset({
     "semantic_shape", "local_shape", "padded_shape", "launch_shape",
@@ -119,11 +131,7 @@ _AG025_OPSPEC_POSITIONAL_SHAPES: Final[tuple[tuple[int, str], ...]] = (
 )
 
 
-def _prefixed_counts(prefix: str, pairs: Sequence[tuple[str, int]]) -> dict[str, int]:
-    return {f"{prefix}/{rel}": count for rel, count in pairs}
-
-
-# Calibrated downward-only ratchet ceilings (AG021-INH, AG022, and AG023 locked to 0 globally).
+# Permanently locked zero ceilings across all five ratchet rules (AG021-INH, AG022..AG025).
 AG021_MAX_TOTAL: Final[int] = 0
 AG021_MAX_BY_FILE: Final[Mapping[str, int]] = MappingProxyType({})
 
@@ -133,43 +141,13 @@ AG022_MAX_BY_FILE: Final[Mapping[str, int]] = MappingProxyType({})
 AG023_MAX_TOTAL: Final[int] = 0
 AG023_MAX_BY_FILE: Final[Mapping[str, int]] = MappingProxyType({})
 
-AG024_MAX_TOTAL: Final[int] = 59
-AG024_MAX_BY_FILE: Final[Mapping[str, int]] = MappingProxyType({
-    _HUB_LOWERING_REL: 41,
-    **_prefixed_counts(_SIM_OPERATORS_DIR, (
-        ("attention/leaf.py", 6), ("linear_attention/leaf.py", 2), ("mla/leaf.py", 2),
-        ("recurrent/leaf.py", 6), ("sparse_indexer/leaf.py", 2),
-    )),
-})
+AG024_MAX_TOTAL: Final[int] = 0
+AG024_MAX_BY_FILE: Final[Mapping[str, int]] = MappingProxyType({})
 
-AG025_MAX_PARALLEL_SHAPE_TOTAL: Final[int] = 228
-AG025_MAX_OPSPEC_CALLS_TOTAL: Final[int] = 33
-#: Per-file ``(parallel_shape_field_fills, direct_opspec_calls)`` ratchet caps.
-AG025_MAX_BY_FILE: Final[Mapping[str, tuple[int, int]]] = MappingProxyType({
-    f"{_SIM_FRONTEND_DIR}/{rel}": (shapes, ops)
-    for rel, shapes, ops in (
-        ("attnres_builders.py", 4, 1), ("body_spec.py", 1, 0),
-        ("context_parallel_attention.py", 9, 1), ("context_parallel_geometry.py", 9, 1),
-        ("context_parallel_ops.py", 18, 4), ("diffusion_builders.py", 9, 2),
-        ("draft_builders.py", 4, 1), ("expert_overlap.py", 4, 0),
-        ("fia_call_builders.py", 4, 1), ("gdn_call_builders.py", 14, 3),
-        ("gdn_linear_builders.py", 4, 0), ("gqa_attention_batches.py", 4, 0),
-        ("gqa_indexer_scores.py", 19, 4), ("gqa_request_geometry.py", 4, 1),
-        ("gqa_sparse_attention.py", 4, 1), ("group_list_builders.py", 4, 1),
-        ("grouped_call_builders.py", 5, 1), ("indexed_mla_builders.py", 4, 0),
-        ("indexer_call_contracts.py", 4, 1), ("iteration.py", 16, 4),
-        ("local_expert_reduce.py", 5, 0), ("matrix_replay.py", 2, 0),
-        ("matrix_wrapper_builders.py", 4, 1), ("mc2_fullmesh_calls.py", 4, 0),
-        ("mc2_unfused_builders.py", 5, 0), ("mc2_v2_calls.py", 4, 0),
-        ("mla_batch_builders.py", 8, 0), ("mla_epilog_builders.py", 5, 0),
-        ("mla_request_builders.py", 1, 0), ("moe_builders.py", 4, 1),
-        ("moe_caller_plan.py", 2, 0), ("moe_ffn_rewrite.py", 1, 0),
-        ("moe_fusion.py", 4, 1), ("moe_router_builders.py", 3, 0),
-        ("moe_transport_builders.py", 10, 0), ("mqsmla_builders.py", 4, 0),
-        ("paged_mla_builders.py", 2, 0), ("sparse_builders.py", 4, 1),
-        ("sparse_mla_builders.py", 12, 2),
-    )
-})
+AG025_MAX_PARALLEL_SHAPE_TOTAL: Final[int] = 0
+AG025_MAX_OPSPEC_CALLS_TOTAL: Final[int] = 0
+#: Per-file ``(parallel_shape_field_fills, direct_opspec_calls)`` ratchet caps (locked to empty).
+AG025_MAX_BY_FILE: Final[Mapping[str, tuple[int, int]]] = MappingProxyType({})
 
 _EMPTY_COUNTS: Final[Mapping[str, int]] = MappingProxyType({})
 _EMPTY_PAIRS: Final[Mapping[str, tuple[int, int]]] = MappingProxyType({})
@@ -562,10 +540,15 @@ def _named_expr_dw_aliases(expr: ast.expr, aliases: frozenset[str]) -> set[str]:
 
 
 def _scan_ag024_node(
-    node: ast.AST, aliases: frozenset[str], rel: PurePosixPath, hits: list[_Finding]
+    node: ast.AST,
+    aliases: frozenset[str],
+    rel: PurePosixPath,
+    hits: list[_Finding],
+    *,
+    check_shapes: bool,
 ) -> None:
     if isinstance(node, ast.Attribute):
-        _scan_ag024_node(node.value, aliases, rel, hits)
+        _scan_ag024_node(node.value, aliases, rel, hits, check_shapes=check_shapes)
         if not isinstance(node.ctx, ast.Load):
             return
         if isinstance(node.value, ast.Attribute) and node.value.attr == "declared_work":
@@ -580,42 +563,55 @@ def _scan_ag024_node(
             and isinstance(node.value, ast.Name) and node.value.id in _AG024_OPSPEC_RECEIVERS
         ):
             hits.append(_Finding(rel, node.lineno, f"{ast.unparse(node)} (OpSpec scalar)"))
+        elif check_shapes and node.attr in _AG024_OPSPEC_PARALLEL_SHAPES:
+            hits.append(_Finding(rel, node.lineno, f"{ast.unparse(node)} (OpSpec parallel shape)"))
+        elif (
+            check_shapes
+            and node.attr in _AG024_OPSPEC_FLAT_SHAPES
+            and isinstance(node.value, ast.Name) and node.value.id in _AG024_OPSPEC_RECEIVERS
+        ):
+            hits.append(_Finding(rel, node.lineno, f"{ast.unparse(node)} (OpSpec shape scalar)"))
         return
     if isinstance(node, ast.BoolOp):
         running = aliases
         for value in node.values:
-            _scan_ag024_node(value, running, rel, hits)
+            _scan_ag024_node(value, running, rel, hits, check_shapes=check_shapes)
             running = running | _named_expr_dw_aliases(value, running)
         return
     if isinstance(node, ast.Lambda):
         for expr in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
-            _scan_ag024_node(expr, aliases, rel, hits)
+            _scan_ag024_node(expr, aliases, rel, hits, check_shapes=check_shapes)
         params = {a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)}
         if node.args.vararg is not None:
             params.add(node.args.vararg.arg)
         if node.args.kwarg is not None:
             params.add(node.args.kwarg.arg)
-        _scan_ag024_node(node.body, aliases - params, rel, hits)
+        _scan_ag024_node(node.body, aliases - params, rel, hits, check_shapes=check_shapes)
         return
     if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
         comp_aliases = aliases
         for gen in node.generators:
-            _scan_ag024_node(gen.iter, comp_aliases, rel, hits)
+            _scan_ag024_node(gen.iter, comp_aliases, rel, hits, check_shapes=check_shapes)
             comp_aliases = comp_aliases - _target_names(gen.target)
             for if_expr in gen.ifs:
-                _scan_ag024_node(if_expr, comp_aliases, rel, hits)
+                _scan_ag024_node(if_expr, comp_aliases, rel, hits, check_shapes=check_shapes)
         if isinstance(node, ast.DictComp):
-            _scan_ag024_node(node.key, comp_aliases, rel, hits)
-            _scan_ag024_node(node.value, comp_aliases, rel, hits)
+            _scan_ag024_node(node.key, comp_aliases, rel, hits, check_shapes=check_shapes)
+            _scan_ag024_node(node.value, comp_aliases, rel, hits, check_shapes=check_shapes)
         else:
-            _scan_ag024_node(node.elt, comp_aliases, rel, hits)
+            _scan_ag024_node(node.elt, comp_aliases, rel, hits, check_shapes=check_shapes)
         return
     for child in ast.iter_child_nodes(node):
-        _scan_ag024_node(child, aliases, rel, hits)
+        _scan_ag024_node(child, aliases, rel, hits, check_shapes=check_shapes)
 
 
 def _scan_ag024_stmts(
-    stmts: Sequence[ast.stmt], aliases: set[str], rel: PurePosixPath, hits: list[_Finding]
+    stmts: Sequence[ast.stmt],
+    aliases: set[str],
+    rel: PurePosixPath,
+    hits: list[_Finding],
+    *,
+    check_shapes: bool,
 ) -> None:
     for stmt in stmts:
         frozen = frozenset(aliases)
@@ -624,15 +620,15 @@ def _scan_ag024_stmts(
                 *stmt.decorator_list, *stmt.args.defaults,
                 *(d for d in stmt.args.kw_defaults if d is not None),
             ):
-                _scan_ag024_node(expr, frozen, rel, hits)
-            _scan_ag024_stmts(stmt.body, set(), rel, hits)
+                _scan_ag024_node(expr, frozen, rel, hits, check_shapes=check_shapes)
+            _scan_ag024_stmts(stmt.body, set(), rel, hits, check_shapes=check_shapes)
         elif isinstance(stmt, ast.ClassDef):
             for dec in stmt.decorator_list:
-                _scan_ag024_node(dec, frozen, rel, hits)
-            _scan_ag024_stmts(stmt.body, set(), rel, hits)
+                _scan_ag024_node(dec, frozen, rel, hits, check_shapes=check_shapes)
+            _scan_ag024_stmts(stmt.body, set(), rel, hits, check_shapes=check_shapes)
         elif isinstance(stmt, ast.Assign):
             walrus_dw = _named_expr_dw_aliases(stmt.value, frozen)
-            _scan_ag024_node(stmt.value, frozen | walrus_dw, rel, hits)
+            _scan_ag024_node(stmt.value, frozen | walrus_dw, rel, hits, check_shapes=check_shapes)
             aliases.update(walrus_dw)
             is_dw = _is_declared_work_expr(stmt.value, frozenset(aliases))
             for target in stmt.targets:
@@ -643,7 +639,7 @@ def _scan_ag024_stmts(
         elif isinstance(stmt, ast.AnnAssign):
             if stmt.value is not None:
                 walrus_dw = _named_expr_dw_aliases(stmt.value, frozen)
-                _scan_ag024_node(stmt.value, frozen | walrus_dw, rel, hits)
+                _scan_ag024_node(stmt.value, frozen | walrus_dw, rel, hits, check_shapes=check_shapes)
                 aliases.update(walrus_dw)
             if isinstance(stmt.target, ast.Name):
                 if _is_declared_work_expr(stmt.value, frozenset(aliases)):
@@ -655,62 +651,65 @@ def _scan_ag024_stmts(
                 aliases.difference_update(_target_names(target))
         elif isinstance(stmt, (ast.If, ast.While)):
             test_dw = _named_expr_dw_aliases(stmt.test, frozen)
-            _scan_ag024_node(stmt.test, frozen | test_dw, rel, hits)
+            _scan_ag024_node(stmt.test, frozen | test_dw, rel, hits, check_shapes=check_shapes)
             body_aliases = set(aliases) | test_dw
             else_aliases = set(aliases) | test_dw
-            _scan_ag024_stmts(stmt.body, body_aliases, rel, hits)
-            _scan_ag024_stmts(stmt.orelse, else_aliases, rel, hits)
+            _scan_ag024_stmts(stmt.body, body_aliases, rel, hits, check_shapes=check_shapes)
+            _scan_ag024_stmts(stmt.orelse, else_aliases, rel, hits, check_shapes=check_shapes)
             aliases.update(body_aliases | else_aliases)
         elif isinstance(stmt, (ast.For, ast.AsyncFor)):
-            _scan_ag024_node(stmt.iter, frozen, rel, hits)
+            _scan_ag024_node(stmt.iter, frozen, rel, hits, check_shapes=check_shapes)
             body_aliases = set(aliases) - _target_names(stmt.target)
             else_aliases = set(aliases)
-            _scan_ag024_stmts(stmt.body, body_aliases, rel, hits)
-            _scan_ag024_stmts(stmt.orelse, else_aliases, rel, hits)
+            _scan_ag024_stmts(stmt.body, body_aliases, rel, hits, check_shapes=check_shapes)
+            _scan_ag024_stmts(stmt.orelse, else_aliases, rel, hits, check_shapes=check_shapes)
             aliases.update(body_aliases | else_aliases)
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
             body_aliases = set(aliases)
             for item in stmt.items:
-                _scan_ag024_node(item.context_expr, frozen, rel, hits)
+                _scan_ag024_node(item.context_expr, frozen, rel, hits, check_shapes=check_shapes)
                 if item.optional_vars is not None:
                     body_aliases.difference_update(_target_names(item.optional_vars))
-            _scan_ag024_stmts(stmt.body, body_aliases, rel, hits)
+            _scan_ag024_stmts(stmt.body, body_aliases, rel, hits, check_shapes=check_shapes)
             aliases.update(body_aliases)
         elif isinstance(stmt, (ast.Try, ast.TryStar)):
             body_aliases = set(aliases)
-            _scan_ag024_stmts(stmt.body, body_aliases, rel, hits)
+            _scan_ag024_stmts(stmt.body, body_aliases, rel, hits, check_shapes=check_shapes)
             post = set(body_aliases)
             for handler in stmt.handlers:
                 h_aliases = set(aliases)
                 if handler.name is not None:
                     h_aliases.discard(handler.name)
-                _scan_ag024_stmts(handler.body, h_aliases, rel, hits)
+                _scan_ag024_stmts(handler.body, h_aliases, rel, hits, check_shapes=check_shapes)
                 post.update(h_aliases)
             else_aliases = set(body_aliases)
-            _scan_ag024_stmts(stmt.orelse, else_aliases, rel, hits)
+            _scan_ag024_stmts(stmt.orelse, else_aliases, rel, hits, check_shapes=check_shapes)
             post.update(else_aliases)
             final_aliases = set(post)
-            _scan_ag024_stmts(stmt.finalbody, final_aliases, rel, hits)
+            _scan_ag024_stmts(stmt.finalbody, final_aliases, rel, hits, check_shapes=check_shapes)
             aliases.update(final_aliases)
         elif isinstance(stmt, ast.Match):
-            _scan_ag024_node(stmt.subject, frozen, rel, hits)
+            _scan_ag024_node(stmt.subject, frozen, rel, hits, check_shapes=check_shapes)
             post = set(aliases)
             for case in stmt.cases:
                 if case.guard is not None:
-                    _scan_ag024_node(case.guard, frozen, rel, hits)
+                    _scan_ag024_node(case.guard, frozen, rel, hits, check_shapes=check_shapes)
                 case_aliases = set(aliases)
-                _scan_ag024_stmts(case.body, case_aliases, rel, hits)
+                _scan_ag024_stmts(case.body, case_aliases, rel, hits, check_shapes=check_shapes)
                 post.update(case_aliases)
             aliases.update(post)
         else:
             for child in ast.iter_child_nodes(stmt):
-                _scan_ag024_node(child, frozen, rel, hits)
+                _scan_ag024_node(child, frozen, rel, hits, check_shapes=check_shapes)
 
 
 def _scan_ag024(src_root: Path) -> list[_Finding]:
     findings: list[_Finding] = []
-    for rel, tree in _parse_files(src_root, _rglob_py(src_root, (_SIM_OPERATORS_DIR,), (_HUB_LOWERING_REL,))):
-        _scan_ag024_stmts(tree.body, set(), rel, findings)
+    for rel, tree in _parse_files(src_root, _rglob_py(src_root, (_SIM_HUB_DIR, _SIM_OPERATORS_DIR))):
+        _scan_ag024_stmts(
+            tree.body, set(), rel, findings,
+            check_shapes=not rel.as_posix().startswith(_HUB_LOWERING_PREFIX),
+        )
     return findings
 
 
@@ -801,7 +800,7 @@ def check_ratchet_gates(
         (RULE_AG021, _scan_ag021, cfg.ag021_max_by_file, cfg.ag021_max_total, "concrete entity subclass"),
         (RULE_AG022, _scan_ag022, cfg.ag022_max_by_file, cfg.ag022_max_total, "bare str precision/enum dataclass field"),
         (RULE_AG023, _scan_ag023, cfg.ag023_max_by_file, cfg.ag023_max_total, "hand-emitted Slice/ViewCopy/InplaceCopy/TensorMove"),
-        (RULE_AG024, _scan_ag024, cfg.ag024_max_by_file, cfg.ag024_max_total, "OpSpec/declared_work cost-scalar read"),
+        (RULE_AG024, _scan_ag024, cfg.ag024_max_by_file, cfg.ag024_max_total, "OpSpec/declared_work legacy cost or shape read"),
     )
     for rule_id, scanner, by_file, total_cap, label in scalar_specs:
         if rule_id in active:

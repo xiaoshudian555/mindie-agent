@@ -13,7 +13,7 @@
 [Role] Model A5 480B+32B=512B split-block framing, symmetric STATUS_SPACE count
   and CumSum soft-sync, active AIV core partitioning on (aiv, mte2_aiv, mte3),
   and directional fabric exchange routed through ``fabric_physics.py``.
-[Invariants] Strictly directional tx/rx FabricPortKeys; zero declared_work reads;
+[Invariants] Strictly directional tx/rx FabricPortKeys; zero legacy cost-scalar reads;
   zero double-scaling of PipeCapTerm against placed AIV cores.
 [Timeouts & Locks] Pure in-memory calculations; no locks or I/O.
 [Side-Effect Policy] Returns immutable stage lists, sync edges, and layouts.

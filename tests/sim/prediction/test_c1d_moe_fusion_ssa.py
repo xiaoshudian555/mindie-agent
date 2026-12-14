@@ -206,7 +206,7 @@ def test_routed_expert_work_and_grouped_swiglu_candidate_preserve_capacity_and_p
         routing_metadata=(), balanced=False, routing_valid_tokens=4, matrix_capacity_rows=64,
     )
     matrix = routed.execution.matrix.value
-    assert routed.padded_shape == (64, 128, 64)
+    assert routed.padded_shape == (16, 128, 64)
     assert matrix.matrix_capacity_rows.value == 64
     assert matrix.matrix_input_capacity_shape.value == (64, 64)
     assert matrix.matrix_output_capacity_shape.value == (64, 128)
@@ -439,3 +439,201 @@ def test_live_glm53_and_kimi_k31_compile_and_conserve_work(
     work_check = plan.verify_work_conservation()
     assert work_check.present and work_check.value.is_clean
     assert spine.evaluate(plan).summary.step_span_ns > 0
+
+
+def test_native_logical_moe_rewrites_and_subgraph_conservation() -> None:
+    from mindie_agent.sim.ir.domain_types import SymbolName
+    from mindie_agent.sim.ir.graph_rewriter import build_def_use_index
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
+    from mindie_agent.sim.ir.op_contracts import PortBindingRecord
+    from mindie_agent.sim.ir.op_domain_contracts import LogicalMatrixGeometry, LogicalOpAttributes
+    from mindie_agent.sim.ir.op_execution_contracts import (
+        OpExecutionContract,
+        OpLoweringContract,
+        OpMoeContract,
+    )
+    from mindie_agent.sim.prediction.frontend.expert_overlap import (
+        declare_received_value_logical,
+        split_ep_alltoall_combine_overlap_logical,
+    )
+    from mindie_agent.sim.prediction.frontend.moe_ffn_rewrite import (
+        activation_quant_fusion_logical,
+        gmm_swiglu_quant_fusion_logical,
+        moe_tail_residual_fusion_logical,
+        routed_expert_work_logical,
+    )
+    from mindie_agent.sim.prediction.frontend.moe_fusion import make_op_logical
+    from mindie_agent.sim.prediction.frontend.moe_fusion_declarations import (
+        declare_gate_up_fusion_group_logical,
+    )
+    from mindie_agent.sim.prediction.fusion_regions import (
+        resolve_subgraph_groups_logical,
+        retarget_layer_node,
+    )
+
+    # 1. Native SSA make_op_logical (routed + shared megamoe)
+    routed_node = make_op_logical(
+        op_id="s0.l0.unpack", deps=("s0.l0.norm2",), stage=0, layer=1, requests=("r0",),
+        phase="decode", tokens=4, hidden=128, moe_inter=64, top_k=2, routed_rows=8.0,
+        enable_fused_mc2=FUSED_MC2_ROUTED_MODE, ep=4,
+        dispatch_link_bytes=512.0, combine_link_bytes=1024.0,
+    )
+    assert routed_node.semantic_kind == "grouped_gemm"
+    assert routed_node.logical_outputs[0].shape == (4, 128)
+    assert routed_node.sharding.comm_axis == Slot.of(AxisName("ep"))
+
+    # 2. Native SSA routed_expert_work_logical + declare_gate_up_fusion_group_logical
+    disp = LogicalOpNode(
+        op_id="s0.l0.dispatch", semantic_kind="alltoall", layer_idx=0, role="decode",
+        logical_inputs=(), logical_outputs=(TensorSpec("output", (16, 64), DTypeCode.INT8, 1024),),
+        data_deps=(), control_deps=(), quant_role="alltoall",
+        sharding=OpShardingContract(group_axis=Slot.of(AxisName("ep")), comm_group_size=Slot.of(4)),
+    )
+    gate = LogicalOpNode(
+        op_id="s0.l0.expert_up", semantic_kind="grouped_gemm", layer_idx=0, role="decode",
+        logical_inputs=(TensorSpec("output", (16, 64), DTypeCode.INT8, 1024),),
+        logical_outputs=(TensorSpec("output", (16, 128), DTypeCode.BF16, 4096),),
+        data_deps=("s0.l0.dispatch",), control_deps=(), quant_role="grouped_gemm",
+        input_producers=((0, "s0.l0.dispatch", "output"),),
+        logical_attrs=LogicalOpAttributes(matrix_geometry=Slot.of(LogicalMatrixGeometry(16, 128, 64))),
+        quant=OpQuantContract(
+            input_format=Slot.of("int8"), weight_format=Slot.of("int8"),
+            output_format=Slot.of("bf16"), activation_format=Slot.of(DTypeCode.INT8),
+            activation_scale_format=Slot.of("fp32"),
+        ),
+        execution=OpExecutionContract(
+            lowering=OpLoweringContract(program_kind=Slot.of("matmul")),
+            matrix=Slot.of(MatrixExecutionDeclaration(matrix_shape=Slot.of((16, 128, 64)))),
+        ),
+    )
+    routed_gate = routed_expert_work_logical(
+        gate, n=128, k=64, weights=4096.0, weight_kind="gate_up", local_rows=16.0,
+        active_experts=4.0, local_experts=8, local_ep_rank=0, routing_realization=None,
+        routing_metadata=(), routing_valid_tokens=4, matrix_capacity_rows=64,
+    )
+    assert routed_gate.execution.matrix.value.matrix_capacity_rows == Slot.of(64)
+    assert routed_gate.execution.moe.expert_slot_weight_kind == Slot.of("gate_up")
+
+    act = LogicalOpNode(
+        op_id="s0.l0.expert_act", semantic_kind="swiglu", layer_idx=0, role="decode",
+        logical_inputs=(TensorSpec("output", (16, 128), DTypeCode.BF16, 4096),),
+        logical_outputs=(TensorSpec("output", (16, 64), DTypeCode.BF16, 2048),),
+        data_deps=("s0.l0.expert_up",), control_deps=(), quant_role="swiglu",
+        input_producers=((0, "s0.l0.expert_up", "output"),),
+    )
+    quant_n = LogicalOpNode(
+        op_id="s0.l0.expert_down.quantize", semantic_kind="quantize", layer_idx=0, role="decode",
+        logical_inputs=(TensorSpec("output", (16, 64), DTypeCode.BF16, 2048),),
+        logical_outputs=(
+            TensorSpec("payload", (16, 64), DTypeCode.INT8, 1024),
+            TensorSpec("activation_scales", (16,), DTypeCode.FP32, 64),
+        ),
+        data_deps=("s0.l0.expert_act",), control_deps=(), quant_role="quantize",
+        input_producers=((0, "s0.l0.expert_act", "output"),),
+        ports=OpPortContract(primary_output=Slot.of(PortName("payload"))),
+        quant=OpQuantContract(
+            input_format=Slot.of("bf16"), output_format=Slot.of("int8"),
+            activation_group_size=Slot.of(64), activation_scale_format=Slot.of("fp32"),
+            activation_scale_shape=Slot.of((16,)), activation_scale_bytes=Slot.of(64.0),
+        ),
+    )
+    down = LogicalOpNode(
+        op_id="s0.l0.expert_down", semantic_kind="grouped_gemm", layer_idx=0, role="decode",
+        logical_inputs=(
+            TensorSpec("payload", (16, 64), DTypeCode.INT8, 1024),
+            TensorSpec("activation_scales", (16,), DTypeCode.FP32, 64),
+        ),
+        logical_outputs=(TensorSpec("output", (16, 128), DTypeCode.BF16, 4096),),
+        data_deps=("s0.l0.expert_down.quantize",), control_deps=(), quant_role="grouped_gemm",
+        input_producers=((0, "s0.l0.expert_down.quantize", "payload"), (1, "s0.l0.expert_down.quantize", "activation_scales")),
+        ports=OpPortContract(input_bindings=Slot.of((
+            PortBindingRecord(NodeId("s0.l0.expert_down.quantize"), PortName("payload")),
+            PortBindingRecord(NodeId("s0.l0.expert_down.quantize"), PortName("activation_scales")),
+        ))),
+        quant=OpQuantContract(
+            input_format=Slot.of("int8"), weight_format=Slot.of("int8"),
+            output_format=Slot.of("bf16"), activation_format=Slot.of(DTypeCode.INT8),
+            activation_scale_format=Slot.of("fp32"), activation_scale_bytes=Slot.of(64.0),
+        ),
+        execution=OpExecutionContract(lowering=OpLoweringContract(program_kind=Slot.of("matmul"))),
+    )
+    case = compose_case("deepseek-v3.2", "Ascend910_9362", options={"admission_mode": _PROBE, "layers": 1, "quant": "w8a8"})
+    declared, _, _ = declare_gate_up_fusion_group_logical(
+        nodes=(disp, routed_gate, act, quant_n, down), runtime=case.runtime, prefix="s0.l0",
+        activation=act, gate_nodes=(routed_gate,), gate=routed_gate, down=down,
+        local_experts=8, latent=64, expert_width=64, routing_metadata=(), model=case.model,
+    )
+    assert any(g.role == Slot.of("grouped_gate_up_activation_quant") for g, _, _ in resolve_subgraph_groups_logical(declared))
+
+    # 3. Native SSA activation_quant_fusion_logical + gmm_swiglu_quant_fusion_logical via ir.graph_rewriter
+    aq_fused = activation_quant_fusion_logical(declared, "bf16")
+    aq_by_id = {n.op_id: n for n in aq_fused}
+    assert "s0.l0.expert_act" not in aq_by_id
+    assert aq_by_id["s0.l0.expert_down.quantize"].data_deps == ("s0.l0.expert_up",)
+    assert NodeId("s0.l0.expert_down") in build_def_use_index(aq_fused)[NodeId("s0.l0.expert_down.quantize")]
+
+    gmm_fused = gmm_swiglu_quant_fusion_logical(aq_fused, "bf16")
+    gmm_by_id = {n.op_id: n for n in gmm_fused}
+    assert gmm_by_id["s0.l0.expert_up"].execution.fusion.activation_fusion_mode == Slot.of("declared_onchip_handoff")
+    assert gmm_by_id["s0.l0.expert_down.quantize"].execution.fusion.activation_fusion_mode == Slot.of("declared_onchip_handoff")
+
+    # 3b. Cross-stream MSO control edge on expert_act must NOT block activation_quant + gmm_swiglu_quant fusion
+    #     and must rewrite shared.swiglu's control edge with rewritten_from='s0.l0.expert_act'.
+    from mindie_agent.sim.ir.op_contracts import ControlEdgeRecord
+    shared_swiglu = LogicalOpNode(
+        op_id="s0.l0.shared.swiglu", semantic_kind="swiglu", layer_idx=0, role="decode",
+        logical_inputs=(TensorSpec("output", (16, 128), DTypeCode.BF16, 4096),),
+        logical_outputs=(TensorSpec("output", (16, 64), DTypeCode.BF16, 2048),),
+        data_deps=("s0.l0.dispatch",), control_deps=("s0.l0.expert_act",), quant_role="swiglu",
+        input_producers=((0, "s0.l0.dispatch", "output"),), stream="shared_expert",
+        ports=OpPortContract(control_edges=Slot.of((ControlEdgeRecord(NodeId("s0.l0.expert_act")),))),
+    )
+    mso_fused = gmm_swiglu_quant_fusion_logical((*declared, shared_swiglu), "bf16")
+    mso_by_id = {n.op_id: n for n in mso_fused}
+    assert "s0.l0.expert_act" not in mso_by_id
+    assert mso_by_id["s0.l0.expert_up"].execution.fusion.activation_fusion_mode == Slot.of("declared_onchip_handoff")
+    assert mso_by_id["s0.l0.expert_down.quantize"].execution.fusion.activation_fusion_mode == Slot.of("declared_onchip_handoff")
+    assert mso_by_id["s0.l0.expert_down.quantize"].execution.lowering.kernel == Slot.of(SymbolName("aclnnSwiGluQuant"))
+    rewired_shared = mso_by_id["s0.l0.shared.swiglu"]
+    assert rewired_shared.control_deps == ("s0.l0.expert_down.quantize",)
+    assert rewired_shared.ports.control_edges.value == (
+        ControlEdgeRecord(NodeId("s0.l0.expert_down.quantize"), rewritten_from=Slot.of(NodeId("s0.l0.expert_act"))),
+    )
+
+    # 4. Native SSA moe_tail_residual_fusion_logical
+    shared_add = LogicalOpNode(
+        op_id="s0.l0.shared_join", semantic_kind="add", layer_idx=0, role="decode",
+        logical_inputs=(TensorSpec("output", (16, 128), DTypeCode.BF16, 4096), TensorSpec("output", (16, 128), DTypeCode.BF16, 4096)),
+        logical_outputs=(TensorSpec("output", (16, 128), DTypeCode.BF16, 4096),),
+        data_deps=("s0.l0.expert_down", "s0.l0.dispatch"), control_deps=(), quant_role="add",
+        input_producers=((0, "s0.l0.expert_down", "output"), (1, "s0.l0.dispatch", "output")),
+        execution=OpExecutionContract(moe=OpMoeContract(ffn_role=Slot.of("shared_join"))),
+    )
+    tail_res = LogicalOpNode(
+        op_id="s0.l0.ffn_res", semantic_kind="elementwise", layer_idx=0, role="decode",
+        logical_inputs=(TensorSpec("output", (16, 128), DTypeCode.BF16, 4096), TensorSpec("output", (16, 128), DTypeCode.BF16, 4096)),
+        logical_outputs=(TensorSpec("output", (16, 128), DTypeCode.BF16, 4096),),
+        data_deps=("s0.l0.shared_join", "s0.l0.dispatch"), control_deps=(), quant_role="residual",
+        input_producers=((0, "s0.l0.shared_join", "output"), (1, "s0.l0.dispatch", "output")),
+        execution=OpExecutionContract(lowering=OpLoweringContract(native_kind=Slot.of(SymbolName("Add")), structure_role=Slot.of("residual"))),
+    )
+    tail_fused = moe_tail_residual_fusion_logical((disp, down, shared_add, tail_res), "bf16")
+    tail_by_id = {n.op_id: n for n in tail_fused}
+    assert "s0.l0.shared_join" not in tail_by_id and "s0.l0.ffn_res" in tail_by_id
+
+    # 5. Native SSA expert_overlap + retarget_layer_node
+    rx_node = declare_received_value_logical(
+        disp, dtype="bf16", shape=(8, 256), row_bytes=512.0, storage="moe.rx:s0.l0.dispatch",
+    )
+    parts_l, last_l = split_ep_alltoall_combine_overlap_logical(
+        rx_node, {"ep_alltoall": 1.0, "overlap": 0.5, "ep": 4.0},
+        overlap_deps=("s0.l0.expert_down",), main_deps=("s0.l0.expert_down_overlap",),
+    )
+    assert len(parts_l) == 2 and last_l == "s0.l0.dispatch"
+    assert all(p.logical_outputs[0].shape == (8, 128) for p in parts_l)
+    retargeted = retarget_layer_node(
+        down, src_pfx="s0.l0", src_layer=0, src_prev="s0.l0.dispatch",
+        dst_pfx="s0.l1", dst_layer=1, dst_prev="s0.l0.ffn_res",
+    )
+    assert retargeted.op_id == "s0.l1.expert_down" and retargeted.layer_idx == 1
+    assert retargeted.data_deps == ("s0.l1.expert_down.quantize",)

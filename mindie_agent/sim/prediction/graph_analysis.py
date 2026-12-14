@@ -41,6 +41,7 @@ from typing import (
 )
 
 from mindie_agent.sim.coverage import model_coverage
+from mindie_agent.sim.ir.bindings import is_empty_canonical_default
 from mindie_agent.sim.ir.feature_plan import CaptureSegmentKey
 from mindie_agent.sim.ir.op_contracts import OpShardingContract
 from mindie_agent.sim.ir.op_extended_contracts import (
@@ -522,11 +523,22 @@ def _scan_prefix_presence(root: _RebindValue, prefix: str, dc_fields: _RebindFie
     has_pfx: dict[int, bool] = {}
 
     def scan(item: _RebindValue) -> bool:
+        if item is EMPTY_SLOT or is_empty_canonical_default(item):
+            return False
         t = type(item)
         if t in _REBIND_ATOMIC_TYPES:
             return False
         if type(item) is str:
             return prefix in item
+        if t is Slot:
+            match item:
+                case Slot(entries=entries):
+                    if not entries:
+                        return False
+                    inner: _RebindValue = entries[0]
+                    if type(inner) is str:
+                        return prefix in inner
+                    return type(inner) not in _REBIND_ATOMIC_TYPES and scan(inner)
         oid = id(item)
         cached = has_pfx.get(oid)
         if cached is not None:

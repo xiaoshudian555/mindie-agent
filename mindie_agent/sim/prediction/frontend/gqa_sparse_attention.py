@@ -20,6 +20,7 @@ from mindie_agent.sim.catalog.context_parallel import owned_positions
 from mindie_agent.sim.catalog.ops import vector_op
 from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
 from mindie_agent.sim.ir.domain_types import SymbolName
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import ControlEdgeRecord, OpPortContract, SequenceLengthPair
 from mindie_agent.sim.ir.op_domain_contracts import (
     NativeCallDeclaration,
@@ -43,10 +44,11 @@ from mindie_agent.sim.prediction.frontend.indexer_call_geometry import (
     is_region_csa_indexer,
 )
 from mindie_agent.sim.prediction.frontend.sparse_builders import is_block_msa_indexer
+from mindie_agent.sim.prediction.lowering import is_raw_eager
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.prediction.values.rewrite import add_input_ports
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
-from mindie_agent.sim.schema.operators import OpSpec
 
 from .fia_host_policy import supports_gbsa_metadata_reuse
 
@@ -67,6 +69,7 @@ if TYPE_CHECKING:
     from mindie_agent.sim.schema.hardware import Hardware
     from mindie_agent.sim.schema.model import ModelSpec
     from mindie_agent.sim.schema.model_types import LayerPlan, QuantSpec
+    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.workload import RequestView
 
     class _QsaRequestBuilder(Protocol):
@@ -79,6 +82,18 @@ if TYPE_CHECKING:
             selection_bytes_override: float, native_kind_override: str,
             topk_override: int,
         ) -> tuple[OpSpec, float, float]: ...
+
+
+def _logical_role(phase: str) -> LogicalRole:
+    match phase:
+        case "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify":
+            return phase
+        case "draft_prefill":
+            return "draft"
+        case "denoise_step":
+            return "denoise"
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
 
 
 def _qsa_view_uses_fia(view: RequestView) -> bool:
@@ -112,6 +127,60 @@ def _sparse_gqa_native_kind(
     return ""
 
 
+def _qsa_row_store_op(
+    base: OpSpec, op_id: str, deps: tuple[str, ...], *,
+    elements: int, read_b: float, write_b: float, shape: tuple[int, ...],
+) -> OpSpec:
+    return vector_op(
+        op_id=op_id, deps=deps, stage=base.stage, layer=base.layer, requests=base.requests,
+        elements=elements, ops_per_element=0.0, dtype=base.dtype, family=base.family,
+        phase=base.phase, recipe=base.recipe, shape=Slot.of(shape),
+        read_bytes_override=Slot.of(read_b), write_bytes_override=Slot.of(write_b),
+        ports=base.ports, quant_contract=base.quant, execution=base.execution,
+    )
+
+
+def _split_qsa_row_stores(
+    ops: list[OpSpec], *, prefix: str, plan: LayerPlan, views: Sequence[RequestView],
+    kv_heads: int, head_dim: int, padded_tokens: int,
+    quant: QuantSpec | None, runtime: Software | None,
+) -> None:
+    """Split combined K/V and dual-page QSA stores into the 4 work-conserving row-store kernels."""
+    ver = str(runtime.stack_version or "").strip().lower() if runtime is not None else ""
+    if (not is_qsa_pooled_indexer(plan) or runtime is None or is_raw_eager(runtime)
+            or quant is None or not quant.kv_dtype or str(quant.kv_dtype).strip().lower() == "mxfp8"
+            or not ("v0." in ver or "nightly" in ver)):
+        return
+    elem_b = float(dtype_bytes(str(quant.kv_dtype)))
+    live = tuple(v for v in views if not v.padding)
+    rows = max(sum(int(v.physical_q_len) for v in views), int(padded_tokens), 1)
+    qsa_nk = Slot.of(SymbolName(QSA_STORE_ROWS_NATIVE_KIND))
+    cache_id, cache_k_id = f"{prefix}.cache", f"{prefix}.cache_k"
+    if not any(op.op_id == cache_k_id for op in ops):
+        c_idx = next((i for i, op in enumerate(ops) if op.op_id == cache_id), None)
+        if c_idx is not None and ops[c_idx].execution.lowering.native_kind == qsa_nk:
+            plane_elems = rows * max(1, kv_heads) * max(1, head_dim)
+            plane_b, base = float(plane_elems) * elem_b, ops[c_idx]
+            shape = (rows, max(1, kv_heads), max(1, head_dim))
+            ops[c_idx : c_idx + 1] = [
+                _qsa_row_store_op(base, cache_k_id, base.deps, elements=plane_elems, read_b=plane_b, write_b=plane_b, shape=shape),
+                _qsa_row_store_op(base, cache_id, (*base.deps, cache_k_id), elements=plane_elems, read_b=plane_b, write_b=plane_b, shape=shape),
+            ]
+    idx_id, idx_raw_id = f"{prefix}.index_store", f"{prefix}.index_store_raw"
+    if not any(op.op_id == idx_raw_id for op in ops):
+        i_idx = next((i for i, op in enumerate(ops) if op.op_id == idx_id), None)
+        if i_idx is not None and ops[i_idx].execution.lowering.native_kind == qsa_nk:
+            ratio, width = max(1, int(plan.compress_ratio or QSA_DEFAULT_COMPRESS_RATIO)), max(1, int(plan.index_dim or head_dim))
+            total_rows = max(sum(int(v.q_len) for v in live), int(padded_tokens), 1)
+            raw_rows = sum(min(max(0, int(v.q_len)), 2 * ratio) for v in live)
+            comp_rows = sum(max(0, (int(v.context) + max(0, int(v.q_len))) // ratio - int(v.context) // ratio) for v in live)
+            slot_b, raw_b, base = float(total_rows * INT64_BYTES), float(raw_rows * width) * elem_b, ops[i_idx]
+            ops[i_idx : i_idx + 1] = [
+                _qsa_row_store_op(base, idx_raw_id, base.deps, elements=raw_rows * width, read_b=raw_b + slot_b, write_b=raw_b, shape=(max(1, raw_rows), 1, width)),
+                _qsa_row_store_op(base, idx_id, (*base.deps, idx_raw_id), elements=total_rows * width, read_b=float(total_rows * width) * elem_b + slot_b, write_b=float(comp_rows * width) * elem_b, shape=(max(total_rows, comp_rows), 1, width)),
+            ]
+
+
 def _emit_gbsa_metadata_if_needed(
     ops: list[OpSpec], *, prefix: str, stage: int, plan: LayerPlan,
     requests: tuple[str, ...], mode: str, views: Sequence[RequestView],
@@ -132,6 +201,10 @@ def _emit_gbsa_metadata_if_needed(
     block_msa = is_block_msa_indexer(plan)
     region_csa = is_region_csa_indexer(plan)
     if qsa:
+        _split_qsa_row_stores(
+            ops, prefix=prefix, plan=plan, views=views, kv_heads=kv_heads,
+            head_dim=head_dim, padded_tokens=padded_tokens, quant=quant, runtime=runtime,
+        )
         non_pad_all = tuple(v for v in views if not v.padding)
         gbsa_non_pad = tuple(v for v in non_pad_all if not _qsa_view_uses_fia(v))
         if not gbsa_non_pad:
@@ -151,6 +224,16 @@ def _emit_gbsa_metadata_if_needed(
         and len(q_lens) <= 1
         and all(v.phase == "decode" for v in non_pad)
     )
+    if (
+        qsa
+        and not is_raw_eager(runtime)
+        and mode in {"decode", "draft_decode", "verify"}
+        and bool(non_pad)
+        and len(q_lens) <= 1
+        and all(v.phase in {"decode", "draft_decode", "verify"} for v in non_pad)
+    ):
+        # Upstream Qwen4ExpPreparedInputAdapter._prepare_gbsa populates persistent metadata before graph replay.
+        return None
     batch = max(1, len(meta_views))
     phys_q = max(sum(int(v.physical_q_len) for v in meta_views), int(eff_padded))
     max_q = max((int(v.q_len) for v in non_pad), default=1)
@@ -205,28 +288,28 @@ def _emit_gbsa_metadata_if_needed(
                            shape=Slot.of(count_shape)),
         ),
     )
-    meta_op = OpSpec(
-        op_id=f"{prefix}.gbsa_metadata",
-        precision_abi=EMPTY_SLOT,
-        family="attention_metadata",
+    ssa = LogicalGraphBuilder(
+        layer_idx=plan.index, role=_logical_role(mode),
+        stage=stage, requests=meta_reqs,
+    )
+    ssa_inputs = tuple(
+        (geom.port, ssa.input(geom.port.value, geom.shape.value, geom.dtype.value))
+        for geom in call.inputs
+    )
+    ssa.attention_metadata(
+        ssa_inputs, metadata_call=call, heads=local_heads, head_dim=head_dim,
+        sel_topk=sel_topk, region_csa=region_csa,
+        extra_deps=(NodeId(topk_id),) if topk_id else (),
+        name=f"{prefix}.gbsa_metadata", recipe="generic_block_sparse_attention_metadata",
+    )
+    (bridged_meta,) = ssa.emit_op_spec_bridge()
+    meta_op = replace(
+        bridged_meta,
         phase=mode,
-        stage=stage,
-        layer=plan.index,
-        requests=meta_reqs,
-        semantic_shape=(GBSA_METADATA_TOTAL_WORDS,),
-        local_shape=(GBSA_METADATA_TOTAL_WORDS,),
-        padded_shape=(GBSA_METADATA_TOTAL_WORDS,),
-        launch_shape=(GBSA_METADATA_TOTAL_WORDS,),
-        flops=0.0,
-        vector_ops=0.0,
+        layout="contiguous",
         hbm_bytes=float(input_read_bytes + output_write_bytes),
         mte2_bytes=float(input_read_bytes),
         mte3_bytes=float(output_write_bytes),
-        deps=(topk_id,) if topk_id else (),
-        recipe="generic_block_sparse_attention_metadata",
-        dtype="int32",
-        source_boundary="kernel",
-        ports=OpPortContract(tensor_inputs=call.inputs, tensor_outputs=call.outputs),
         execution=OpExecutionContract(
             lowering=OpLoweringContract(
                 kernel=Slot.of(symbol), native_kind=Slot.of(symbol), execution_core=Slot.of("aicpu"),
@@ -386,7 +469,10 @@ def _emit_qsa_fia_tile(
         shape=Slot.of((tile_q, mask_words)),
         read_bytes_override=Slot.of(float(mask_bytes)), write_bytes_override=Slot.of(float(mask_bytes)),
         execution=OpExecutionContract(
-            lowering=OpLoweringContract(native_kind=Slot.of(SymbolName(QSA_FIA_MASK_COPY_NATIVE_KIND))),
+            lowering=OpLoweringContract(
+                native_kind=Slot.of(SymbolName(QSA_FIA_MASK_COPY_NATIVE_KIND)),
+                tensor_copy_kind=Slot.of("contiguous_copy"),
+            ),
         ),
     )
     ops.append(mask_copy)
@@ -418,7 +504,10 @@ def _emit_qsa_fia_tile(
         read_bytes_override=Slot.of(float(out_bytes + tile_q)),
         write_bytes_override=Slot.of(float(out_bytes)),
         execution=OpExecutionContract(
-            lowering=OpLoweringContract(native_kind=Slot.of(SymbolName(QSA_FIA_OUTPUT_COPY_NATIVE_KIND))),
+            lowering=OpLoweringContract(
+                native_kind=Slot.of(SymbolName(QSA_FIA_OUTPUT_COPY_NATIVE_KIND)),
+                tensor_copy_kind=Slot.of("contiguous_copy"),
+            ),
         ),
         ports=OpPortContract(output_layout=Slot.of(TensorLayoutDeclaration(format="TND"))),
     )
@@ -558,6 +647,12 @@ QSA_FIA_MASK_COPY_NATIVE_KIND = "aten.copy_"
 
 
 QSA_FIA_OUTPUT_COPY_NATIVE_KIND = "_copy_qsa_fia_output_kernel"
+
+
+QSA_STORE_ROWS_NATIVE_KIND = "_store_qsa_rows_kernel"
+
+
+QSA_DEFAULT_COMPRESS_RATIO = 4
 
 
 GBSA_METADATA_TOTAL_WORDS = 1024

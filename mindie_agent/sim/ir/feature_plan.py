@@ -18,7 +18,7 @@ from types import MappingProxyType
 from typing import Literal, get_args
 
 from mindie_agent.contracts.ir.types import KvTransferProtocol, MeshAxisName, Phase
-from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
+from mindie_agent.sim.ir.bindings import CanonicalBytesEncoder, CanonicalValueEncoder
 from mindie_agent.sim.ir.total_values import JsonObject
 
 from .bindings import (
@@ -747,6 +747,9 @@ class CaptureSegmentKey:
             "local_segment_ordinal": encode(self.local_segment_ordinal),
         }
 
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (wire(self.capture_pool_key), wire(self.graph_invocation_id), wire(self.local_segment_ordinal))
+
 
 @dataclass(frozen=True, slots=True)
 class CaptureRegion:
@@ -762,6 +765,9 @@ class CaptureRegion:
             "mode": encode(self.mode),
             "segment_key": encode(self.segment_key),
         }
+
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (wire(self.break_reasons), wire(self.member_op_ids), wire(self.mode), wire(self.segment_key))
 
 
 @dataclass(frozen=True, slots=True)

@@ -30,6 +30,7 @@ from mindie_agent.sim.ir.leaf_specs import (
     KV_COMPRESS_OPS_PER_ELEMENT,
     grouped_cache_conversion_work,
 )
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import (
     CacheRepresentation,
     ControlEdgeRecord,
@@ -70,6 +71,17 @@ if TYPE_CHECKING:
 
 
 _HEAD_TO_TOKEN_MAJOR_AXES: tuple[int, int, int] = (1, 0, 2)
+
+
+def _logical_role(phase: str) -> LogicalRole:
+    if phase == "draft_prefill":
+        return "draft"
+    if phase == "denoise_step":
+        return "denoise"
+    match phase:
+        case "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify":
+            return phase
+    raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
 
 
 def _execution_policy(runtime: Software) -> Mapping[str, JsonValue] | None:
@@ -152,14 +164,8 @@ M10_INTERLEAVE_ALIGN = 128
 
 
 def validate_m10_mla_legality(
-    *,
-    plan: LayerPlan | None,
-    eff_dcp: int,
-    quant_kv_dtype: str,
-    arch: str,
-    cp_interleave_size: int,
-    sharded_indexer: bool = False,
-    enforce_shipping_kpool: bool = True,
+    *, plan: LayerPlan | None, eff_dcp: int, quant_kv_dtype: str, arch: str,
+    cp_interleave_size: int, sharded_indexer: bool = False, enforce_shipping_kpool: bool = True,
 ) -> None:
     """Enforce hardware-verified M10 MLA/SFA structural legality guards."""
     dcp = max(1, int(eff_dcp))
@@ -172,15 +178,10 @@ def validate_m10_mla_legality(
         if dcp > 1:
             raise ModelingError(f"m10_compressed_csa2_requires_dcp_eq_1:dcp={dcp}")
         if arch_norm in {"A2", "A3"} and kv_dt == "int8":
-            raise ModelingError(
-                f"m10_sparse_flash_mla_a23_forbids_int8_kv:arch={arch_norm}:kv={kv_dt}"
-            )
+            raise ModelingError(f"m10_sparse_flash_mla_a23_forbids_int8_kv:arch={arch_norm}:kv={kv_dt}")
     if (dcp > 1 and bool(plan.indexer if plan is not None else False)
-            and not sharded_indexer
-            and int(cp_interleave_size) % M10_INTERLEAVE_ALIGN != 0):
-        raise ModelingError(
-            f"m10_replicated_sfa_dcp_requires_interleave_multiple_128:{cp_interleave_size}"
-        )
+            and not sharded_indexer and int(cp_interleave_size) % M10_INTERLEAVE_ALIGN != 0):
+        raise ModelingError(f"m10_replicated_sfa_dcp_requires_interleave_multiple_128:{cp_interleave_size}")
 
 
 class _SelectionBuilder(Protocol):
@@ -238,11 +239,7 @@ def _selection_reference(builder: _SelectionBuilder, op_id: str) -> str:
 
 
 CANDIDATE_BLOCK_OPS = 2
-
-
 DEFAULT_BLOCK_SIZE = 128
-
-
 ASCEND_ARCH_FAMILIES = frozenset({"A2", "A3", "A5"})
 
 
@@ -329,29 +326,30 @@ def _reconcile_kv_store_format(
         attention=replace(attention, cache_format=Slot.of(cache), cache_representation=representation),
     )
     if not cache_fmt.group_size:
-        base_execution = replace(
-            updated_execution,
-            memory=replace(updated_execution.memory, memory_accesses=()),
-        )
+        base_execution = replace(updated_execution, memory=replace(updated_execution.memory, memory_accesses=()))
         return cache_store_op(
-            op_id=op.op_id, deps=op.deps, stage=op.stage, layer=op.layer,
-            requests=op.requests, phase=op.phase, recipe=op.recipe,
-            rows=rows, row_bytes=row_bytes, dtype=cache_fmt.dtype,
-            kind=attention.cache_kind.value_or("latent"),
-            ports=op.ports, quant_contract=op.quant, sharding=op.sharding,
-            execution=base_execution, semantics=op.semantics,
-            capture=op.capture, provenance=op.provenance,
+            op_id=op.op_id, deps=op.deps, stage=op.stage, layer=op.layer, requests=op.requests, phase=op.phase,
+            recipe=op.recipe, rows=rows, row_bytes=row_bytes, dtype=cache_fmt.dtype,
+            kind=attention.cache_kind.value_or("latent"), ports=op.ports, quant_contract=op.quant,
+            sharding=op.sharding, execution=base_execution, semantics=op.semantics, capture=op.capture,
+            provenance=op.provenance,
         )
-    source = rows * width * dtype_bytes(model.activation_dtype)
-    shape = (rows, width)
-    mte2 = float(source)
+    act_dt = parse_dtype_code(model.activation_dtype)
+    mte2 = float(rows * width * dtype_bytes(model.activation_dtype))
     vec_ops = grouped_cache_conversion_work(rows, width - cache_fmt.suffix_elements, cache_fmt.group_size)
+    ssa = LogicalGraphBuilder(layer_idx=op.layer, role=_logical_role(op.phase), stage=op.stage, requests=op.requests)
+    ssa.cache_store(
+        ssa.input("x", (rows, width), act_dt), kind="cache_store", cache_format=Slot.of(cache),
+        cache_kind=attention.cache_kind, row_bytes=Slot.of(row_bytes), output_dtype=Slot.of(act_dt),
+        name=op.op_id, recipe=op.recipe,
+    )
+    (bridged,) = ssa.emit_op_spec_bridge()
     return replace(
-        op,
-        semantic_shape=shape, local_shape=shape, padded_shape=shape, launch_shape=shape,
-        dtype=model.activation_dtype, vector_ops=vec_ops, mte2_bytes=mte2, mte3_bytes=float(stored),
-        hbm_bytes=mte2 + float(stored),
-        execution=updated_execution,
+        bridged, phase=op.phase, deps=op.deps, dtype=model.activation_dtype, layout=op.layout, returns=op.returns,
+        stream=op.stream, source_boundary=op.source_boundary, precision_abi=op.precision_abi, semantics=op.semantics,
+        capture=op.capture, provenance=op.provenance, notes=op.notes, ports=op.ports, quant=op.quant,
+        sharding=op.sharding, vector_ops=vec_ops, mte2_bytes=mte2, mte3_bytes=float(stored),
+        hbm_bytes=mte2 + float(stored), execution=updated_execution,
     )
 
 
@@ -402,21 +400,22 @@ def kv_cache_epilog(
     arch: str = "",
 ) -> OpSpec:
     """Bind the grouped quantizing cache epilog and its row work."""
-    if not native or not fmt.group_size or fmt.dtype == op.dtype:
+    if not native:
         return op
-    rows = int(op.local_shape[0]) if op.local_shape else 0
-    width = int(op.local_shape[1]) if len(op.local_shape) > 1 else 0
-    representation = op.execution.attention.cache_representation
-    resolved_row_bytes = (
-        int(row_bytes) if row_bytes is not None else (
-            op.execution.memory.cache_row_bytes.value_or(0.0)
-            or (representation.value.row_bytes.value_or(0) if representation.present else 0.0)
-            or fmt.row_bytes(width)
-        ) if width else 0
+    arch_upper = str(arch or "").strip().upper()
+    rows, width = (int(op.local_shape[0]) if op.local_shape else 0), (int(op.local_shape[1]) if len(op.local_shape) > 1 else 0)
+    if arch_upper == "A3" and region in {"window", "compressed_kv"} and (fmt.group_size or fmt.dtype not in {"bf16", "fp16"}):
+        scatter = op if op.dtype in {"bf16", "fp16", "int8", "fp32"} else replace(op, dtype="bf16")
+        return build_window_compressed_scatter(scatter, rows=rows, width=width, arch=arch_upper)
+    if not fmt.group_size or fmt.dtype == op.dtype:
+        return op
+    rep = op.execution.attention.cache_representation
+    resolved_row_bytes = int(row_bytes) if row_bytes is not None else (
+        int(op.execution.memory.cache_row_bytes.value_or(0.0)
+            or (rep.value.row_bytes.value_or(0) if rep.present else 0.0) or fmt.row_bytes(width)) if width else 0
     )
     vector_ops = float(rows * width) * KV_COMPRESS_OPS_PER_ELEMENT if rows > 0 and width > 0 else float(op.vector_ops)
-    kind = KV_COMPRESS_EPILOG_V2 if str(arch or "").strip().upper() == "A5" else KV_COMPRESS_EPILOG
-    return _declare_cache_epilog(op, fmt, kind, resolved_row_bytes, vector_ops, direct_cache_write=True)
+    return _declare_cache_epilog(op, fmt, KV_COMPRESS_EPILOG_V2 if arch_upper == "A5" else KV_COMPRESS_EPILOG, resolved_row_bytes, vector_ops, direct_cache_write=True)
 
 
 def block_quant_epilog(
@@ -439,24 +438,22 @@ def _declare_cache_epilog(
     op: OpSpec, fmt: CacheFormat, kind: str, row_bytes: float, vector_ops: float, *,
     direct_cache_write: bool | None = None,
 ) -> OpSpec:
+    out_dt = (
+        ("uint8" if fmt.dtype in _IQC_FP4_DTYPES | _IQC_HIFP4_DTYPES else fmt.dtype)
+        if kind == KV_COMPRESS_EPILOG_V2 else ""
+    )
     quant = replace(
         op.quant, kv_cache_dtype=Slot.of(DTypeCode(fmt.dtype)), group_size=Slot.of(fmt.group_size),
         scale_dtype=Slot.of(DTypeCode(fmt.scale_dtype)) if fmt.scale_dtype else op.quant.scale_dtype,
+        output_dtype=Slot.of(DTypeCode(out_dt)) if out_dt else op.quant.output_dtype,
+        output_format=Slot.of(op_enums.parse_numeric_format(out_dt)) if out_dt else op.quant.output_format,
     )
+    dcw = Slot.of(direct_cache_write) if direct_cache_write is not None else op.execution.attention.direct_cache_write
     execution = replace(
         op.execution,
         lowering=replace(op.execution.lowering, native_kind=Slot.of(SymbolName(kind))),
-        attention=replace(
-            op.execution.attention,
-            cache_epilog=Slot.of(SymbolName(kind)),
-            direct_cache_write=(
-                Slot.of(direct_cache_write) if direct_cache_write is not None
-                else op.execution.attention.direct_cache_write
-            ),
-        ),
-        memory=replace(
-            op.execution.memory, cache_row_bytes=Slot.of(row_bytes), single_read_single_write=Slot.of(True),
-        ),
+        attention=replace(op.execution.attention, cache_epilog=Slot.of(SymbolName(kind)), direct_cache_write=dcw),
+        memory=replace(op.execution.memory, cache_row_bytes=Slot.of(row_bytes), single_read_single_write=Slot.of(True)),
     )
     return replace(op, family=KV_COMPRESS_EPILOG_FAMILY, vector_ops=vector_ops, quant=quant, execution=execution)
 
@@ -521,9 +518,14 @@ def bind_restored_sparse_decode(ops: list[OpSpec], plan: LayerPlan, views: Seque
         if not rows or not heads or not width:
             continue
         kernels = op.execution.kernels.value_or(KernelExecutionDeclarations())
+        out_dims = (rows, heads, width)
+        out_geom = TensorGeometry(
+            PortName("output"), Slot.of(parse_dtype_code(op.dtype)), Slot.of(out_dims),
+            layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of(out_dims), storage_shape=Slot.of(out_dims))),
+        )
         ops[index] = replace(
-            op, recipe=PAIRED_SFA_FLOAT_RECIPE, launch_shape=(rows, heads, width),
-            ports=replace(op.ports, request_shapes=tuple(
+            op, recipe=PAIRED_SFA_FLOAT_RECIPE,
+            ports=replace(op.ports, tensor_outputs=(out_geom,), request_shapes=tuple(
                 RequestShapeRecord(request, (by_request[request].q_len, by_request[request].context))
                 for request in op.requests
             )),
@@ -815,18 +817,13 @@ def _build_nope_c8_kv_store_chain(
                         producer=source, producer_port=tail_producer_port)),
         (TensorGeometry(PortName("out"), Slot.of(DTypeCode.INT8), Slot.of((store_rows, expected_row_bytes))),),
     )
-    base_execution = replace(
-        item.execution,
-        memory=replace(item.execution.memory, memory_accesses=()),
-    )
+    base_execution = replace(item.execution, memory=replace(item.execution.memory, memory_accesses=()))
     scatter_op = cache_store_op(
-        op_id=item.op_id, deps=(concat_op.op_id,), stage=stage, layer=layer,
-        requests=requests, phase=phase, recipe="nope_c8_scatter_nd_update_sk",
-        rows=store_rows, row_bytes=expected_row_bytes, dtype="int8",
-        kind=item.execution.attention.cache_kind.value_or("latent"),
-        ports=item.ports, quant_contract=item.quant, sharding=item.sharding,
-        execution=base_execution, semantics=item.semantics,
-        capture=item.capture, provenance=item.provenance,
+        op_id=item.op_id, deps=(concat_op.op_id,), stage=stage, layer=layer, requests=requests, phase=phase,
+        recipe="nope_c8_scatter_nd_update_sk", rows=store_rows, row_bytes=expected_row_bytes, dtype="int8",
+        kind=item.execution.attention.cache_kind.value_or("latent"), ports=item.ports, quant_contract=item.quant,
+        sharding=item.sharding, execution=base_execution, semantics=item.semantics, capture=item.capture,
+        provenance=item.provenance,
     )
     scatter_op = _nope_scatter(scatter_op, "_C_ascend.npu_scatter_nd_update_sk", "ScatterNdUpdateSk",
                                (store_rows, expected_row_bytes), DTypeCode.INT64, concat_op.op_id)
@@ -834,24 +831,19 @@ def _build_nope_c8_kv_store_chain(
 
 
 def finalize_mla_kv_store(
-    ops: list[OpSpec], *, store: str | None, packed_store: str | None, prefix: str,
-    model: ModelSpec, plan: LayerPlan, cache_region: str, store_rows: int,
-    do_rope: bool, native_cache_epilogs: bool, stage: int, layer: int,
-    requests: tuple[str, ...], phase: str, arch: str = "",
+    ops: list[OpSpec], *, store: str | None, packed_store: str | None, prefix: str, model: ModelSpec,
+    plan: LayerPlan, cache_region: str, store_rows: int, do_rope: bool, native_cache_epilogs: bool,
+    stage: int, layer: int, requests: tuple[str, ...], phase: str, arch: str = "",
 ) -> str | None:
     """Apply KV cache epilog/quant/scatter lowering to ``store`` in ``ops``."""
     if store is not None and packed_store is None:
         cache_fmt = cache_format(model, cache_region, plan=Slot.of(plan), phase=phase)
-        expected_row_b = packed_region_row_bytes(
-            model, cache_region, plan.cache_row_elements, plan=Slot.of(plan), phase=phase,
-        )
+        expected_row_b = packed_region_row_bytes(model, cache_region, plan.cache_row_elements, plan=Slot.of(plan), phase=phase)
         for position, item in enumerate(ops):
             if item.op_id != store:
                 continue
-            item = _reconcile_kv_store_format(
-                item, model=model, cache_fmt=cache_fmt, cache_region=cache_region,
-                rows=store_rows, width=plan.cache_row_elements, row_bytes=expected_row_b,
-            )
+            item = _reconcile_kv_store_format(item, model=model, cache_fmt=cache_fmt, cache_region=cache_region,
+                                              rows=store_rows, width=plan.cache_row_elements, row_bytes=expected_row_b)
             if native_cache_epilogs and not cache_fmt.group_size and cache_fmt.dtype in {"bf16", "fp16"}:
                 if plan.cache_kind == "window_compressed":
                     written = build_window_compressed_scatter(item, rows=store_rows, width=plan.cache_row_elements, arch=arch)
@@ -865,9 +857,8 @@ def finalize_mla_kv_store(
                     and native_cache_epilogs
                     and cache_fmt.dtype == "int8" and cache_fmt.group_size == PACKED_C8_GROUP_SIZE):
                 chain = _build_nope_c8_kv_store_chain(
-                    item, prefix=prefix, model=model, plan=plan, cache_fmt=cache_fmt,
-                    store_rows=store_rows, expected_row_bytes=expected_row_b,
-                    stage=stage, layer=layer, requests=requests, phase=phase,
+                    item, prefix=prefix, model=model, plan=plan, cache_fmt=cache_fmt, store_rows=store_rows,
+                    expected_row_bytes=expected_row_b, stage=stage, layer=layer, requests=requests, phase=phase,
                 )
                 ops[position:position + 1] = chain
                 store = chain[-1].op_id
@@ -883,10 +874,8 @@ def finalize_mla_kv_store(
                     TensorGeometry(PortName("value"), shape=Slot.of((store_rows, plan.qk_rope_head_dim))),
                 )))
             if plan.qk_rope_head_dim == 0:
-                written = block_quant_epilog(
-                    written, cache_fmt, cache_region, native=native_cache_epilogs,
-                    width=plan.cache_row_elements, row_bytes=expected_row_b,
-                )
+                written = block_quant_epilog(written, cache_fmt, cache_region, native=native_cache_epilogs,
+                                             width=plan.cache_row_elements, row_bytes=expected_row_b)
             ops[position], store = written, written.op_id
             break
     if store is not None and native_cache_epilogs:

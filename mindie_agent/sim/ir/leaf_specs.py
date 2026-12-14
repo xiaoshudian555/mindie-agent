@@ -29,7 +29,7 @@ from math import ceil, log2, prod
 from re import IGNORECASE
 from re import compile as re_compile
 from types import MappingProxyType
-from typing import Literal, TypeAlias
+from typing import Literal, TypeAlias, get_args
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.ir.affine_legalize import AffineTransfer
@@ -57,6 +57,7 @@ from .leaf_linkage import (
     StorageFormat,
     TensorPortContract,
 )
+from .op_enums import ClippedSwigluStage, EmbeddingRole, RouterTopkMode
 from .op_semantics import (
     ActivationScalarSpec,
     CastConversionSpec,
@@ -783,12 +784,15 @@ class SparseIndexerKernelSpec:
     pool_indexer: Slot[PoolIndexerParams] = EMPTY_SLOT
     selection_scan_rows: Slot[int] = EMPTY_SLOT
     quant_v2_reduction: Slot[QuantIndexerV2Reduction] = EMPTY_SLOT
+    sort_dtype: Slot[DTypeCode] = EMPTY_SLOT
 
     def __post_init__(self) -> None:
         _require_dtype_code(self.query_dtype, "sparse_indexer_query_dtype")
         _require_dtype_code(self.cache_dtype, "sparse_indexer_cache_dtype")
         _require_dtype_code(self.head_weight_dtype, "sparse_indexer_head_weight_dtype")
         _require_dtype_code(self.output_dtype, "sparse_indexer_output_dtype")
+        if self.sort_dtype.present:
+            _require_dtype_code(self.sort_dtype.value, "sparse_indexer_sort_dtype")
 
     def visible_pairs(self) -> int:
         if not self.request_spans:
@@ -851,6 +855,7 @@ class SparseIndexerKernelSpec:
             "scanned_rows": encode(self.scanned_rows),
             "selection_scan_rows": encode(self.selection_scan_rows),
             "shared_prefix": encode(self.shared_prefix),
+            "sort_dtype": encode(self.sort_dtype),
             "sparse_mode": encode(self.sparse_mode),
             "topk_items": encode(self.topk_items),
             "variant": encode(self.variant),
@@ -885,6 +890,7 @@ class GdnParams:
     fp32_mmad_mode: bool = False
     checkpoint_workspace_enabled: bool = False
     qkvz_ba_reshape: bool = False
+    stage: Literal["default", "chunk_products", "chunk32_state"] = "default"
 
     def __post_init__(self) -> None:
         _require_dtype_code(self.stored_chunk_state_dtype, "gdn_stored_chunk_state_dtype")
@@ -910,6 +916,7 @@ class GdnParams:
             "qkvz_ba_reshape": encode(self.qkvz_ba_reshape),
             "save_intermediate_state": encode(self.save_intermediate_state),
             "save_matrices": encode(self.save_matrices),
+            "stage": encode(self.stage),
             "stored_chunk_state_dtype": encode(self.stored_chunk_state_dtype),
             "use_initial_state": encode(self.use_initial_state),
         }
@@ -1144,6 +1151,16 @@ class RecurrentKernelSpec:
 
     def gdn_decode_preprocess_work(self) -> int:
         return self.fused_qk_l2norm_ops + self.fused_gdn_gate_ops
+
+    def gdn_decode_work(self) -> int:
+        gdn = self.gdn.value
+        align = GDN_DECODE_VECTOR_LANE_ALIGNMENT
+        aligned_k = ceil(gdn.dk / align) * align
+        aligned_v = ceil(gdn.dv / align) * align
+        return (
+            sum(self.lengths) * gdn.hv * gdn_decode_token_vector_ops(aligned_k, aligned_v, gdn.dv)
+            + self.gdn_decode_preprocess_work()
+        )
 
     def recover_commit_lengths(self) -> tuple[int, ...]:
         accepted = self.recover_ssm.value.accepted_lengths
@@ -1623,6 +1640,7 @@ class RotaryParams:
     interleaved: bool = False
     coefficient_sections: tuple[int, ...] = ()
     mrope: Slot[MRopeSectionConfig] = EMPTY_SLOT
+    split_qkv_fused: bool = False
 
     def __post_init__(self) -> None:
         _require_dtype_code(self.coefficient_dtype, "rotary_coefficient_dtype")
@@ -1656,6 +1674,7 @@ class RotaryParams:
             "partial_inplace": encode(self.partial_inplace),
             "rotary_dim": encode(self.rotary_dim),
             "rotary_width": encode(self.rotary_width),
+            "split_qkv_fused": encode(self.split_qkv_fused),
         }
 
 
@@ -1857,9 +1876,16 @@ VectorNormVariant: TypeAlias = Literal[
     "swiglu", "swiglu_quant", "silu_mul", "quantize", "dequantize", "cast",
     "gather_d", "indexed_gather", "scatter_update", "constant_pad_nd", "topk_sort",
     "ring_attention_update", "engram_query", "gdn_gating", "rotary_embedding", "qk_rmsnorm_rotary",
-    "inplace_partial_rotary_mul", "rejection_sampler", "elementwise_generic", "ssa", "triton",
+    "inplace_partial_rotary_mul", "rejection_sampler", "ssa", "triton",
     "attention_metadata", "reduce_sum", "index_pool", "affine_transfer",
+    "compression_pool", "token_permute", "token_unpermute", "hc_inv_rms", "hc_affine",
+    "gated_rmsnorm", "split_qkv_rmsnorm_rope", "rope_precompute", "gdn_projection_split",
+    "tensor_move", "tensor_copy_alu", "tensor_fill", "tensor_select", "histogram", "prefix_sum",
+    "kda_commit_plan", "qsa_mask_prep", "qsa_mask_scatter", "engram_request_index",
+    "engram_gate_apply", "ple_ngram_ids", "ple_gate", "route_normalize",
+    "pointwise_alu", "pointwise_activation", "softmax",
 ]
+_VALID_VECTOR_NORM_VARIANTS: frozenset[str] = frozenset(get_args(VectorNormVariant))
 
 VECTOR_NORM_VARIANTS: Mapping[str, VectorNormVariant] = MappingProxyType({
     "rmsnorm": "rmsnorm", "rmsnorm_quant": "add_rmsnorm_quant",
@@ -1871,47 +1897,44 @@ VECTOR_NORM_VARIANTS: Mapping[str, VectorNormVariant] = MappingProxyType({
     "pad": "constant_pad_nd", "topk": "topk_sort", "sampling": "rejection_sampler",
     "acceptance": "rejection_sampler", "rejection_sampler": "rejection_sampler",
     "engram_query": "engram_query", "gdn_gating": "gdn_gating",
+    "histogram": "histogram", "prefix_sum": "prefix_sum",
     "attention_merge": "ring_attention_update", "dcp_logsumexp_attention_update": "ring_attention_update",
     "rotary_embedding": "rotary_embedding", "inplace_partial_rotary_mul": "inplace_partial_rotary_mul",
 })
-GENERIC_ELEMENTWISE_FAMILIES = frozenset({
-    "activation", "add", "confidence", "elementwise", "geglu", "gelu", "gelu_tanh", "mul",
-    "sigmoid", "situ", "situglu", "softmax", "swiglu_clamped", "swigluoai", "swiglustep", "vector",
+POINTWISE_VECTOR_VARIANTS: Mapping[str, VectorNormVariant] = MappingProxyType({
+    "add": "pointwise_alu", "mul": "pointwise_alu", "elementwise": "pointwise_alu",
+    "vector": "pointwise_alu", "confidence": "pointwise_alu",
+    "activation": "pointwise_activation", "geglu": "pointwise_activation",
+    "gelu": "pointwise_activation", "gelu_tanh": "pointwise_activation",
+    "sigmoid": "pointwise_activation", "situ": "pointwise_activation",
+    "situglu": "pointwise_activation", "swiglu_clamped": "pointwise_activation",
+    "swigluoai": "pointwise_activation", "swiglustep": "pointwise_activation",
+    "softmax": "softmax",
 })
 INDEXED_COPY_VECTOR_FAMILIES: Mapping[str, VectorNormVariant] = MappingProxyType({
     "embedding": "indexed_gather", "state_gather": "indexed_gather", "state_scatter": "scatter_update",
-    "slice": "elementwise_generic", "copy": "elementwise_generic", "fill": "elementwise_generic",
-    "cache_load": "elementwise_generic",
-    "contiguous_tensor_move": "elementwise_generic", "tensor_copy": "elementwise_generic",
-    "tensor_fill": "elementwise_generic", "tensor_materialization": "elementwise_generic",
-    "tensor_select": "elementwise_generic",
-})
-_VECTOR_RECIPE_VARIANTS: Mapping[tuple[str, str], VectorNormVariant] = MappingProxyType({
-    ("elementwise", "qk_global_norm_rope"): "qk_rmsnorm_rotary",
-    ("histogram", "moe_expert_count_histogram"): "elementwise_generic",
-    ("prefix_sum", "expert_group_list_cumsum"): "elementwise_generic",
+    "slice": "tensor_move", "copy": "tensor_move", "fill": "tensor_fill",
+    "cache_load": "tensor_move",
+    "contiguous_tensor_move": "tensor_move", "tensor_copy": "tensor_move",
+    "tensor_fill": "tensor_fill", "tensor_materialization": "tensor_move",
+    "tensor_select": "tensor_select",
 })
 
 
 def resolve_vector_norm_variant(
-    op_id: str, family: str, *, recipe: str = "", implementation_id: str = "", aclnn_symbol: str = "",
+    op_id: str, family: str, *, implementation_id: str = "", aclnn_symbol: str = "",
 ) -> VectorNormVariant:
     """Select the vector variant for a family with a declared vector lowering."""
     if family == "rmsnorm" and aclnn_symbol == cann_symbols.AddRmsNorm:
         return SpecializedVectorAbi.UNIT_OFFSET_RMS
-    if family == "rotary":
-        if recipe == "split_qkv_rmsnorm_mrope_fused":
-            return "elementwise_generic"
-        if implementation_id == "torch_npu.npu_rotary_mul":
-            return "rotary_embedding"
+    if family == "rotary" and implementation_id == "torch_npu.npu_rotary_mul":
+        return "rotary_embedding"
     if (variant := VECTOR_NORM_VARIANTS.get(family)) is not None:
         return variant
     if (variant := INDEXED_COPY_VECTOR_FAMILIES.get(family)) is not None:
         return variant
-    if (variant := _VECTOR_RECIPE_VARIANTS.get((family, recipe))) is not None:
+    if (variant := POINTWISE_VECTOR_VARIANTS.get(family)) is not None:
         return variant
-    if family in GENERIC_ELEMENTWISE_FAMILIES:
-        return "elementwise_generic"
     raise ModelingError(f"unmatched_lowering_op_family:{op_id}:{family}")
 
 
@@ -2055,9 +2078,6 @@ def sort32_topk_work(rows: int, width: int) -> int:
 
 def gelu_work(elements: int, activation: Literal["gelu", "gelu_tanh"]) -> tuple[int, int]:
     return (6 * elements if activation == "gelu_tanh" else 7 * elements), elements
-
-
-RouterTopkMode: TypeAlias = Literal["group_score", "group_topk", "expert_topk"]
 
 
 def router_topk_work(rows: int, experts: int, selected: int, mode: RouterTopkMode) -> int:
@@ -2378,8 +2398,15 @@ class VectorNormKernelSpec:
     affine_transfer: Slot[AffineTransfer] = EMPTY_SLOT
     vector_terms: Slot[VectorSemantics] = EMPTY_SLOT
     triton_program: Slot[TritonProgramSpec] = EMPTY_SLOT
+    router_topk_mode: Slot[RouterTopkMode] = EMPTY_SLOT
+    clipped_swiglu_stage: Slot[ClippedSwigluStage] = EMPTY_SLOT
+    embedding_role: Slot[EmbeddingRole] = EMPTY_SLOT
+    fused_swiglu_quant: bool = False
+    cast_arithmetic_in_output_dtype: bool = False
 
     def __post_init__(self) -> None:
+        if self.variant not in _VALID_VECTOR_NORM_VARIANTS:
+            raise ModelingError(f"invalid_vector_norm_variant:{self.variant}")
         _require_dtype_code(self.input_dtype, "vector_norm_input_dtype")
         _require_dtype_code(self.output_dtype, "vector_norm_output_dtype")
         _require_dtype_code(self.compute_dtype, "vector_norm_compute_dtype")
@@ -2396,9 +2423,13 @@ class VectorNormKernelSpec:
             "active_rows": encode(self.active_rows),
             "beta_input_dtype": encode(self.beta_input_dtype),
             "beta_output_dtype": encode(self.beta_output_dtype),
+            "cast_arithmetic_in_output_dtype": encode(self.cast_arithmetic_in_output_dtype),
+            "clipped_swiglu_stage": encode(self.clipped_swiglu_stage),
             "deepselect_topk": encode(self.deepselect_topk),
             "dcp_lse_merge": encode(self.dcp_lse_merge),
             "decay_input_dtype": encode(self.decay_input_dtype),
+            "embedding_role": encode(self.embedding_role),
+            "fused_swiglu_quant": encode(self.fused_swiglu_quant),
             "gather_index_dtype_bytes": encode(self.gather_index_dtype_bytes),
             "gather_src_width": encode(self.gather_src_width),
             "has_bias": encode(self.has_bias),
@@ -2422,6 +2453,7 @@ class VectorNormKernelSpec:
             "reduction_extent": encode(self.reduction_extent),
             "regbase_partition": encode(self.regbase_partition),
             "rotary": encode(self.rotary),
+            "router_topk_mode": encode(self.router_topk_mode),
             "rows": encode(self.rows),
             "speculative": encode(self.speculative),
             "top_k": encode(self.top_k),
@@ -2521,8 +2553,24 @@ KV_COMPRESS_OPS_PER_ELEMENT = 16
 KDA_COMMIT_PLAN_OPS_PER_REQUEST = 16
 _GDN_CHUNK32_STATE_FLOPS = 4
 _GDN_CHUNK32_STATE_VECTOR_PASSES = 4
+GDN_DECODE_VECTOR_LANE_ALIGNMENT = 16
+_GDN_DECODE_QK_CAST_SCALE_OPS_PER_LANE = 3
+_GDN_DECODE_DOT_COUNT = 2
+_GDN_DECODE_OPS_PER_MAC = 2
+_GDN_DECODE_STATE_UPDATE_PASSES = 4
+_GDN_DECODE_VALUE_DELTA_CAST_OPS = 3
+_GDN_DECODE_KEY_BASE_OPS_PER_LANE = 3
 KDA_DIAGONAL_TILE = 16
 _KDA_INTRA_STEP_ALU = 7
+
+
+def gdn_decode_token_vector_ops(aligned_key: int, aligned_value: int, dv: int) -> int:
+    """Exact per-token, per-head AIV ops for native GDN recurrent decode."""
+    dot_ops = _GDN_DECODE_DOT_COUNT * (_GDN_DECODE_OPS_PER_MAC * aligned_key - 1)
+    state_ops = _GDN_DECODE_STATE_UPDATE_PASSES * aligned_key
+    value_ops = dot_ops + state_ops + _GDN_DECODE_VALUE_DELTA_CAST_OPS
+    key_ops = (_GDN_DECODE_KEY_BASE_OPS_PER_LANE + _GDN_DECODE_QK_CAST_SCALE_OPS_PER_LANE) * aligned_key
+    return value_ops * dv + key_ops + aligned_value
 
 
 def grouped_cache_conversion_work(rows: int, width: int, group_size: int) -> int:
@@ -2550,6 +2598,7 @@ class MhcParams:
     split_k: int = 1
     aux_cores: int = 0
     has_collapse: bool = False
+    collapse_mode: Literal["none", "post_collapse", "final_mix", "final_sigmoid"] = "none"
     unbounded_rows: bool = False
     lowrank_fused_pre: bool = False
 
@@ -2567,6 +2616,7 @@ class MhcParams:
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
             "aux_cores": encode(self.aux_cores),
+            "collapse_mode": encode(self.collapse_mode),
             "has_collapse": encode(self.has_collapse),
             "hc_mult": encode(self.hc_mult),
             "lowrank_fused_pre": encode(self.lowrank_fused_pre),

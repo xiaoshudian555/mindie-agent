@@ -26,8 +26,8 @@ from mindie_agent.sim.catalog.npu_checkpoints import (
 )
 from mindie_agent.sim.catalog.ops import vector_op
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, PortName
-from mindie_agent.sim.ir.domain_types import SymbolName
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName, parse_dtype_code
+from mindie_agent.sim.ir.domain_types import NodeId, SymbolName
 from mindie_agent.sim.ir.op_contracts import AttentionTensorView, OpPortContract
 from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
@@ -38,7 +38,12 @@ from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLo
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
 from mindie_agent.sim.prediction.cache_representation import store as representation_store
 from mindie_agent.sim.prediction.frontend.gqa_fia_geometry import paged_fia_plan
+from mindie_agent.sim.prediction.frontend.indexer_call_geometry import is_qsa_pooled_indexer
 from mindie_agent.sim.prediction.memory_traffic import require_machine_memory_hierarchy
+from mindie_agent.sim.prediction.ssa_builder import (
+    LogicalGraphBuilder,
+    build_affine_realization,
+)
 from mindie_agent.sim.prediction.structure_groups import declare_group
 from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
 from mindie_agent.sim.schema.datapath import SourceRef
@@ -49,6 +54,8 @@ from mindie_agent.sim.schema.stack import StackValue
 from mindie_agent.sim.schema.tensors import TensorLayout
 
 if TYPE_CHECKING:
+    from mindie_agent.sim.ir.affine_legalize import AffinePortRealization
+    from mindie_agent.sim.ir.logical_graph import LogicalRole
     from mindie_agent.sim.prediction.operators.attention.leaf import AttentionPolicy
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.hardware import Hardware
@@ -187,6 +194,46 @@ def _qkv_views(
             (tokens, heads, eff_gate_width), (pitch, q_head_stride, 1),
             offset=width, storage_shape=storage)
     return views
+
+
+def _qkv_affine_realization(
+    *, ready: str, port: str, suffix: str, prefix: str, layout: TensorLayout,
+    dtype: str, stage: int, layer: int, requests: tuple[str, ...], role: LogicalRole,
+    force_slice: bool,
+) -> tuple[AffinePortRealization, ...]:
+    """Bind one packed QKV operand view via SSA narrow/reshape for affine legalization."""
+    if layout.elements <= 0 or not layout.storage_shape:
+        return ()
+    dtype_code = parse_dtype_code(dtype)
+    builder = LogicalGraphBuilder(
+        prefix="", layer_idx=layer, role=role, stage=stage, requests=requests,
+    )
+    packed = builder.input("packed", layout.storage_shape, dtype_code, producer=NodeId(ready))
+    tokens, head_count, head_dim = layout.shape
+    head_stride = layout.strides[1]
+    temporary = f"{prefix}.{suffix}_slice"
+    if head_stride == head_dim:
+        pitch = layout.storage_shape[1]
+        if (not force_slice and head_count > 1
+                and pitch % head_dim == 0 and layout.offset % head_dim == 0):
+            reshaped = builder.reshape(packed, (tokens, pitch // head_dim, head_dim))
+            view = builder.narrow(
+                reshaped, axis=1, start=layout.offset // head_dim, length=head_count,
+                shared_temporary=temporary,
+            )
+        else:
+            view = builder.narrow(
+                packed, axis=1, start=layout.offset, length=head_count * head_dim,
+                shared_temporary=temporary,
+            )
+    else:
+        grouped = builder.narrow(packed, axis=1, start=layout.offset, length=head_count * head_stride)
+        reshaped = builder.reshape(grouped, (tokens, head_count, head_stride))
+        view = builder.narrow(reshaped, axis=2, start=0, length=head_dim, shared_temporary=temporary)
+    realization = build_affine_realization(view, PortName(port), shared_temporary=temporary)
+    if force_slice:
+        realization = replace(realization, intent="slice")
+    return (realization,)
 
 
 def _tensor_layout(layout: TensorLayout) -> TensorLayoutDeclaration:
@@ -600,8 +647,9 @@ def _store_cache(
     if (shared_format and region == "gqa_kv" and key_fmt == value_fmt
             and key_fmt.dtype == model.activation_dtype == "bf16" and not key_fmt.group_size):
         op = ops[-1]
+        cache_symbol = "_store_qsa_rows_kernel" if is_qsa_pooled_indexer(plan) else cann_symbols.ScatterPaKvCache
         ops[-1] = replace(op, execution=replace(op.execution, lowering=replace(
-            op.execution.lowering, native_kind=Slot.of(SymbolName(cann_symbols.ScatterPaKvCache)),
+            op.execution.lowering, native_kind=Slot.of(SymbolName(cache_symbol)),
         )))
     if (plan is not None and plan.attention == "gqa" and not plan.indexer
             and parallel.cp == parallel.pcp == 1 and key_fmt == value_fmt

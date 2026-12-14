@@ -34,7 +34,7 @@ _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
     ("qwen3-30b-a3b", "a3", "s0.l0.norm1", 4, 1),
     ("qwen3-30b-a3b", "a5", "s0.l0.norm1", 4, 4),
     ("qwen3-30b-a3b", "a5", "s0.l0.norm1", 1, 4),
-    ("qwen4-exp-48l", "a3", "s0.l0.attention.hc_norm", 4, 4),
+    ("qwen4-exp-48l", "a3", "s0.l0.attention.hc_gate_mix", 4, 4),
 ])
 def test_vocab_placement_supplies_norm_activation(model, arch, norm, embedding_width, head_width):
     case = compose_case(model, arch, options={
@@ -60,7 +60,7 @@ def test_vocab_placement_supplies_norm_activation(model, arch, norm, embedding_w
 
 @pytest.mark.parametrize(("roles", "projection"), [
     (("dense_mlp", "attention_output"), "gate_up"),
-    (("attention_input",), "q_a"),
+    (("attention_input",), "qkv_a_proj"),
 ])
 def test_fp8_local_tp_matmul_reads_gathered_payload_and_scales(roles, projection):
     case = compose_case("deepseek-v3.2", "a5", options={

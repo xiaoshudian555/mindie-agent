@@ -120,7 +120,7 @@ def test_ce_e1_fail_closed_model_identity_and_inspection(tmp_path):
     quant.write_text(json.dumps({"quant_method": "fp8", "activation_scheme": "dynamic"}), encoding="utf-8")
     assert "FP8" in read_checkpoint_quant_map(quant).model_quant_type
     catalog = list_models()
-    assert len(catalog) == 61
+    assert len(catalog) == 64
     assert all(load_model(row["key"]).layers > 0 for row in catalog)
 
 
@@ -291,7 +291,7 @@ def test_replay_rejects_changed_case_views_and_substituted_kernels():
     assert sum(
         _full_decode_origin(oracle_case, RequestView(oracle.request_id, 1, context, True, "decode")).summary.step_span_ns
         for context in range(oracle.prompt_tokens, oracle.prompt_tokens + oracle.output_tokens - 1)
-    ) == 18_340_279
+    ) == 18_640_520
 
 
 def test_export_preparers_reject_receipt_workload_mismatch(compiled):

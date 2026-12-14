@@ -37,8 +37,8 @@ LAYER_PATHS = (
         "hardware_derivation.py", "custom_hardware.py", "feature_mechanisms.py", "workload/",
     ),
     (
-        "hub/__init__.py", "hub/hardware_env.py", "hub/abi_resolver.py", "hub/quant_resolver.py",
-        "hub/feature_resolver.py", "stacks/", "compose/",
+        "hub/__init__.py", "hub/hardware_env.py", "hub/abi_resolver.py", "hub/abi/",
+        "hub/quant_resolver.py", "hub/feature_resolver.py", "stacks/", "compose/",
     ),
     (
         "prediction/operators/", "prediction/runtime/", "prediction/engine_periodic/",
@@ -49,7 +49,7 @@ LAYER_PATHS = (
         "prediction/program/__init__.py", "prediction/program/pipeline.py", "prediction/program/stages.py",
     ),
     (
-        "hub/spine.py", "hub/lowering.py", "hub/graph_rewrite.py",
+        "hub/spine.py", "hub/lowering/", "hub/graph_rewrite.py",
         "hub/evaluator.py", "hub/roofline.py", "hub/leaf_registry.py", "prediction/",
     ),
     ("rewrite/", "optimization/", "sweep/", "solve.py"),

@@ -15,6 +15,10 @@ from pathlib import Path
 import pytest
 from mindie_agent.core.process import Deadline, ProcessSpec, run_owned
 from mindie_agent.sim.catalog import load_model
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName
+from mindie_agent.sim.ir.op_contracts import OpPortContract
+from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.operators.moe_transport.leaf import project_native_dispatch_ports
 from mindie_agent.sim.prediction.runtime import accel_cache
 from mindie_agent.sim.schema.abi import validate_soc_arch
@@ -26,8 +30,8 @@ from scripts.ci.check_sim_total_typing import scan_tree
 
 ROOT = Path(__file__).resolve().parents[3]
 DENSE_LEAF = "mindie_agent/sim/prediction/operators/matrix/dense_leaf.py"
-# Content at the start of the sweep. The dense operator is verify-only.
-DENSE_LEAF_SHA256 = "435b69fad406f992032f8a5a23a10872009bdbd17e1f3cd9506c3f22d776a6b0"
+# Content after Wave II-A3 typed matrix epilogue port-shape resolution.
+DENSE_LEAF_SHA256 = "51aa04c294fb5460aefbe01e2b45abf6a4e1b9fe3e586d4c0dfb03931141a0ed"
 
 
 @pytest.mark.tier0
@@ -49,6 +53,9 @@ def test_dispatch_ports_use_the_schema_arch_validator() -> None:
         op_id="dispatch", family="moe_dispatch", phase="decode", stage=0, layer=0,
         requests=(), dtype="bf16", semantic_shape=shape, local_shape=shape,
         padded_shape=shape, launch_shape=shape,
+        ports=OpPortContract(
+            tensor_inputs=(TensorGeometry(PortName("x"), Slot.of(DTypeCode.BF16), Slot.of(shape)),),
+        ),
     )
     baseline = project_native_dispatch_ports(op, geom=geom, world_size=2, soc_arch="A5")
     assert baseline[0][0].shape == shape

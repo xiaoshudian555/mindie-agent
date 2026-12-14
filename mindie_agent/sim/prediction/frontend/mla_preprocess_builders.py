@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
@@ -24,7 +25,7 @@ from mindie_agent.sim.prediction.frontend.mla_epilog_builders import (
     validate_m10_mla_legality,
 )
 from mindie_agent.sim.prediction.frontend.mla_view_preparation import _is_unabsorbed_mla_prefill
-from mindie_agent.sim.prediction.frontend.software_bindings import select
+from mindie_agent.sim.prediction.frontend.software_bindings import _OptionField, select
 from mindie_agent.sim.prediction.implementation_selection import (
     is_automatic_lowering,
     is_caller_pinned_binding,
@@ -89,6 +90,13 @@ def _compressor_native_fusion_active(
     return bool(arch and shipping_available(cann_symbols.Compressor, arch))
 
 
+def _has_static_mla_quant(runtime: Software | None) -> bool:
+    return runtime is not None and all(
+        runtime.tensor_layouts.get(f"static_act_quant.{r}") == "static_per_tensor"
+        for r in ("mla.q_a_proj", "mla.kv_a_proj_with_mqa", "mla.q_b_proj")
+    )
+
+
 def _resolve_automatic_mla_preprocess_mode(
     *,
     runtime: Software | None,
@@ -124,15 +132,18 @@ def _resolve_automatic_mla_preprocess_mode(
     ).strip().lower()
     if not w_dt:
         w_dt = act_dt
-    if (arch == "A3" and is_sparse and quant is not None
-            and all(quant.format_for(role).lower() == "w8a8" for role in ("mla.q_a", "mla.kv_a", "mla.q_b"))):
+    if (arch == "A3" and is_sparse and quant is not None and (
+            _has_static_mla_quant(runtime)
+            or all(quant.format_for(r).lower() == "w8a8" for r in ("mla.q_a", "mla.kv_a", "mla.q_b")))):
         w_dt = "w8a8"
     if not act_dt or not w_dt:
         raise ModelingError("mla_preprocess_dtype_missing")
     stack_extra = _configuration_record(
         declared_field(entries, "stack_extra_config").value_or(JsonNull.NULL), "stack_extra_config",
     )
-    mlapo_enabled = declared_field(entries, "enable_mlapo").value_or(bool(stack_extra.get("enable_mlapo")))
+    mlapo_enabled = declared_field(entries, "enable_mlapo").value_or(
+        bool(stack_extra.get("enable_mlapo")) or bool(declared_field(entries, "mlapo").value_or(False)),
+    )
     raw_input_size = declared_field(entries, "fused_qkv_a_input_size").value_or(JsonNull.NULL)
     if is_wire_null(raw_input_size):
         raw_input_size = 0
@@ -175,6 +186,7 @@ def _resolve_automatic_mla_preprocess_mode(
                 or ""
             )
             is_kv_consumer = str(role_val).strip().lower() == "pd_decode"
+    kv_dt = str((quant.kv_dtype if quant is not None else "") or "").lower()
     return resolve_mla_preprocess_mode(
         arch=arch,
         phase=phase_str,
@@ -187,11 +199,11 @@ def _resolve_automatic_mla_preprocess_mode(
         is_kv_consumer=is_kv_consumer,
         dcp_size=int(eff_dcp),
         pcp_size=int((parallel.pcp if parallel is not None else 1) or 1),
-        enable_mlapo=native_fusion_active(runtime, machine) and bool(mlapo_enabled),
+        enable_mlapo=native_fusion_active(runtime, machine) and bool(mlapo_enabled) and kv_dt != "turboquant_4bit_nc",
         enable_mla_prolog=True,
         qkv_a_gate_fused=plan.mla_qkv_a_gate_fused,
         is_w4a8=("w4a8" in w_dt or "int4" in w_dt or "w4a16" in w_dt),
-        is_int8_kv=(str((quant.kv_dtype if quant is not None else "") or "").lower() == "int8"),
+        is_int8_kv=(kv_dt == "int8"),
         has_kv_scale=bool(declared_field(entries, "has_kv_scale").value_or(True)),
         is_strided_kv_cache=bool(declared_field(entries, "is_strided_kv_cache").value_or(False)),
         is_draft_model=(str(plan.scope) == "draft"),
@@ -259,10 +271,16 @@ def _select_mla_lowerings(
             views=views, padded_tokens=padded_tokens, machine=machine,
             eff_dcp=eff_dcp, is_sparse=is_sparse, abi_registry=abi_registry,
         )
-        # Only ``prolog_v3`` / ``prolog_v3_learned_rope_tail`` use ``vllm_ascend_mla_prolog_v3``.
-        # ``mlapo``, ``strided_kv_adapter``, and ``native_decomposed`` MUST NOT retain prolog_v3.
-        if mode_resolved not in {"prolog_v3", "prolog_v3_learned_rope_tail"}:
+        # ``prolog_v3`` / ``prolog_v3_learned_rope_tail`` / A3 static W8A8 ``mlapo``
+        # use the ``mla_prolog`` builder; ``strided_kv_adapter`` & ``native_decomposed`` do not.
+        if mode_resolved == "mlapo" and arch == "A3":
+            prolog = replace(prolog, option_fields=(*prolog.option_fields, _OptionField("mlapo", True)))
+        elif mode_resolved not in {"prolog_v3", "prolog_v3_learned_rope_tail"}:
             prolog = None
+    elif (prolog is not None and auto_prolog and arch == "A3" and is_sparse and plan.mla_do_rope
+            and runtime is not None and native_fusion_active(runtime, machine)
+            and str(quant.kv_dtype or "").lower() in {"", "bf16", "bfloat16"} and _has_static_mla_quant(runtime)):
+        prolog = replace(prolog, option_fields=(*prolog.option_fields, _OptionField("mlapo", True)))
     if prolog:
         if TYPE_CHECKING:
             assert runtime is not None

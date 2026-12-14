@@ -134,6 +134,8 @@ def test_quant_policy_emits_glm53_draft_ports_with_bf16_eh_proj_and_indexer() ->
         assert all(method == "dense" for method in k31_draft_methods.values())
 
 
+# Compiles and evaluates 16L A5 MXFP8 MegaMoe3+MTP3+SP (~16s local / >30s under A3 farm concurrency).
+@pytest.mark.case_timeout(90)
 def test_glm53_a5_mxfp8_megamoe3_mtp3_sp_fused_eh_norm_and_kpool_reuse() -> None:
     case = api.compose_case("glm-5.3-flash", "Ascend950DT_9582", options={
         "admission_mode": _PROBE,
@@ -343,6 +345,8 @@ def test_glm53_pure_decode_kda_write_output_and_tp4_ep4_dp1_mxfp8_scale_gather()
     assert scale_gather_w8a8.ports.output_shape.value == (_ALLGATHER_LOCAL_ROWS,)
 
 
+# Compiles and evaluates 16L/8L A5 MXFP8 RecoverSSM+MTP/DSpark (~28s local / >30s under A3 farm concurrency).
+@pytest.mark.case_timeout(90)
 @pytest.mark.parametrize(
     ("model_id", "spec_method", "layers"),
     [

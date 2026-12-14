@@ -110,14 +110,33 @@ def test_allgather_token_partition_propagates_1d_2d_3d_scales_via_ssa(
     quant_op = by_id["s0.l0.moe_input_quant"]
     scale_gather = by_id["s0.l0.moe_scale_gather"]
     hidden_gather = by_id["s0.l0.moe_hidden_gather"]
+    logits_gather = by_id["s0.l0.moe_logits_gather"]
     assert quant_op.execution.lowering.native_kind.value.value == expected_native
+    assert len(quant_op.ports.tensor_inputs) == 1
+    assert quant_op.ports.tensor_inputs[0].producer.value == NodeId("s0.l0.moe_hidden_pad")
     assert scale_gather.ports.input_shape.value == expected_in
     assert scale_gather.ports.output_shape.value == expected_out
     assert scale_gather.local_shape == expected_out
     assert scale_gather.ports.input_bindings.value[0].port == PortName("activation_scales")
+    assert len(scale_gather.ports.tensor_inputs) == 1
+    assert scale_gather.ports.tensor_inputs[0].producer.value == NodeId("s0.l0.moe_input_quant")
+    assert len(scale_gather.ports.tensor_outputs) == 1
+    assert scale_gather.ports.tensor_outputs[0].port == PortName("output")
+    assert scale_gather.ports.tensor_outputs[0].shape.value == expected_out
+    assert scale_gather.ports.tensor_outputs[0].dtype.value == DTypeCode(quant.scale_dtype)
     assert hidden_gather.ports.input_bindings.value[0].port == PortName("payload")
     assert hidden_gather.ports.input_shape.value == (16, 4096)
     assert hidden_gather.ports.output_shape.value == (64, 4096)
+    assert len(hidden_gather.ports.tensor_inputs) == 1
+    assert hidden_gather.ports.tensor_inputs[0].producer.value == NodeId("s0.l0.moe_input_quant")
+    assert len(hidden_gather.ports.tensor_outputs) == 1
+    assert hidden_gather.ports.tensor_outputs[0].shape.value == (64, 4096)
+    assert hidden_gather.ports.tensor_outputs[0].dtype.value == DTypeCode(quant.payload_dtype)
+    assert len(logits_gather.ports.tensor_inputs) == 1
+    assert logits_gather.ports.tensor_inputs[0].producer.value == NodeId("s0.l0.moe_logits_pad")
+    assert len(logits_gather.ports.tensor_outputs) == 1
+    assert logits_gather.ports.tensor_outputs[0].shape.value == (64, 64)
+    assert logits_gather.ports.tensor_outputs[0].dtype.value == DTypeCode.FP32
 
     fin_ops = part.finalize(
         prefix="s0.l0", source="s0.l0.expert_out", width=4096,
@@ -126,7 +145,17 @@ def test_allgather_token_partition_propagates_1d_2d_3d_scales_via_ssa(
     scatter, trim = fin_ops
     assert scatter.ports.input_shape.value == (64, 4096)
     assert scatter.ports.output_shape.value == (16, 4096)
+    assert len(scatter.ports.tensor_inputs) == 1
+    assert scatter.ports.tensor_inputs[0].producer.value == NodeId("s0.l0.expert_out")
+    assert len(scatter.ports.tensor_outputs) == 1
+    assert scatter.ports.tensor_outputs[0].shape.value == (16, 4096)
+    assert scatter.ports.tensor_outputs[0].dtype.value == DTypeCode.BF16
     assert trim.ports.output_shape.value == (12, 4096)
+    assert len(trim.ports.tensor_inputs) == 1
+    assert trim.ports.tensor_inputs[0].producer.value == NodeId("s0.l0.moe_ep_reduce_scatter")
+    assert len(trim.ports.tensor_outputs) == 1
+    assert trim.ports.tensor_outputs[0].shape.value == (12, 4096)
+    assert trim.ports.tensor_outputs[0].dtype.value == DTypeCode.BF16
     assert len(trim.ports.affine_realizations) == 1
     assert trim.ports.affine_realizations[0].intent == "auto"
 
@@ -144,6 +173,9 @@ def test_moe_token_partition_affine_dense_copy_and_zero_copy_trim() -> None:
     assert by_id["s0.l0.mc2_input_pad"].ports.input_shape.value == (3, 16)
     assert by_id["s0.l0.mc2_input_pad"].ports.output_shape.value == (4, 16)
     assert by_id["s0.l0.mc2_input_view"].ports.output_shape.value == (2, 16)
+    assert len(by_id["s0.l0.mc2_input_view"].ports.tensor_outputs) == 1
+    assert by_id["s0.l0.mc2_input_view"].ports.tensor_outputs[0].shape.value == (2, 16)
+    assert by_id["s0.l0.mc2_logits_view"].ports.tensor_outputs[0].shape.value == (2, 8)
     assert len(by_id["s0.l0.mc2_input_view"].ports.affine_realizations) == 1
 
     shard = _producer("s0.l0.combine", (2, 16))
@@ -151,10 +183,20 @@ def test_moe_token_partition_affine_dense_copy_and_zero_copy_trim() -> None:
         prefix="s0.l0", source=shard.op_id, width=16, stage=0, layer=0,
         requests=("req",), phase="decode", dtype="bf16",
     )
+    gather_op = fin[0]
+    assert len(gather_op.ports.tensor_outputs) == 1
+    assert gather_op.ports.tensor_outputs[0].shape.value == (4, 16)
     copy_ops = [op for op in fin if "gather_copy" in op.op_id]
     assert len(copy_ops) == 2
     assert all(not op.execution.lowering.native_kind.present for op in copy_ops)
     assert all(op.family == "view" and op.ports.materialized == Slot.of(False) for op in copy_ops)
+    assert all(
+        len(op.ports.tensor_outputs) == 1
+        and op.ports.tensor_outputs[0].shape.value == (2, 16)
+        and op.ports.tensor_outputs[0].layout.value.format == "ND"
+        and produced_values(op)[0]["materialized"] is False
+        for op in copy_ops
+    )
     assert all(op.hbm_bytes == 0.0 and op.mte2_bytes == 0.0 and op.mte3_bytes == 0.0 for op in copy_ops)
     assert all(op.ports.affine_realizations[0].intent == "dense_copy" for op in copy_ops)
     prepared = _rank_inputs(RankOps(0, (shard, *fin)))
@@ -165,6 +207,8 @@ def test_moe_token_partition_affine_dense_copy_and_zero_copy_trim() -> None:
     assert all(transfer_id in prepared.executable_edges for transfer_id in prepared.affine.transfers)
     assert fin[-1].op_id == "s0.l0.mc2_output_trim"
     assert fin[-1].ports.output_shape.value == (3, 16)
+    assert len(fin[-1].ports.tensor_outputs) == 1
+    assert fin[-1].ports.tensor_outputs[0].shape.value == (3, 16)
 
     view_part = _MoeTokenPartition(full_rows=3, local_rows=2, tp=2, gather_output_materialization="view", padding="right_to_tp")
     view_fin = view_part.finalize(
@@ -444,6 +488,11 @@ def test_restore_expert_tp_output_builds_ssa_allreduce_from_unpack() -> None:
     assert new_unpack.deps == (expert_down.op_id,)
     assert new_unpack.ports.input_shape.value == (8, 64)
     assert new_unpack.ports.output_shape.value == (4, 64)
+    assert len(new_unpack.ports.tensor_inputs) == 1
+    assert new_unpack.ports.tensor_inputs[0].producer.value == NodeId(expert_down.op_id)
+    assert new_unpack.ports.tensor_inputs[0].shape.value == (8, 64)
+    assert len(new_unpack.ports.tensor_outputs) == 1
+    assert new_unpack.ports.tensor_outputs[0].shape.value == (4, 64)
     assert new_reduce.deps == (new_unpack.op_id,)
     assert new_reduce.local_shape == (4, 64)
     assert new_reduce.ports.input_shape.value == (4, 64)

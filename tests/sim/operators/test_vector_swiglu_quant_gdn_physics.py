@@ -193,28 +193,31 @@ def test_vector_decode_control_orders_a2_a3_a5() -> None:
 def test_gdn_gating_executes_a_full_masked_tile(sku) -> None:
     request = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=1024, sequences=4, scope="model")
     plan, receipts = _step("qwen3.5-35b-a3b", sku, request, tp=1, layers=1)
-    if sku == _A5:
-        assert all(row.family != "gdn_gating" for row in receipts)
-        row, = (row for row in receipts if row.family == "recurrent_vector")
-        op = _kernel(plan, row)
-        assert op.abi_binding.implementation_id == "ascend_gdn_decode"
-        assert isinstance(op.spec, RecurrentKernelSpec)
-        gdn = op.spec.gdn.value
-        assert op.spec.fused_gdn_gate_ops == sum(gdn_gate_work(sum(op.spec.lengths) * gdn.hv, "bf16", "bf16", "bf16"))
-        assert op.spec.fused_qk_l2norm_ops > 0
-        assert row.core_type == "AIV" and 0 < row.l_star_us <= row.duration_us
-        return
-    row = next(row for row in receipts if row.family == "gdn_gating")
+    assert all(row.family != "gdn_gating" for row in receipts)
+    row, = (row for row in receipts if row.family == "recurrent_vector")
     op = _kernel(plan, row)
-    leaf = VECTOR_DESCRIPTOR.kernel.build_program(op, plan.hardware_env)
-    assert row.core_type == "AIV" and row.bound_type == "aiv"
+    assert op.abi_binding.implementation_id == "ascend_gdn_decode"
+    assert isinstance(op.spec, RecurrentKernelSpec)
+    gdn = op.spec.gdn.value
+    assert op.spec.fused_gdn_gate_ops == sum(gdn_gate_work(sum(op.spec.lengths) * gdn.hv, "bf16", "bf16", "bf16"))
+    assert op.spec.fused_qk_l2norm_ops > 0
+    assert row.core_type == "AIV" and 0 < row.l_star_us <= row.duration_us
+    if sku != _A2:
+        return
+    # Verify unfused gdn_gating masked-tile physics on A2 prefill (decode fuses into ascend_gdn_decode).
+    prefill_req = StepRequest("prefill", admission_mode=_PROBE, tokens=4, context=0, sequences=1, scope="model")
+    prefill_plan, prefill_receipts = _step("qwen3.5-35b-a3b", sku, prefill_req, tp=1, layers=1)
+    gating_row = next(r for r in prefill_receipts if r.family == "gdn_gating")
+    gating_op = _kernel(prefill_plan, gating_row)
+    leaf = VECTOR_DESCRIPTOR.kernel.build_program(gating_op, prefill_plan.hardware_env)
+    assert gating_row.core_type == "AIV" and gating_row.bound_type == "aiv"
     assert any(stage.stage_id == "tile_control" for stage in leaf.stages)
-    assert isinstance(op.spec, VectorNormKernelSpec)
+    assert isinstance(gating_op.spec, VectorNormKernelSpec)
     # The fused launch writes g (FP32) and beta (BF16) even when the graph
     # exposes only beta as an output port.
-    assert row.hbm_write_bytes >= op.spec.rows * op.spec.width * (4 + 2)
-    assert 8 <= row.duration_us <= 18
-    assert 0 < row.l_star_us <= min(1.0, row.duration_us)
+    assert gating_row.hbm_write_bytes >= gating_op.spec.rows * gating_op.spec.width * (4 + 2)
+    assert 8 <= gating_row.duration_us <= 18
+    assert 0 < gating_row.l_star_us <= min(1.0, gating_row.duration_us)
 
 
 def test_fused_qkv_rotary_vector_prefill_stays_bounded(qwen_prefill) -> None:

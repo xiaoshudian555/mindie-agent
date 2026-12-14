@@ -95,6 +95,7 @@ from mindie_agent.sim.prediction.frontend.mla_window_dispatch import (
     attach_control_predecessor,
     emit_inverse_rotary_neg_sin,
 )
+from mindie_agent.sim.prediction.frontend.rotary_builders import emit_unfused_mla_rotary
 from mindie_agent.sim.prediction.implementation_selection import is_caller_pinned_binding
 from mindie_agent.sim.prediction.projections import mla_input_projections
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
@@ -146,12 +147,9 @@ if TYPE_CHECKING:
 class _MlaAbsorptionContext(_MlaPlacementContext):
     @property
     def quant(self) -> QuantSpec:
-        quant = super().quant
-        if quant.linear_method("mla_absorb") in {"w4a8", "w4a16", "mx_fp4"}:
-            # vLLM-Ascend SFA splits dense kv_b_proj into W_UK_T and W_UV at model load.
-            dtype = self.model.activation_dtype
-            return QuantSpec(name=dtype, weight_format=dtype, activation_format=dtype, native_format=dtype)
-        return quant
+        # vLLM-Ascend MLA/SFA splits kv_b_proj into BF16/FP16 W_UK_T and W_UV (mla_v1.py:996, sfa_v1.py:1161).
+        dtype = self.model.activation_dtype
+        return QuantSpec(name=dtype, weight_format=dtype, activation_format=dtype, native_format=dtype)
 
 
 def _store_rows(
@@ -468,6 +466,18 @@ def _project_mla_inputs(
         b, plan=plan, model=model, views=views, parallel=parallel, q=q, h=h,
         deps=deps, norm_dtype=norm_dtype, runtime=runtime, is_v41=is_v41, pcp_prefill=pcp_prefill,
     )
+    def _emit_kv_norm(kv_source: str) -> str:
+        kv_id: str = b.vector(
+            "kv_norm", (kv_source,), cache_q * plan.kv_lora_rank, RMSNORM_OPS_PER_ELEM,
+            family="rmsnorm", shape=Slot.of((cache_q, plan.kv_lora_rank)),
+            read_bytes_override=Slot.of((cache_q + 1) * plan.kv_lora_rank * norm_bytes),
+            write_bytes_override=Slot.of(cache_q * plan.kv_lora_rank * norm_bytes),
+        )
+        _set_norm_contract(b, width=plan.kv_lora_rank, epsilon=model.norm_eps,
+                           weight_dtype=norm_dtype, weight_bytes=plan.kv_lora_rank * norm_bytes)
+        attach_mla_slice_realization(b, kv_source, "kv_a", plan.kv_lora_rank)
+        return kv_id
+    kv = ""
     if plan.q_lora_rank:
         fused_quant = (
             _sparse_qkv_a_quant(b, _resolve_arch(runtime, machine))
@@ -488,20 +498,18 @@ def _project_mla_inputs(
                 b, plan=plan, tokens=q, hidden=h, kv_width=kv_width, deps=deps,
                 packed=prolog is None)
             q_a, kv_a = projected["q_a"], projected["kv_a"]
+        if partial_rotary is not None:
+            kv = _emit_kv_norm(kv_a)
         q_a_in = attach_mla_slice_realization(b, q_a, "q_a", plan.q_lora_rank, wrap_view=True)
         q_norm: str = b.vector(
             "q_norm", (q_a_in,), q * plan.q_lora_rank, RMSNORM_OPS_PER_ELEM,
             family="rmsnorm", shape=Slot.of((q, plan.q_lora_rank)),
-            read_bytes_override=Slot.of(q * plan.q_lora_rank * norm_bytes
-                                + plan.q_lora_rank * norm_bytes),
+            read_bytes_override=Slot.of((q + 1) * plan.q_lora_rank * norm_bytes),
             write_bytes_override=Slot.of(q * plan.q_lora_rank * norm_bytes),
         )
-        _set_norm_contract(
-            b, width=plan.q_lora_rank, epsilon=model.norm_eps, weight_dtype=norm_dtype,
-            weight_bytes=plan.q_lora_rank * norm_bytes,
-        )
-        q_b: str = b.matrix("q_b", (q_norm,), q, proj_heads * width, plan.q_lora_rank,
-                                category="mla.q_b")
+        _set_norm_contract(b, width=plan.q_lora_rank, epsilon=model.norm_eps,
+                           weight_dtype=norm_dtype, weight_bytes=plan.q_lora_rank * norm_bytes)
+        q_b: str = b.matrix("q_b", (q_norm,), q, proj_heads * width, plan.q_lora_rank, category="mla.q_b")
         q_ready: str = q_b
         if (plan.mla_variant == "latent_mqa"
                 and plan.cache_kind == "window_compressed" and not is_v41):
@@ -517,44 +525,27 @@ def _project_mla_inputs(
     else:
         if prolog:
             raise ModelingError("mla_prolog_v3_direct_q_unsupported")
-        q_a = b.matrix(
-            "q_proj", (deps,), q, proj_heads * width, h, category="mla.q_proj")
+        q_a = b.matrix("q_proj", (deps,), q, proj_heads * width, h, category="mla.q_proj")
         q_norm = q_b = q_ready = q_a
         kv_a = b.matrix("kv_a", (cache_hidden,), cache_q, kv_width, h, category="mla.kv_a")
-    kv: str = b.vector(
-        "kv_norm", (kv_a,), cache_q * plan.kv_lora_rank, RMSNORM_OPS_PER_ELEM,
-        family="rmsnorm", shape=Slot.of((cache_q, plan.kv_lora_rank)),
-        read_bytes_override=Slot.of(cache_q * plan.kv_lora_rank * norm_bytes
-                            + plan.kv_lora_rank * norm_bytes),
-        write_bytes_override=Slot.of(cache_q * plan.kv_lora_rank * norm_bytes),
-    )
-    _set_norm_contract(
-        b, width=plan.kv_lora_rank, epsilon=model.norm_eps, weight_dtype=norm_dtype,
-        weight_bytes=plan.kv_lora_rank * norm_bytes,
-    )
-    attach_mla_slice_realization(b, kv_a, "kv_a", plan.kv_lora_rank)
+    kv = kv or _emit_kv_norm(kv_a)
     rotary: str
+    q_rotary: str
     if not do_rope:
-        rotary = kv
+        q_rotary = rotary = kv
     elif partial_rotary:
         declare_rotary: _DeclareRotary = partial_rotary.module.declare
-        q_ready = declare_rotary(
-            b, name="q_rotary", deps=(q_ready,), tokens=q, heads=post_q_heads,
-            head_dim=width, rotary_width=plan.qk_rope_head_dim)
-        rotary = declare_rotary(
-            b, name="kv_rotary", deps=(kv,), tokens=cache_q, heads=1,
-            head_dim=plan.kv_lora_rank, rotary_width=plan.qk_rope_head_dim)
+        rotary = declare_rotary(b, name="kv_rotary", deps=(kv,), tokens=cache_q, heads=1,
+                                head_dim=plan.kv_lora_rank, rotary_width=plan.qk_rope_head_dim)
+        q_ready = declare_rotary(b, name="q_rotary", deps=(q_ready,), tokens=q, heads=post_q_heads,
+                                 head_dim=width, rotary_width=plan.qk_rope_head_dim)
+        q_rotary = rotary
     else:
-        rotary_rows = q * post_q_heads + cache_q
-        rotary_width = plan.qk_rope_head_dim
-        rotary_shape = ((q, post_q_heads + 1, rotary_width)
-                        if q == cache_q else (rotary_rows, 1, rotary_width))
-        rotary = b.vector("rotary", (kv, q_ready),
-                          rotary_rows * rotary_width, ROPE_OPS)
-        op = b.ops[-1]
-        b.ops[-1] = replace(op, execution=replace(op.execution, attention=replace(
-            op.execution.attention, prefill_rotary_shape=Slot.of(rotary_shape), rotary_dim=Slot.of(rotary_width),
-        )))
+        q_rotary, rotary = emit_unfused_mla_rotary(
+            b, kv=kv, q_ready=q_ready, q=q, cache_q=cache_q, post_q_heads=post_q_heads,
+            rotary_width=plan.qk_rope_head_dim, rope_ops=ROPE_OPS,
+            split_qk=bool(prolog is None and latent and quant.kv_dtype == "int8"),
+        )
     valid = sum(view.q_len for view in views)
     store, produced = _produce_mla_cache(
         b, cache_views, parallel, own_block, rotary, kv, kv_a, do_rope, prolog,
@@ -577,8 +568,8 @@ def _project_mla_inputs(
         abs_m = q if prolog is not None else absorbed_rows
         q_absorb_in = q_ready
         if prolog is None and plan.qk_rope_head_dim > 0:
-            q_absorb_in, rotary = split_mla_q_views(
-                b, q_ready, rotary, tokens=q, abs_m=abs_m, proj_heads=proj_heads,
+            q_absorb_in, q_rotary = split_mla_q_views(
+                b, q_ready, q_rotary, tokens=q, abs_m=abs_m, proj_heads=proj_heads,
                 post_q_heads=post_q_heads, width=width, nope_dim=plan.qk_nope_head_dim,
                 rope_dim=plan.qk_rope_head_dim, do_rope=do_rope,
             )
@@ -600,7 +591,7 @@ def _project_mla_inputs(
         runtime=runtime, q=q, q_a=q_a, q_norm=q_norm, q_b=q_b, kv_a=kv_a, kv=kv,
         rotary=rotary, produced=produced, q_ready=q_ready, latent=latent,
         preprocess_mode=preprocess_mode, unabsorbed_prefill=all_unabsorbed_prefill)
-    q_local, rotary_local = q_ready, rotary
+    q_local, rotary_local = q_ready, q_rotary
     q_dcp, rotary_dcp, dcp_heads = q_local, rotary_local, (proj_heads if decode_dcp else heads)
     if decode_dcp and (tp_gather > 1 or dp_width > 1):
         gather_w = (plan.kv_lora_rank + plan.qk_rope_head_dim) if latent else width
@@ -819,7 +810,8 @@ def _project_mla_output(
             PortName("output"), shape=Slot.of((o_rows, eff_groups, plan.o_lora_rank)),
         )
         call = NativeCallDeclaration(
-            inputs=(grouped_input, grouped_weights), outputs=(grouped_output,), native_kinds=("TransposeBatchMatMul",),
+            inputs=(grouped_input, grouped_weights), outputs=(grouped_output,),
+            native_kinds=("TransposeBatchMatMul",) if eff_groups > 1 else (),
         )
         b.ops[-1] = replace(
             first_op,

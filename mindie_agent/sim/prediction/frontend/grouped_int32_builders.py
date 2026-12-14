@@ -17,9 +17,10 @@ from dataclasses import replace
 from typing import Literal, Protocol
 
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName
 from mindie_agent.sim.ir.domain_types import NodeId, OpFamilyId, SymbolName
 from mindie_agent.sim.ir.leaf_specs import GroupedMatrixParams
+from mindie_agent.sim.ir.op_contracts import PortBindingRecord
 from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
     FusionOriginScope,
@@ -116,16 +117,41 @@ def _local_row_scale(op: OpSpec, rows: int) -> bool:
             and op.quant.activation_scale_shape.value_or(()) == (rows,))
 
 
+def _group_rows(op: OpSpec, rows: int) -> tuple[int, ...]:
+    explicit = (
+        op.execution.lowering.matrix_group_rows or op.sharding.group_rows
+        or (op.execution.matrix.value.expert_rows.value_or(()) if op.execution.matrix.present else ())
+    )
+    if explicit:
+        return explicit
+    banks = op.execution.lowering.matrix_weight_bank_groups.value_or(0)
+    if banks <= 0 or rows < 0:
+        return ()
+    base, rem = divmod(rows, banks)
+    return tuple(base + (1 if idx < rem else 0) for idx in range(banks))
+
+
 def _rewrite(ops: Sequence[OpSpec], gate: OpSpec, capacity: int | Literal["valid_rows"] | None) -> tuple[OpSpec, ...]:
     by_id = {op.op_id: op for op in ops}
     users: dict[str, set[str]] = {op.op_id: set() for op in ops}
     for op in ops:
+        controls = {edge.predecessor.value for edge in op.ports.control_edges.value_or(())}
         for dep in op.deps:
-            if dep in users:
+            if dep in users and dep not in controls:
                 users[dep].add(op.op_id)
     gate_quant = gate.quant
-    rows, columns, hidden = gate.local_shape
-    groups = gate.execution.lowering.matrix_group_rows
+    if len(gate.local_shape) == 3:
+        rows, columns, hidden = gate.local_shape
+    elif gate.ports.tensor_outputs and gate.ports.tensor_outputs[0].shape.present and len(gate.ports.tensor_outputs[0].shape.value) == 2:
+        rows, columns = gate.ports.tensor_outputs[0].shape.value
+        hidden = (
+            gate.ports.tensor_inputs[0].shape.value[-1]
+            if gate.ports.tensor_inputs and gate.ports.tensor_inputs[0].shape.present and gate.ports.tensor_inputs[0].shape.value
+            else 0
+        )
+    else:
+        rows, columns, hidden = gate.local_shape
+    groups = _group_rows(gate, rows)
     if (not groups or any(type(n) is not int or n < 0 for n in groups)
             or sum(groups) != rows or columns % 2):
         raise ModelingError("grouped_int32_requires_integral_expert_rows_and_even_columns")
@@ -148,10 +174,17 @@ def _rewrite(ops: Sequence[OpSpec], gate: OpSpec, capacity: int | Literal["valid
             or users[quant.op_id] != {down.op_id} or activation.deps != (gate.op_id,)
             or quant.deps != (activation.op_id,) or down.deps != (quant.op_id,)):
         raise ModelingError("grouped_int32_requires_exclusive_activation_chain")
-    if (tuple(activation.local_shape) != (rows, width)
+    act_shape = (
+        activation.ports.tensor_outputs[0].shape.value
+        if activation.ports.tensor_outputs and activation.ports.tensor_outputs[0].shape.present
+        else activation.ports.output_layout.value.shape.value
+        if activation.ports.output_layout.present and activation.ports.output_layout.value.shape.present
+        else tuple(activation.local_shape)
+    )
+    if (act_shape != (rows, width)
             or quant.quant.output_format.text_or("") != "int8" or quant.quant.activation_scale_format.text_or("") != "fp32"
             or down.quant.activation_format != Slot.of(DTypeCode.INT8)
-            or down.execution.lowering.matrix_group_rows != groups
+            or _group_rows(down, rows) != groups
             or down.quant.activation_scale_shape.value_or(()) != (rows,)):
         raise ModelingError("grouped_int32_activation_and_down_contract_mismatch")
     # The selected GMM call supplies no scale argument and writes INT32.
@@ -175,7 +208,8 @@ def _rewrite(ops: Sequence[OpSpec], gate: OpSpec, capacity: int | Literal["valid
     gate_quant = replace(
         gate_quant, output_format=Slot.of("int32"), packed_weight_bytes=Slot.of(weight),
         matrix_epilogue=EMPTY_SLOT, activation_scale_bytes=EMPTY_SLOT, activation_scale_shape=EMPTY_SLOT,
-        activation_scale_format=EMPTY_SLOT,
+        activation_scale_format=EMPTY_SLOT, weight_scale_bytes=EMPTY_SLOT, weight_scale_shape=EMPTY_SLOT,
+        weight_scale_format=EMPTY_SLOT,
     )
     gate_semantics = next(iter(gate.semantics.entries), None)
     gate_lowering = replace(
@@ -194,9 +228,10 @@ def _rewrite(ops: Sequence[OpSpec], gate: OpSpec, capacity: int | Literal["valid
             act_group_size=0,
         )
         new_gate_abi = Slot.of(precision)
+        gate_quant = replace(gate_quant, precision_abi_signature=Slot.of(precision.abi_signature))
     new_gate = replace(
         gate, hbm_bytes=read + write, mte2_bytes=read, mte3_bytes=write, vector_ops=0,
-        precision_abi=new_gate_abi, quant=gate_quant,
+        dtype="int32", precision_abi=new_gate_abi, quant=gate_quant,
         semantics=Slot.of(replace(gate_semantics, accum_dtype=DTypeCode.INT32))
         if isinstance(gate_semantics, LinearSemantics) else gate.semantics,
         execution=replace(
@@ -214,6 +249,8 @@ def _rewrite(ops: Sequence[OpSpec], gate: OpSpec, capacity: int | Literal["valid
         structure_subgraph_entries=tuple({
             entry: None for entry in (*lowering.structure_subgraph_entries, *quant_lowering.structure_subgraph_entries)
         }),
+        kernel=Slot.of(SymbolName("npu_dequant_swiglu_quant")),
+        aclnn_symbol=EMPTY_SLOT, native_kinds=(), native_implementation=EMPTY_SLOT,
         native_kind=Slot.of(SymbolName("DequantSwigluQuant")), source=Slot.of(_SOURCE),
         invocation_class=Slot.of("vector"), matrix_group_rows=groups,
     )
@@ -243,19 +280,34 @@ def _rewrite(ops: Sequence[OpSpec], gate: OpSpec, capacity: int | Literal["valid
             activation_quant_mode="dynamic_per_token",
         )
         new_act_abi = Slot.of(precision)
+    act_quant = replace(
+        activation.quant, input_format=Slot.of("int32"), output_format=Slot.of("int8"),
+        activation_scale_format=Slot.of("fp32"), activation_scale_shape=Slot.of((rows,)),
+        activation_scale_bytes=Slot.of(float(rows * _FP32_BYTES)),
+    )
+    if new_act_abi.present:
+        act_quant = replace(act_quant, precision_abi_signature=Slot.of(new_act_abi.value.abi_signature))
+    scale_port = PortName("activation_scales" if "activation_scales" in scale.returns else "output")
+    consumer_ports = replace(
+        activation.ports,
+        input_bindings=Slot.of((
+            PortBindingRecord(producer=NodeId(gate.op_id), port=PortName("output")),
+            PortBindingRecord(producer=NodeId(scale.op_id), port=scale_port),
+        )),
+    )
     consumer = replace(
         activation, deps=(gate.op_id, scale.op_id), recipe=RECIPE, family="dequant_swiglu_quant",
         dtype="int8", source_boundary="kernel", precision_abi=new_act_abi, returns=("activation_scales",),
         flops=0.0, matrix_flops_typed=(), hbm_bytes=0.0, mte2_bytes=0.0,
         mte3_bytes=0.0, vector_ops=0.0, link_bytes=0.0,
-        quant=replace(
-            activation.quant, input_format=Slot.of("int32"), output_format=Slot.of("int8"),
-            activation_scale_format=Slot.of("fp32"), activation_scale_shape=Slot.of((rows,)),
-            activation_scale_bytes=Slot.of(float(rows * _FP32_BYTES)),
-        ),
+        ports=consumer_ports, quant=act_quant,
         execution=replace(
             activation.execution, lowering=lowering, fusion=fusion, matrix=Slot.of(act_matrix),
             operands=Slot.of(act_operands),
+            pointwise=replace(
+                activation.execution.pointwise,
+                activation=Slot.of(activation.execution.pointwise.activation.value_or("swiglu")),
+            ),
         ),
         provenance=activation.provenance.merged(_EVIDENCE),
     )

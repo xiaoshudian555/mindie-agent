@@ -23,7 +23,7 @@ from __future__ import annotations
 import hashlib
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import Field, dataclass, fields, is_dataclass, replace
+from dataclasses import Field, dataclass, field, fields, is_dataclass, replace
 from functools import partial
 from inspect import isclass
 from itertools import islice
@@ -33,6 +33,7 @@ from time import monotonic
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
+    Generic,
     Literal,
     Protocol,
     TypeAlias,
@@ -43,13 +44,23 @@ from typing import (
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.catalog.expert_slots import expert_slot_plan
-from mindie_agent.sim.catalog.ops import comm_op
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir.bindings import assert_non_composite_implementation_id
+from mindie_agent.sim.ir.bindings import (
+    NodeId,
+    assert_non_composite_implementation_id,
+)
 from mindie_agent.sim.ir.ceiling_ir import DualBoundCertificate, EventDagSpec
 from mindie_agent.sim.ir.domain_types import AxisName
+from mindie_agent.sim.ir.feature_plan import StepPhase
+from mindie_agent.sim.ir.graph_rewriter import replace_subgraph_nodes
 from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_contracts import OpShardingContract
+from mindie_agent.sim.ir.op_execution_contracts import (
+    OpExecutionContract,
+    OpLoweringContract,
+    OpMemoryContract,
+)
 from mindie_agent.sim.ir.op_extended_contracts import (
     CollectiveExecutionDeclaration,
     MatrixExecutionDeclaration,
@@ -57,6 +68,7 @@ from mindie_agent.sim.ir.op_extended_contracts import (
     RewriteExecutionDeclaration,
     TransportExecutionDeclaration,
 )
+from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 from mindie_agent.sim.prediction.operators.moe_routing.leaf import RoutingPolicy
 from mindie_agent.sim.prediction.program.stages import (
@@ -109,18 +121,19 @@ from .apply import (
     _die,
     _has_dynamic_weight,
     _materialize_control_deps,
+    _materialize_control_deps_logical,
     _path,
-    _solve_tiles,
+    _solve_tiles_logical,
     _static_weight_value,
     _with_device_group_list,
-    apply_plan,
+    apply_plan_logical,
     primitive_table_digest_token,
-    replay_ops,
+    replay_nodes_logical,
     resolve_scenario,
 )
 from .dual_cert import (
     ResourceChoiceProgram,
-    build_dual_inputs_from_scenario,
+    build_dual_inputs_logical,
     solve_dual_lower_bound,
 )
 from .schema import (
@@ -138,7 +151,33 @@ from .schema import (
     empty_plan,
     plan_sha256,
 )
-from .step_compiler import PreparedStep, StepCompiler, _PreparedGraph, _PrimitiveTrainingStore
+from .step_compiler import (
+    LogicalRankNodes,
+    PreparedStep,
+    StepCompiler,
+    _BridgeWork,
+    _extract_logical_ranks,
+    _node_family_label,
+    _PreparedGraph,
+    _PrimitiveTrainingStore,
+    _resolve_dtype_code,
+    _rewire_node_inputs_for_ports,
+    _step_phase_default,
+    _tensor_logical_bytes,
+    ensure_logical_node,
+    logical_node_to_opspec,
+    logical_operand_ports,
+    node_deps,
+    node_dtype,
+    node_flops,
+    node_hbm_bytes,
+    node_implementation_id,
+    node_layout,
+    node_shape,
+    opspecs_to_logical_nodes,
+    rank_ops_to_logical,
+    with_node_implementation,
+)
 from .verify import (
     _COHORT_PREFIX,
     NS_PER_MS,
@@ -150,23 +189,27 @@ from .verify import (
     VerificationReceipt,
     _bound,
     _combine_replays,
-    _displaced_weight_mte2,
+    _displaced_weight_mte2_logical,
     _ExecutionSummary,
     _IsolatedRecipeKey,
-    _replay_evaluation,
+    _replay_evaluation_logical,
     _ReplayEvaluation,
     _ReplayPricing,
     _ReplayReport,
     _ReplayTopology,
     _ResourceMetrics,
+    _Service,
+    _ServiceReplay,
+    _Site,
+    _SiteServicePricer,
     _StagePhysicalKey,
     _TimelineRow,
     _verify_region_summary_bindings,
-    _work_totals,
-    resolve_catalog_recipe,
+    _work_totals_logical,
+    resolve_catalog_recipe_logical,
     verify_applied_origin_timing,
     verify_occurrence_transport_bounds,
-    verify_plan,
+    verify_plan_logical,
 )
 
 if TYPE_CHECKING:
@@ -174,7 +217,6 @@ if TYPE_CHECKING:
 
     from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalKernelPlan
     from mindie_agent.sim.prediction.runtime.state import _TaskTraceRecord
-    from mindie_agent.sim.prediction.runtime.tile_solver import TileCandidate, TileSolution
     from mindie_agent.sim.schema.hardware import Device
     from mindie_agent.sim.schema.model_types import LayerPlan
     from mindie_agent.sim.schema.scenario import ScenarioContract
@@ -182,7 +224,7 @@ if TYPE_CHECKING:
     from mindie_agent.sim.templates.contracts import BilinearContractionSpec
 
 _ReplayContext: TypeAlias = CanonicalOriginSpine.ReplayContext
-_ReplayPrograms = CanonicalOriginSpine.ReplayPrograms
+_BaseReplayPrograms: TypeAlias = CanonicalOriginSpine.ReplayPrograms
 _ReplayRecipe: TypeAlias = CanonicalOriginSpine.ReplayRecipe
 
 OneShotCollective = CanonicalOriginSpine.OneShotCollective
@@ -194,15 +236,11 @@ _is_target_body_op = CanonicalOriginSpine.is_target_body_op
 discover_layer_cohorts = CanonicalOriginSpine.discover_layer_cohorts
 execute_native_cohort_graph = CanonicalOriginSpine.replay_native_cohort
 operator_costs = CanonicalOriginSpine.replay_operator_costs
-EAGER_MOE_DISPATCH_RECIPES = CanonicalOriginSpine.EAGER_MOE_DISPATCH_RECIPES
-PrefetchDecision = CanonicalOriginSpine.PrefetchDecision
 CanonicalPlan = CanonicalOriginSpine.CanonicalPlan
-HardwareProfile = CanonicalOriginSpine.HardwareProfile
 add_prefetch = CanonicalOriginSpine.add_prefetch
-apply_prefetch_rewrite = CanonicalOriginSpine.apply_prefetch_rewrite
-settle_prefetch_rewrite = CanonicalOriginSpine.settle_prefetch_rewrite
+PrefetchDecision = CanonicalOriginSpine.PrefetchDecision
+HardwareProfile = CanonicalOriginSpine.HardwareProfile
 PrefetchPoolProgram = CanonicalOriginSpine.PrefetchPoolProgram
-register_recipe = CanonicalOriginSpine.register_recipe
 units_for_pool = CanonicalOriginSpine.units_for_pool
 OperatorPlan = CanonicalOriginSpine.OperatorPlan
 PlannedRecipe = CanonicalOriginSpine.PlannedRecipe
@@ -210,6 +248,279 @@ physical_id = CanonicalOriginSpine.physical_id
 physical_key = CanonicalOriginSpine.physical_key
 PrimitiveStore = CanonicalOriginSpine.PrimitiveStore
 bind_stream_owners = CanonicalOriginSpine.bind_stream_owners
+
+_EAGER_MOE_DISPATCH_ROLES: frozenset[str] = frozenset({
+    "expert_dispatch", "expert_quantized_dispatch",
+})
+_EMPTY_BINDINGS: Mapping[str, _ReplayRecipe] = MappingProxyType({})
+_G = TypeVar("_G")
+_PR = TypeVar("_PR")
+
+
+def _empty_bindings() -> Mapping[str, _ReplayRecipe]:
+    return _EMPTY_BINDINGS
+
+
+def _make_planned_preparer(
+    planned_prepare: Callable[[_PR, OpSpec, _G], tuple[OpSpec, _ReplayRecipe]],
+    planned_cls: type[_PR],
+) -> Callable[[_ReplayRecipe, OpSpec, _G], tuple[OpSpec, _ReplayRecipe] | None]:
+    def _try_prepare(bound: _ReplayRecipe, op: OpSpec, geometry: _G) -> tuple[OpSpec, _ReplayRecipe] | None:
+        if isinstance(bound, planned_cls):
+            return planned_prepare(bound, op, geometry)
+        return None
+
+    return _try_prepare
+
+
+@dataclass(frozen=True, slots=True)
+class _TypedReplayPrograms(Generic[_G]):
+    """Immutable typed implementation-ID overlay over ``CanonicalOriginSpine.ReplayPrograms``."""
+
+    base: _BaseReplayPrograms
+    _prepare_base: Callable[[OpSpec, _G], tuple[OpSpec, _ReplayRecipe]]
+    _try_prepare_planned: Callable[[_ReplayRecipe, OpSpec, _G], tuple[OpSpec, _ReplayRecipe] | None]
+    _impl_bindings: Mapping[str, _ReplayRecipe] = field(default_factory=_empty_bindings)
+
+    @property
+    def recipes(self) -> dict[str, _ReplayRecipe]:
+        if not self._impl_bindings:
+            return dict(self.base.recipes)
+        return {**self.base.recipes, **self._impl_bindings}
+
+    @property
+    def families(self) -> dict[str, _ReplayRecipe]:
+        return self.base.families
+
+    @property
+    def default(self) -> _ReplayRecipe | None:
+        return self.base.default
+
+    def _bound_for(self, op: OpSpec) -> _ReplayRecipe | None:
+        lowering = op.execution.lowering
+        if lowering.implementation.present and lowering.implementation.value in self._impl_bindings:
+            return self._impl_bindings[lowering.implementation.value]
+        if lowering.abi_id.present and lowering.abi_id.value in self._impl_bindings:
+            return self._impl_bindings[lowering.abi_id.value]
+        return None
+
+    def select(self, op: OpSpec, /) -> _ReplayRecipe:
+        bound = self._bound_for(op)
+        if bound is not None:
+            return bound
+        return self.base.select(op)
+
+    def prepare(self, op: OpSpec, geometry: _G, /) -> tuple[OpSpec, _ReplayRecipe]:
+        bound = self._bound_for(op)
+        if bound is not None:
+            planned = self._try_prepare_planned(bound, op, geometry)
+            if planned is not None:
+                return planned
+            if bound is self.base:
+                return self._prepare_base(op, geometry)
+            return op, bound
+        return self._prepare_base(op, geometry)
+
+    def expand(self, ops: tuple[OpSpec, ...], /) -> tuple[OpSpec, ...]:
+        if not any(self._bound_for(op) is not None for op in ops):
+            return self.base.expand(ops)
+        return tuple(
+            child for op in ops
+            for child in ((op,) if self._bound_for(op) is not None else self.base.expand((op,)))
+        )
+
+
+class _BoundGraphEval(Protocol):
+    def __call__(
+        self, case: Case, graphs: _Graphs, *, external_inputs: Mapping[str, float],
+        evaluation: _ReplayContext, isolated: bool, include_submission: bool,
+        trace_limit: int, fast_span_only: bool,
+        timeline_replicas: Sequence[int] | None = None,
+        stream_plans: Sequence[StreamPlan] | None = None,
+    ) -> _ReplayReport: ...
+
+
+class _BoundCohortEval(Protocol):
+    def __call__(
+        self, case: Case, graphs: _Graphs, *, cohort_plan: LayerCohortPlan,
+        external_inputs: Mapping[str, float], evaluation: _ReplayContext,
+        include_submission: bool, isolated: bool, trace_limit: int, compact: bool,
+        fast_span_only: bool, stream_plans: Sequence[StreamPlan] | None = None,
+        timeline_replicas: Sequence[int] | None = None,
+    ) -> tuple[_ReplayReport, bool, Mapping[str, str]]: ...
+
+
+class _BoundDiffCostEval(Protocol):
+    def __call__(
+        self, case: Case, ops: tuple[OpSpec, ...], evaluation: _ReplayContext,
+    ) -> list[tuple[int, str, float, dict[str, float]]]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _BoundPrograms:
+    """Non-generic typed runner over ``_TypedReplayPrograms`` (zero Layer-4 imports)."""
+
+    base: _BaseReplayPrograms
+    _impl_bindings: Mapping[str, _ReplayRecipe]
+    _select: Callable[[OpSpec], _ReplayRecipe]
+    _eval_graph: _BoundGraphEval
+    _eval_cohort: _BoundCohortEval
+    _eval_diff_costs: _BoundDiffCostEval
+    _make_site_pricer: Callable[[Case, _ReplayContext], _SiteServicePricer]
+
+    @property
+    def recipes(self) -> dict[str, _ReplayRecipe]:
+        if not self._impl_bindings:
+            return dict(self.base.recipes)
+        return {**self.base.recipes, **self._impl_bindings}
+
+    @property
+    def families(self) -> dict[str, _ReplayRecipe]:
+        return self.base.families
+
+    @property
+    def default(self) -> _ReplayRecipe | None:
+        return self.base.default
+
+    def select(self, op: OpSpec, /) -> _ReplayRecipe:
+        return self._select(op)
+
+    def with_bindings(self, extra: Mapping[str, _ReplayRecipe]) -> _BoundPrograms:
+        if not extra:
+            return self
+        return _make_bound_programs(self.base, MappingProxyType({**self._impl_bindings, **extra}))
+
+
+_ReplayPrograms: TypeAlias = _BaseReplayPrograms | _BoundPrograms
+
+
+def _make_bound_programs(
+    base: _BaseReplayPrograms,
+    bindings: Mapping[str, _ReplayRecipe] = _EMPTY_BINDINGS,
+) -> _BoundPrograms:
+    typed = _TypedReplayPrograms(
+        base, base.prepare, _make_planned_preparer(PlannedRecipe.prepare, PlannedRecipe), bindings,
+    )
+
+    def eval_graph(
+        case: Case, graphs: _Graphs, *, external_inputs: Mapping[str, float],
+        evaluation: _ReplayContext, isolated: bool, include_submission: bool,
+        trace_limit: int, fast_span_only: bool,
+        timeline_replicas: Sequence[int] | None = None,
+        stream_plans: Sequence[StreamPlan] | None = None,
+    ) -> _ReplayReport:
+        report = CanonicalOriginSpine.evaluate_graph_costs(
+            case, graphs, recipes=typed, external_inputs=external_inputs, evaluation=evaluation,
+            isolated=isolated, include_submission=include_submission, trace_limit=trace_limit,
+            fast_span_only=fast_span_only, timeline_replicas=timeline_replicas, stream_plans=stream_plans,
+        )
+        if not _is_graph_report(report):
+            raise ModelingError("rewrite_graph_report_duration_missing")
+        return report
+
+    def eval_cohort(
+        case: Case, graphs: _Graphs, *, cohort_plan: LayerCohortPlan,
+        external_inputs: Mapping[str, float], evaluation: _ReplayContext,
+        include_submission: bool, isolated: bool, trace_limit: int, compact: bool,
+        fast_span_only: bool, stream_plans: Sequence[StreamPlan] | None = None,
+        timeline_replicas: Sequence[int] | None = None,
+    ) -> tuple[_ReplayReport, bool, Mapping[str, str]]:
+        raw_report, reduced_map, op_rep_map = execute_native_cohort_graph(
+            case, graphs, recipes=typed, evaluation=evaluation, cohort_plan=cohort_plan,
+            external_inputs=external_inputs, include_submission=include_submission,
+            isolated=isolated, trace_limit=trace_limit, compact=compact,
+            fast_span_only=fast_span_only, stream_plans=stream_plans,
+            timeline_replicas=timeline_replicas,
+        )
+        if not _is_graph_report(raw_report):
+            raise ModelingError("rewrite_cohort_report_duration_missing")
+        return raw_report, reduced_map is not None, op_rep_map
+
+    def eval_diff_costs(
+        case: Case, ops: tuple[OpSpec, ...], evaluation: _ReplayContext,
+    ) -> list[tuple[int, str, float, dict[str, float]]]:
+        oc = operator_costs(case, ops, recipes=typed, evaluation=evaluation, replica=0)
+        rows: list[tuple[int, str, float, dict[str, float]]] = []
+        for row in oc["operators"]:
+            raw_stage = row["operator"].get("stage")
+            r_stage = int(raw_stage or 0) if isinstance(raw_stage, (int, float, str)) else 0
+            rows.append((r_stage, str(row["physical_id"]), float(row["duration_ms"]), dict(row.get("serviced") or {})))
+        return rows
+
+    def make_site_pricer(case: Case, evaluation: _ReplayContext) -> _SiteServicePricer:
+        def price_sites(
+            site_graphs: Mapping[str, Mapping[int, Sequence[OpSpec]]],
+            streams: Sequence[StreamPlan] | None,
+        ) -> dict[_Site, _Service]:
+            price_site = partial(
+                operator_costs, case, recipes=typed, evaluation=evaluation, stream_plans=streams,
+            )
+            return {
+                (row["replica"], op_id): row["serviced"]
+                for op_id, site in site_graphs.items()
+                for row in price_site(site)["operators"]
+            }
+
+        return price_sites
+
+    return _BoundPrograms(
+        base=base,
+        _impl_bindings=bindings,
+        _select=typed.select,
+        _eval_graph=eval_graph,
+        _eval_cohort=eval_cohort,
+        _eval_diff_costs=eval_diff_costs,
+        _make_site_pricer=make_site_pricer,
+    )
+
+
+def _as_bound_programs(book: _ReplayPrograms) -> _BoundPrograms:
+    return book if isinstance(book, _BoundPrograms) else _make_bound_programs(book)
+
+
+def _bound_program_for(node: LogicalOpNode, book: _ReplayPrograms) -> tuple[str, _ReplayRecipe | None]:
+    """Resolve typed implementation identifier and bound replay recipe via lowering contracts."""
+    impl_id = node_implementation_id(node)
+    if not impl_id:
+        return "", None
+    return impl_id, book.recipes.get(impl_id)
+
+
+def _bridge_node_op(
+    node: LogicalOpNode,
+    *,
+    default_phase: StepPhase = "decode",
+    orig: OpSpec | None = None,
+    work: _BridgeWork | None = None,
+) -> OpSpec:
+    """# TEMP_B2_TO_B4_BRIDGE: adapt one SSA LogicalOpNode to OpSpec for unmigrated prediction engines."""
+    clear_tag = (
+        node.execution.transport.present
+        and node.execution.transport.value.device_group_list_elide_d2h.value_or(False)
+        and node.execution.lowering.implementation.value_or("").startswith("rewrite_device_counts:")
+    )
+    return logical_node_to_opspec(
+        node, default_phase=default_phase, original=orig, work=work, clear_dispatch_tag=clear_tag,
+    )
+
+
+def _bridge_graphs(
+    graphs: _LogicalGraphs,
+    work_by_site: Mapping[tuple[int, str], _BridgeWork],
+    orig_by_site: Mapping[tuple[int, str], OpSpec],
+) -> dict[int, tuple[OpSpec, ...]]:
+    """# TEMP_B2_TO_B4_BRIDGE: adapt per-rank SSA graphs to OpSpec dicts at prediction boundaries."""
+    phase = _step_phase_default(tuple((rep, tuple(nodes)) for rep, nodes in graphs.items()))
+    return {
+        rep: tuple(
+            _bridge_node_op(
+                node, default_phase=phase, orig=orig_by_site.get((rep, node.op_id)),
+                work=work_by_site.get((rep, node.op_id)),
+            )
+            for node in nodes
+        )
+        for rep, nodes in graphs.items()
+    }
 
 _EMPTY_REWRITE = RewriteExecutionDeclaration()
 _EMPTY_TRANSPORT = TransportExecutionDeclaration()
@@ -232,6 +543,7 @@ _DIFF_OP_OVERLAP_EPS_MS = 1e-9
 
 
 _Graphs = Mapping[int, Sequence[OpSpec]]
+_LogicalGraphs = Mapping[int, Sequence[LogicalOpNode]]
 _WorkTotals = dict[tuple[str, str], float]
 _RoutingMoments = tuple[float, float]
 _ResourceCounter = defaultdict[str, float]
@@ -245,11 +557,9 @@ _BindResidualNorm = Callable[
     [tuple[OpSpec, ...], set[str]], tuple[Sequence[OpSpec], Mapping[str, frozenset[str]]],
 ]
 _BoundReplay: TypeAlias = """tuple[
-    dict[int, tuple[OpSpec, ...]], _ReplayPrograms, tuple[FusedRegionSummary, ...],
+    dict[int, tuple[LogicalOpNode, ...]], dict[tuple[int, str], _BridgeWork], dict[tuple[int, str], OpSpec],
+    _BoundPrograms, tuple[FusedRegionSummary, ...],
     tuple[StreamPlan, ...], tuple[str, ...], tuple[OpBindingState, ...],
-]"""
-_ServiceReplay: TypeAlias = """tuple[
-    _Graphs, _ReplayPrograms, _ReplayPrograms, _ReplayContext, float | None,
 ]"""
 _Estimate: TypeAlias = """tuple[
     int, int, StepEvaluation, StepEvaluation, _ServiceReplay | None,
@@ -271,16 +581,12 @@ def _evaluate_graph(
     isolated: bool, include_submission: bool, trace_limit: int, fast_span_only: bool,
     timeline_replicas: Sequence[int] | None = None, stream_plans: Sequence[StreamPlan] | None = None,
 ) -> _ReplayReport:
-    evaluate = partial(CanonicalOriginSpine.evaluate_graph_costs, case, graphs,
-                       recipes=recipes, evaluation=evaluation)
-    report = evaluate(
-        external_inputs=external_inputs, isolated=isolated, include_submission=include_submission,
-        trace_limit=trace_limit, fast_span_only=fast_span_only, timeline_replicas=timeline_replicas,
-        stream_plans=stream_plans,
+    return _as_bound_programs(recipes)._eval_graph(
+        case, graphs, external_inputs=external_inputs, evaluation=evaluation,
+        isolated=isolated, include_submission=include_submission,
+        trace_limit=trace_limit, fast_span_only=fast_span_only,
+        timeline_replicas=timeline_replicas, stream_plans=stream_plans,
     )
-    if not _is_graph_report(report):
-        raise ModelingError("rewrite_graph_report_duration_missing")
-    return report
 
 
 def _is_resource_values(value: _ReportValue) -> TypeGuard[Mapping[str, float]]:
@@ -316,13 +622,9 @@ def _context_cost(context: _ReplayContext) -> _ReplayPricing:
 
 
 _merge_replay_evaluations: Callable[[Sequence[_ReplayEvaluation]], _ReplayEvaluation | None] = _combine_replays
-_solve_replay_tiles: Callable[
-    [ResolvedScenario, int, OpSpec, TilePipelineSpec, StreamPlan | None], tuple[TileSolution, TileCandidate],
-] = _solve_tiles
 _scenario_die: Callable[[ResolvedScenario, int, int], Device] = _die
 _scenario_path: Callable[[ResolvedScenario, int, int], DatapathCapabilitySpec | None] = _path
 _plan_digest_token: Callable[[PrimitiveTable | Literal[False] | None], str | None] = primitive_table_digest_token
-_operator_work_totals: Callable[[Sequence[OpSpec]], _WorkTotals] = _work_totals
 
 
 class _PrefetchHardware(Protocol):
@@ -358,15 +660,23 @@ _cohort_with_signature: _ReplaceCohort = replace
 _rewrite_references: Callable[[SelectTemplate | PipelineTiles | WeightPrefetch], Iterable[OpRef]] = _references
 
 
-def catalog_recipe_id(
-    replica: int, op: OpSpec, template: TemplateBinding | None, summary: FusedRegionSummary,
+def catalog_recipe_id_logical(
+    replica: int, node: LogicalOpNode, template: TemplateBinding | None, summary: FusedRegionSummary,
 ) -> str:
     """Content-address bound catalog recipes so isolated caches never collide."""
     digest = _recipe_content_digest((summary, template))
-    return f"rewrite_template:{replica}:{op.op_id}:{digest}"
+    return f"rewrite_template:{replica}:{node.op_id}:{digest}"
 
 
-def _static_weight_bytes(target: OpSpec) -> int:
+def catalog_recipe_id(
+    replica: int, op: LogicalOpNode | OpSpec, template: TemplateBinding | None, summary: FusedRegionSummary,
+) -> str:
+    """# TEMP_B2_TO_B4_BRIDGE: accept LogicalOpNode or legacy OpSpec."""
+    node, _ = ensure_logical_node(op)
+    return catalog_recipe_id_logical(replica, node, template, summary)
+
+
+def _static_weight_bytes(target: LogicalOpNode) -> int:
     extent = _static_weight_value(target).value_or(0)
     if not isfinite(extent) or extent < 1 or _has_dynamic_weight(target):
         raise ModelingError(f"rewrite_prefetch_weight_extent_required:{target.op_id}")
@@ -411,11 +721,12 @@ def _rewrite_prefetch_recipe(
             copy_work[mte2_key] = float(mte2_moved)
         eff_units = len(unit_ids) if unit_ids else (units if units > 0 else units_for_pool(context, pool))
         pool_names = dict(context.pool_names)
+        bound_pool = pool_names.get(pool) or pool
         return build_pool_program(
             float(amount), eff_units,
             caps={names["hbm"]: float(decision.spare_bytes_per_ms)},
             priority=decision.priority, work_resource=copy_work,
-            pool_name=pool_names.get(pool, pool), unit_ids=unit_ids or None,
+            pool_name=bound_pool, unit_ids=unit_ids or None,
         )
 
     return PlannedRecipe(lambda _op, _geom: OperatorPlan(work, program, metadata={"optimizer_prefetch": True}))
@@ -427,114 +738,231 @@ class _TrafficRewriteRecipe(Protocol):
     def traffic_rewrite_capable(self) -> bool: ...
 
 
-def bind_prefetch_ops(
-    case: Case, replica: int, ops: Sequence[OpSpec], book: _ReplayPrograms,
-    leases: Sequence[PrefetchLease], hardware: _PrefetchHardware | Callable[[int], _PrefetchHardware],
-) -> tuple[tuple[OpSpec, ...], _ReplayPrograms]:
-    """Lower prefetch leases onto ``ops`` and register replica-scoped recipes."""
+def bind_prefetch_ops_logical(
+    case: Case,
+    replica: int,
+    nodes: Sequence[LogicalOpNode],
+    book: _ReplayPrograms,
+    leases: Sequence[PrefetchLease],
+    hardware: _PrefetchHardware | Callable[[int], _PrefetchHardware],
+    *,
+    work_map: Mapping[str, _BridgeWork] = MappingProxyType({}),
+    orig_map: Mapping[str, OpSpec] = MappingProxyType({}),
+) -> tuple[tuple[LogicalOpNode, ...], dict[str, _BridgeWork], _BoundPrograms]:
+    """[Cohesive-Pipeline] Pure SSA prefetch lease lowering via ``ir/graph_rewriter.replace_subgraph_nodes``."""
     del case
+    cur_nodes = tuple(nodes)
+    cur_work = dict(work_map)
+    typed_book = _as_bound_programs(book)
     scoped = tuple(lease for lease in leases if lease.replica == replica)
     if not scoped:
-        return tuple(ops), book
-    plan = CanonicalPlan(ops=tuple(ops), book=book)
+        return cur_nodes, cur_work, typed_book
+    extra_bindings: dict[str, _ReplayRecipe] = {}
     for lease in scoped:
-        target = next((op for op in plan.ops if op.op_id == lease.target_op), None)
+        by_id = {n.op_id: n for n in cur_nodes}
+        target = by_id.get(lease.target_op)
         if target is None:
             raise ModelingError(f"rewrite_prefetch_target_missing:{lease.target_op}")
-        if not any(op.op_id == lease.window_anchor_op for op in plan.ops):
+        if lease.window_anchor_op not in by_id:
             raise ModelingError(f"rewrite_prefetch_anchor_missing:{lease.window_anchor_op}")
-        selected = plan.book.select(target)
+        target_work = cur_work.get(target.op_id)
+        target_orig = orig_map.get(target.op_id)
+        target_op = logical_node_to_opspec(target, original=target_orig, work=target_work)
+        selected = typed_book.select(target_op)
         if not isinstance(selected, _TrafficRewriteRecipe) or not selected.traffic_rewrite_capable:
             raise ModelingError(f"rewrite_prefetch_recipe_unbound:{target.op_id}")
         amount = lease.max_bytes
         weight = _static_weight_bytes(target)
-        if not 0 < amount <= min(weight, target.hbm_bytes):
+        target_hbm = node_hbm_bytes(target, target_work)
+        if not 0 < amount <= min(weight, target_hbm):
             raise ModelingError(f"rewrite_prefetch_exceeds_weight_access:{target.op_id}:{amount}:{weight}")
+        prefetch_id = f"prefetch_W_{target.op_id}"
+        release_id = f"release_W_{target.op_id}"
+        if prefetch_id in by_id or release_id in by_id:
+            raise ModelingError(f"rewrite_prefetch_duplicate_target:{target.op_id}")
         stage_hw = hardware(target.stage) if callable(hardware) else hardware
         decision = PrefetchDecision(
             target.op_id, (lease.port_name,), weight, amount, amount, max(0, weight - amount),
             amount, 0, stage_hw.hbm_bytes_per_ms, 0, True, "", (), priority=PREFETCH_PRIORITY,
         )
-        if not isinstance(stage_hw, HardwareProfile):
-            stage_hw = HardwareProfile(stage_hw.hbm_bytes_per_ms, stage_hw.prefetch_units)
-        if (added := add_prefetch(plan, decision, stage_hw)) is None:
+        hw_profile = (
+            stage_hw if isinstance(stage_hw, HardwareProfile)
+            else HardwareProfile(stage_hw.hbm_bytes_per_ms, stage_hw.prefetch_units)
+        )
+        added = add_prefetch(CanonicalPlan((target_op,), typed_book.base, ()), decision, hw_profile)
+        if added is None:
             raise ModelingError(f"rewrite_prefetch_duplicate_target:{target.op_id}")
-        plan, prefetch_id = added
-        if (settled := settle_prefetch_rewrite(plan, decision, prefetch_id, amount)) is None:
-            raise ModelingError(f"rewrite_prefetch_settlement_failed:{target.op_id}")
-        plan = apply_prefetch_rewrite(plan, settled, prefetch_id)
-        consumer = next((op for op in plan.ops if op.op_id == target.op_id), None)
-        prefetch_op = next((op for op in plan.ops if op.op_id == prefetch_id), None)
-        holders = dict(plan.pool_holders)
-        holder = holders.get(prefetch_id)
-        if consumer is None or prefetch_op is None or holder is None:
+        added_plan, _ = added
+        holder = next((h for pid, h in added_plan.pool_holders if pid == prefetch_id), None)
+        rel_recipe = added_plan.book.recipes.get(release_id)
+        if holder is None or rel_recipe is None:
             raise ModelingError(f"rewrite_prefetch_binding_incomplete:{target.op_id}")
-        mte2_moved, rem_packed = _displaced_weight_mte2(consumer, amount)
+        mte2_moved, rem_packed = _displaced_weight_mte2_logical(
+            target, amount, work=target_work, original=target_orig,
+        )
         unit_ids = tuple(int(u) for u in (lease.physical_unit_ids or ()))
         dma_recipe = _rewrite_prefetch_recipe(
             decision, partial(PrefetchPoolProgram, holder), amount, mte2_moved,
             lease.pool, unit_ids, int(lease.physical_units or 0),
         )
-        assert isinstance(dma_recipe, PlannedRecipe)
-        plan = replace(plan, book=register_recipe(plan.book, prefetch_op.recipe, dma_recipe))
-        new_ops = []
-        for op in plan.ops:
-            if op.op_id == prefetch_id:
-                new_ops.append(replace(op, deps=(lease.window_anchor_op,), stream=target.stream, hbm_bytes=float(amount), mte2_bytes=mte2_moved))
-            elif op.op_id == target.op_id and mte2_moved > 0.0:
-                quant = op.quant
-                if rem_packed is not None:
-                    quant = replace(quant, packed_weight_bytes=Slot.of(rem_packed))
-                new_ops.append(replace(op, mte2_bytes=max(0.0, op.mte2_bytes - mte2_moved), quant=quant))
-            elif op.family == "release" and target.op_id in op.deps:
-                new_ops.append(replace(op, stream=target.stream))
-            else:
-                new_ops.append(op)
-        plan = replace(plan, ops=tuple(new_ops))
-    generated = {op.recipe for op in plan.ops if op.family in {"prefetch", "release"}}
-    book = plan.book
-    for name in generated:
-        book = register_recipe(book, f"{name}:r{replica}", plan.book.recipes[name])
-    return tuple(replace(op, recipe=f"{op.recipe}:r{replica}") if op.recipe in generated else op for op in plan.ops), book
+        prefetch_impl = f"{prefetch_id}:r{replica}"
+        release_impl = f"{release_id}:r{replica}"
+        extra_bindings[prefetch_impl] = dma_recipe
+        extra_bindings[release_impl] = rel_recipe
+
+        raw_layout = node_layout(target, target_work).strip().lower()
+        prefetch_layout = (
+            "nz" if raw_layout == "fractal_nz"
+            else raw_layout if raw_layout in {"contiguous", "nd", "nz", "strided", "view"}
+            else "contiguous"
+        )
+        target_dtype_str = node_dtype(target, target_work)
+        dt_code = _resolve_dtype_code(target_dtype_str)
+        pool_memory = OpMemoryContract(pointer_stable=Slot.of(True))
+        prefetch_node = LogicalOpNode(
+            op_id=prefetch_id,
+            semantic_kind="prefetch",
+            layer_idx=target.layer_idx,
+            role=target.role,
+            logical_inputs=(),
+            logical_outputs=(TensorSpec("output", (1,), dt_code, _tensor_logical_bytes((1,), dt_code)),),
+            data_deps=(lease.window_anchor_op,),
+            control_deps=(),
+            quant_role="prefetch",
+            execution=OpExecutionContract(
+                memory=pool_memory,
+                lowering=OpLoweringContract(implementation=Slot.of(prefetch_impl)),
+            ),
+            stage=target.stage,
+            requests=(),
+            stream=target.stream,
+        )
+        lowering = target.execution.lowering
+        rw = lowering.resource_work.value_or(_EMPTY_WORK)
+        rw = replace(rw, mte1_bytes=rw.mte1_bytes + amount)
+        updated_exec = replace(target.execution, lowering=replace(lowering, resource_work=Slot.of(rw)))
+        updated_quant = target.quant
+        if mte2_moved > 0.0 and rem_packed is not None:
+            updated_quant = replace(updated_quant, packed_weight_bytes=Slot.of(rem_packed))
+        entries = (*logical_operand_ports(target, by_id), (prefetch_id, f"{prefetch_id}:out"))
+        updated_consumer = _rewire_node_inputs_for_ports(
+            replace(
+                target,
+                data_deps=_ordered_unique((*target.data_deps, prefetch_id)),
+                quant=updated_quant,
+                execution=updated_exec,
+            ),
+            entries,
+        )
+        release_node = LogicalOpNode(
+            op_id=release_id,
+            semantic_kind="release",
+            layer_idx=target.layer_idx,
+            role=target.role,
+            logical_inputs=(),
+            logical_outputs=(TensorSpec("output", (1,), dt_code, _tensor_logical_bytes((1,), dt_code)),),
+            data_deps=(target.op_id, prefetch_id),
+            control_deps=(),
+            quant_role="release",
+            execution=OpExecutionContract(
+                memory=pool_memory,
+                lowering=OpLoweringContract(implementation=Slot.of(release_impl)),
+            ),
+            stage=target.stage,
+            requests=(),
+            stream=target.stream,
+        )
+        cur_nodes, _ = replace_subgraph_nodes(
+            cur_nodes,
+            (target,),
+            (prefetch_node, updated_consumer, release_node),
+            {NodeId(target.op_id): NodeId(target.op_id)},
+            rank=replica,
+            preserve_shape=False,
+            preserve_dtype=False,
+        )
+        cur_work[prefetch_id] = _BridgeWork(
+            hbm_bytes=float(amount), mte2_bytes=mte2_moved, dtype=target_dtype_str,
+            family="prefetch", layout=prefetch_layout, shape_dims=(1,), semantic_dims=(1,),
+            padded_dims=(1,), launch_dims=(1,),
+        )
+        cur_work[release_id] = _BridgeWork(
+            dtype=target_dtype_str, family="release", layout=prefetch_layout,
+            shape_dims=(1,), semantic_dims=(1,), padded_dims=(1,), launch_dims=(1,),
+        )
+        if target_work is not None:
+            cur_work[target.op_id] = replace(
+                target_work,
+                hbm_bytes=max(0.0, float(target_work.hbm_bytes - amount)),
+                mte2_bytes=max(0.0, float(target_work.mte2_bytes - mte2_moved)) if mte2_moved > 0.0 else target_work.mte2_bytes,
+            )
+    return cur_nodes, cur_work, typed_book.with_bindings(extra_bindings)
 
 
-def bind_prefetch_streams(
-    graphs: Mapping[int, Sequence[OpSpec]], streams: Sequence[StreamPlan], leases: Sequence[PrefetchLease],
+def bind_prefetch_ops(
+    case: Case, replica: int, ops: Sequence[OpSpec], book: _ReplayPrograms,
+    leases: Sequence[PrefetchLease], hardware: _PrefetchHardware | Callable[[int], _PrefetchHardware],
+) -> tuple[tuple[OpSpec, ...], _BoundPrograms]:
+    """# TEMP_B2_TO_B4_BRIDGE: delegate prefetch op binding to pure SSA ``bind_prefetch_ops_logical``."""
+    nodes, works, origs = opspecs_to_logical_nodes(ops)
+    updated, updated_work, updated_book = bind_prefetch_ops_logical(
+        case, replica, nodes, book, leases, hardware, work_map=works, orig_map=origs,
+    )
+    phase = _step_phase_default(((replica, updated),))
+    return (
+        tuple(
+            logical_node_to_opspec(n, default_phase=phase, original=origs.get(n.op_id), work=updated_work.get(n.op_id))
+            for n in updated
+        ),
+        updated_book,
+    )
+
+
+def bind_prefetch_streams_logical(
+    graphs: _LogicalGraphs, streams: Sequence[StreamPlan], leases: Sequence[PrefetchLease],
 ) -> tuple[StreamPlan, ...]:
-    """Attach generated prefetch/release ops and cross-stream anchor events scoped by ``(replica, op_id)``."""
+    """Attach generated prefetch/release SSA nodes and cross-stream anchor events per ``(replica, op_id)``."""
     if not streams or not leases:
         return tuple(streams)
     lease_by_site = {(lease.replica, lease.target_op): lease for lease in leases}
     updated = []
     for plan in streams:
         replica = plan.rank
-        ops = graphs.get(replica, ())
+        nodes = graphs.get(replica) or ()
         targets = {target_op: lease for (rep, target_op), lease in lease_by_site.items() if rep == replica}
-        if not ops or not targets:
+        if not nodes or not targets:
             updated.append(plan)
             continue
         assign, events = dict(plan.assignments), list(plan.events)
         edges = {(ev.record_after, wait) for ev in events for wait in ev.wait_before}
-        for op in ops:
-            if op.family == "prefetch":
-                target = next((t for t in targets if any(o.op_id == t and op.op_id in o.deps for o in ops)), None)
+        for node in nodes:
+            if node.semantic_kind == "prefetch":
+                target = next((t for t in targets if any(o.op_id == t and node.op_id in node_deps(o) for o in nodes)), None)
                 if target is None:
                     continue
-                target_stream = assign.get(target, MAIN_STREAM)
-                assign[op.op_id] = target_stream
+                target_stream = assign.get(target) or MAIN_STREAM
+                assign[node.op_id] = target_stream
                 anchor = targets[target].window_anchor_op
-                anchor_stream = assign.get(anchor, MAIN_STREAM)
-                if anchor_stream != target_stream and (anchor, op.op_id) not in edges:
+                anchor_stream = assign.get(anchor) or MAIN_STREAM
+                if anchor_stream != target_stream and (anchor, node.op_id) not in edges:
                     events.append(StreamEvent(
-                        event_id=f"prefetch:r{replica}:{anchor}->{op.op_id}",
+                        event_id=f"prefetch:r{replica}:{anchor}->{node.op_id}",
                         record_stream=anchor_stream, record_after=anchor,
-                        wait_stream=target_stream, wait_before=(op.op_id,),
+                        wait_stream=target_stream, wait_before=(node.op_id,),
                     ))
-                    edges.add((anchor, op.op_id))
-            elif op.family == "release" and (target := next((dep for dep in op.deps if dep in targets), None)) is not None:
-                assign[op.op_id] = assign.get(target, MAIN_STREAM)
+                    edges.add((anchor, node.op_id))
+            elif node.semantic_kind == "release" and (target := next((dep for dep in node_deps(node) if dep in targets), None)) is not None:
+                assign[node.op_id] = assign.get(target) or MAIN_STREAM
         updated.append(replace(plan, assignments=tuple(assign.items()), events=tuple(events)))
     return tuple(updated)
+
+
+def bind_prefetch_streams(
+    graphs: Mapping[int, Sequence[OpSpec]], streams: Sequence[StreamPlan], leases: Sequence[PrefetchLease],
+) -> tuple[StreamPlan, ...]:
+    """# TEMP_B2_TO_B4_BRIDGE: delegate prefetch stream binding to pure SSA core."""
+    logical_graphs = {rep: opspecs_to_logical_nodes(ops)[0] for rep, ops in graphs.items()}
+    return bind_prefetch_streams_logical(logical_graphs, streams, leases)
 _DEFAULT_REPLAY_OPTIONS = ReplayOptions()
 
 
@@ -585,13 +1013,18 @@ class StepArchetype:
     multiplicity: int
     structural_key: str
     ops: tuple[OpSpec, ...]
+    nodes: tuple[LogicalOpNode, ...] = ()
+
+
 @dataclass(frozen=True, slots=True)
 class _Seed:
     scenario: ResolvedScenario
     book: _ReplayPrograms
     evaluation: OriginStepEvaluation
     archetypes: tuple[StepArchetype, ...]
-    layers: dict[int, dict[int, tuple[OpSpec, ...]]]
+    layers: dict[int, dict[int, tuple[LogicalOpNode, ...]]]
+    work_by_site: dict[tuple[int, str], _BridgeWork]
+    orig_by_site: dict[tuple[int, str], OpSpec]
     sites: dict[str, set[int]]
     work: dict[int, dict[tuple[str, str], float]]
     layer_work: dict[int, dict[int, dict[tuple[str, str], float]]]
@@ -893,40 +1326,63 @@ _ArchetypeBucketKey = tuple[tuple[tuple[Hashable, ...], ...], tuple[tuple[int, b
 # Catalog replay uses the same canonicalization for physical declarations.
 
 
-def _archetype_op_signature(op: OpSpec, local_idx: Mapping[str, int], op_layer: Mapping[str, int]) -> tuple[Hashable, ...]:
+def _archetype_node_signature(
+    node: LogicalOpNode,
+    local_idx: Mapping[str, int],
+    op_layer: Mapping[str, int],
+    *,
+    default_phase: StepPhase,
+    orig: OpSpec | None,
+    work: _BridgeWork | None,
+) -> tuple[Hashable, ...]:
     norm_deps = tuple(
         ("local", local_idx[dep]) if dep in local_idx
-        else ("layer_delta", op.layer - op_layer[dep]) if dep in op_layer
+        else ("layer_delta", node.layer_idx - op_layer[dep]) if dep in op_layer
         else ("ext",)
-        for dep in op.deps
+        for dep in node_deps(node)
     )
-    return (physical_key(op), op.stage, op.stream, norm_deps)
+    op = _bridge_node_op(node, default_phase=default_phase, orig=orig, work=work)
+    return (physical_key(op), node.stage, node.stream, norm_deps)
 
 
 def _first_archetype_layer(item: tuple[_ArchetypeBucketKey, list[int]]) -> int:
     return item[1][0]
 
 
-def intern_step_archetypes(ops: tuple[OpSpec, ...],
-                           max_archetypes: int = DEFAULT_MAX_ARCHETYPES) -> tuple[StepArchetype, ...]:
-    """Intern homogeneous interior layers with equivalent physical work, traffic, and topology."""
+def intern_step_archetypes_logical(
+    nodes: tuple[LogicalOpNode, ...],
+    max_archetypes: int = DEFAULT_MAX_ARCHETYPES,
+    *,
+    work_map: Mapping[str, _BridgeWork] = MappingProxyType({}),
+    orig_map: Mapping[str, OpSpec] = MappingProxyType({}),
+) -> tuple[StepArchetype, ...]:
+    """Intern homogeneous interior SSA layers with equivalent physical work, traffic, and topology."""
     if type(max_archetypes) is not int or max_archetypes < 1:
         raise ModelingError("rewrite_archetype_budget_invalid")
-    by_layer = _layers(ops)
-    op_layer = {op.op_id: op.layer for op in ops}
+    by_layer = _layers_logical(nodes)
+    op_layer = {node.op_id: node.layer_idx for node in nodes}
+    default_phase = _step_phase_default(((0, nodes),))
     stage_layers: dict[int, list[int]] = defaultdict(list)
     for layer, members in by_layer.items():
         if layer >= 0:
-            for stage in {op.stage for op in members}:
+            for stage in {node.stage for node in members}:
                 stage_layers[stage].append(layer)
     bounds = {stage: (min(layers), max(layers)) for stage, layers in stage_layers.items()}
     buckets: dict[_ArchetypeBucketKey, list[int]] = {}
     for layer, members in sorted(by_layer.items()):
-        local_idx = {op.op_id: idx for idx, op in enumerate(members)}
+        local_idx = {node.op_id: idx for idx, node in enumerate(members)}
         key = (
-            tuple(_archetype_op_signature(op, local_idx, op_layer) for op in members),
-            tuple((stage, layer == bounds[stage][0], layer == bounds[stage][1])
-                  for stage in sorted({op.stage for op in members} & bounds.keys())),
+            tuple(
+                _archetype_node_signature(
+                    node, local_idx, op_layer,
+                    default_phase=default_phase, orig=orig_map.get(node.op_id), work=work_map.get(node.op_id),
+                )
+                for node in members
+            ),
+            tuple(
+                (stage, layer == bounds[stage][0], layer == bounds[stage][1])
+                for stage in sorted({node.stage for node in members} & bounds.keys())
+            ),
         )
         buckets.setdefault(key, []).append(layer)
     groups: list[tuple[_ArchetypeBucketKey, list[int]]] = list(buckets.items())
@@ -940,24 +1396,56 @@ def intern_step_archetypes(ops: tuple[OpSpec, ...],
     result = []
     for index, (key, layers) in enumerate(groups):
         rep = layers[0]
-        result.append(StepArchetype(f"archetype:{index}", rep, tuple(layers), len(layers),
-                                    _json_digest(key), tuple(by_layer[rep])))
+        rep_nodes = tuple(by_layer[rep])
+        rep_ops = tuple(
+            _bridge_node_op(
+                node, default_phase=default_phase,
+                orig=orig_map.get(node.op_id), work=work_map.get(node.op_id),
+            )
+            for node in rep_nodes
+        )
+        result.append(StepArchetype(
+            f"archetype:{index}", rep, tuple(layers), len(layers),
+            _json_digest(key), rep_ops, rep_nodes,
+        ))
     return tuple(result)
-def _layers(ops: Iterable[OpSpec]) -> dict[int, list[OpSpec]]:
-    layers: dict[int, list[OpSpec]] = defaultdict(list)
-    for op in ops:
-        layers[op.layer].append(op)
+
+
+def intern_step_archetypes(
+    ops: tuple[OpSpec, ...],
+    max_archetypes: int = DEFAULT_MAX_ARCHETYPES,
+) -> tuple[StepArchetype, ...]:
+    """# TEMP_B2_TO_B4_BRIDGE: delegate archetype interning to pure SSA ``intern_step_archetypes_logical``."""
+    nodes, works, origs = opspecs_to_logical_nodes(ops)
+    return intern_step_archetypes_logical(nodes, max_archetypes, work_map=works, orig_map=origs)
+
+
+def _layers_logical(nodes: Iterable[LogicalOpNode]) -> dict[int, list[LogicalOpNode]]:
+    layers: dict[int, list[LogicalOpNode]] = defaultdict(list)
+    for node in nodes:
+        layers[node.layer_idx].append(node)
     return layers
+
+
 def _deadline(budget: EvalBudget, replay: ReplayOptions) -> float | None:
     deadline = replay.deadline_mono
     return min((item for item in (deadline.value if deadline.present else None, budget.deadline_mono)
                 if item is not None), default=None)
+
+
 def _check_budget(budget: EvalBudget, deadline: float | None) -> None:
     if deadline is not None and monotonic() >= deadline:
         raise TimeoutError("rewrite_oracle_deadline")
     if budget.cancelled is not None and budget.cancelled():
         raise TimeoutError("rewrite_oracle_cancelled")
-def _stream_touched_layers(ops: Sequence[OpSpec], stream_plan: StreamPlan | None) -> set[int]:
+
+
+def _stream_touched_layers_logical(
+    nodes: Sequence[LogicalOpNode],
+    stream_plan: StreamPlan | None,
+    *,
+    bridged_by_id: Mapping[str, OpSpec],
+) -> set[int]:
     """Return target body layer indices touched by lane assignments, stream events, or non-main streams."""
     if stream_plan is None:
         return set()
@@ -966,53 +1454,76 @@ def _stream_touched_layers(ops: Sequence[OpSpec], stream_plan: StreamPlan | None
         touched_ids.add(event.record_after)
         touched_ids.update(event.wait_before)
     return {
-        int(op.layer) for op in ops
-        if _is_target_body_op(op)
-        and (op.op_id in touched_ids or (op.stream or MAIN_STREAM) != MAIN_STREAM)
+        int(node.layer_idx) for node in nodes
+        if _is_target_body_op(bridged_by_id[node.op_id])
+        and (node.op_id in touched_ids or (node.stream or MAIN_STREAM) != MAIN_STREAM)
     }
 
 
-def refine_layer_cohort_plan(
-    case: Case, ops: Sequence[OpSpec], *, stream_plan: StreamPlan | None = None,
+def refine_layer_cohort_plan_logical(
+    case: Case,
+    nodes: Sequence[LogicalOpNode],
+    *,
+    stream_plan: StreamPlan | None = None,
+    work_map: Mapping[str, _BridgeWork] = MappingProxyType({}),
+    orig_map: Mapping[str, OpSpec] = MappingProxyType({}),
 ) -> LayerCohortPlan:
-    """Sub-split structural layer cohorts by actual per-layer lowered op signatures."""
+    """Sub-split structural layer cohorts by typed SSA per-layer lowered signatures."""
     base = discover_layer_cohorts(case)
-    by_layer: dict[int, list[OpSpec]] = defaultdict(list)
-    for op in ops:
-        if _is_target_body_op(op):
-            by_layer[int(op.layer)].append(op)
-    touched_stream_layers = _stream_touched_layers(ops, stream_plan)
+    default_phase = _step_phase_default(((0, tuple(nodes)),))
+    bridged_by_id = {
+        node.op_id: _bridge_node_op(
+            node, default_phase=default_phase,
+            orig=orig_map.get(node.op_id), work=work_map.get(node.op_id),
+        )
+        for node in nodes
+    }
+    by_layer: dict[int, list[LogicalOpNode]] = defaultdict(list)
+    for node in nodes:
+        if _is_target_body_op(bridged_by_id[node.op_id]):
+            by_layer[int(node.layer_idx)].append(node)
+    touched_stream_layers = _stream_touched_layers_logical(nodes, stream_plan, bridged_by_id=bridged_by_id)
     plans_by_idx = {int(plan.index): plan for plan in case.model.layer_plans}
     cohorts: list[LayerCohortSpec] = []
     cohort_by_layer: dict[int, int] = {}
     for cohort in base.cohorts:
         subgroups: OrderedDict[tuple[Hashable, ...], list[int]] = OrderedDict()
         for layer_idx in cohort.layer_indices:
-            layer_ops = by_layer.get(int(layer_idx), ())
-            sig: tuple[Hashable, ...] = tuple(
-                (
-                    op.family,
-                    op.recipe,
-                    op.dtype,
-                    None if _is_diff_op_safe_to_price_isolated(op) else op.local_shape,
-                    op.stage,
-                    op.stream,
-                    None if _is_diff_op_safe_to_price_isolated(op) else physical_key(op),
-                )
-                for op in layer_ops
-            )
+            layer_nodes = by_layer[int(layer_idx)]
+            sig_items: list[tuple[Hashable, ...]] = []
+            for node in layer_nodes:
+                op = bridged_by_id[node.op_id]
+                nw = work_map.get(node.op_id)
+                isolated_ok = _is_diff_op_safe_to_price_isolated(op)
+                lowering = node.execution.lowering
+                sig_items.append((
+                    _node_family_label(node, nw),
+                    node.semantic_kind,
+                    node.logical_attrs.native_kind.value.value if node.logical_attrs.native_kind.present else "",
+                    lowering.abi_id.value_or(""),
+                    lowering.implementation.value_or(""),
+                    lowering.program_kind.text_or(""),
+                    node.execution.moe.ffn_role.text_or(""),
+                    node_dtype(node, nw),
+                    None if isolated_ok else node_shape(node, nw),
+                    node.stage,
+                    node.stream,
+                    None if isolated_ok else physical_key(op),
+                ))
+            sig: tuple[Hashable, ...] = tuple(sig_items)
             if int(layer_idx) in touched_stream_layers:
                 sig = (*sig, ("stream_singleton", int(layer_idx)))
             subgroups.setdefault(sig, []).append(int(layer_idx))
         for sub_sig, indices in subgroups.items():
             c_idx = len(cohorts)
             rep_idx = indices[0]
+            rep_plan = plans_by_idx.get(rep_idx) or cohort.representative_plan
             cohorts.append(_cohort_with_signature(
                 cohort,
                 cohort_index=c_idx,
                 representative_layer=rep_idx,
                 layer_indices=tuple(indices),
-                representative_plan=plans_by_idx.get(rep_idx, cohort.representative_plan),
+                representative_plan=rep_plan,
                 signature=(*cohort.signature, sub_sig),
             ))
             for idx in indices:
@@ -1026,11 +1537,108 @@ def refine_layer_cohort_plan(
     )
 
 
-def _layer_normalized_diff_sig(op: OpSpec, book: _ReplayPrograms) -> tuple[Hashable, ...]:
+def refine_layer_cohort_plan(
+    case: Case, ops: Sequence[OpSpec], *, stream_plan: StreamPlan | None = None,
+) -> LayerCohortPlan:
+    """# TEMP_B2_TO_B4_BRIDGE: delegate layer cohort refinement to pure SSA core."""
+    nodes, works, origs = opspecs_to_logical_nodes(ops)
+    return refine_layer_cohort_plan_logical(case, nodes, stream_plan=stream_plan, work_map=works, orig_map=origs)
+
+
+def _layer_normalized_diff_sig_logical(
+    node: LogicalOpNode, op: OpSpec, book: _ReplayPrograms,
+) -> tuple[Hashable, ...]:
     """Identify isolated replay work using occurrence-relative physical identity."""
-    rec_obj = book.recipes.get(op.recipe) if op.recipe else None
+    _, rec_obj = _bound_program_for(node, book)
     rec_tag = (type(rec_obj).__qualname__, repr(rec_obj)) if rec_obj is not None else ()
-    return (physical_key(op), op.stage, op.stream, rec_tag)
+    return (physical_key(op), node.stage, node.stream, rec_tag)
+
+
+def prewarm_cohort_diff_ops_logical(
+    case: Case,
+    nodes0: Sequence[LogicalOpNode],
+    cohort_plan: LayerCohortPlan,
+    context: _ReplayContext | None,
+    book: _ReplayPrograms,
+    *,
+    work_map: Mapping[str, _BridgeWork] = MappingProxyType({}),
+    orig_map: Mapping[str, OpSpec] = MappingProxyType({}),
+) -> None:
+    """Price each unique layer-label-normalized depth-varying SSA node once across both caches."""
+    if context is None or not nodes0:
+        return
+    dur_cache: dict[_StagePhysicalKey, float] = context._cohort_pkey_dur_cache
+    serv_cache: dict[_IsolatedRecipeKey, dict[str, float]] = context._cohort_diff_serviced_cache
+    default_phase = _step_phase_default(((0, tuple(nodes0)),))
+    bridged_by_id = {
+        node.op_id: _bridge_node_op(
+            node, default_phase=default_phase,
+            orig=orig_map.get(node.op_id), work=work_map.get(node.op_id),
+        )
+        for node in nodes0
+    }
+    by_layer: dict[int, list[tuple[LogicalOpNode, OpSpec]]] = defaultdict(list)
+    for node in nodes0:
+        op = bridged_by_id[node.op_id]
+        if _is_target_body_op(op):
+            by_layer[int(node.layer_idx)].append((node, op))
+    diff_entries: dict[_StagePhysicalKey, tuple[LogicalOpNode, OpSpec]] = {}
+    for cohort in cohort_plan.cohorts:
+        if len(cohort.layer_indices) < 2:
+            continue
+        rep_items = by_layer[int(cohort.representative_layer)]
+        if not rep_items:
+            continue
+        rep_pkeys = tuple((int(node.stage), physical_key(op)) for node, op in rep_items)
+        for lyr in cohort.layer_indices:
+            if int(lyr) == int(cohort.representative_layer):
+                continue
+            l_items = by_layer[int(lyr)]
+            if len(l_items) != len(rep_items):
+                continue
+            for (node_r, op_r), pkey_r, (node_l, op_l) in zip(rep_items, rep_pkeys, l_items, strict=True):
+                pkey_l = (int(node_l.stage), physical_key(op_l))
+                if (
+                    pkey_l != pkey_r
+                    and _is_diff_op_safe_to_price_isolated(op_l)
+                    and _is_diff_op_safe_to_price_isolated(op_r)
+                ):
+                    diff_entries.setdefault(pkey_r, (node_r, op_r))
+                    diff_entries.setdefault(pkey_l, (node_l, op_l))
+    if not diff_entries:
+        return
+
+    ctx_rec_map = (
+        context.recipes.recipes or {}
+        if isinstance(context, _ContextRecipeBook) and context.recipes is not None else {}
+    )
+
+    def _serv_key(node: LogicalOpNode, op: OpSpec) -> _IsolatedRecipeKey:
+        impl_id, rec_obj = _bound_program_for(node, book)
+        return (int(node.stage), physical_id(op), impl_id, type(rec_obj).__qualname__ if rec_obj is not None else "")
+
+    by_norm: dict[tuple[Hashable, ...], list[tuple[_StagePhysicalKey, LogicalOpNode, OpSpec]]] = defaultdict(list)
+    for pkey, (node, op) in diff_entries.items():
+        if pkey in dur_cache and _serv_key(node, op) in serv_cache:
+            continue
+        impl_id, rec_obj = _bound_program_for(node, book)
+        ctx_rec = ctx_rec_map.get(impl_id) if impl_id else None
+        if rec_obj is not None and ctx_rec is not None and rec_obj != ctx_rec:
+            continue
+        by_norm[_layer_normalized_diff_sig_logical(node, op, book)].append((pkey, node, op))
+    if not by_norm:
+        return
+    reps: list[OpSpec] = []
+    pid_to_norms: dict[tuple[int, str], list[tuple[Hashable, ...]]] = defaultdict(list)
+    for nsig, group in by_norm.items():
+        rep_node, rep_op = group[0][1], group[0][2]
+        reps.append(rep_op)
+        pid_to_norms[(int(rep_node.stage), physical_id(rep_op))].append(nsig)
+    for r_stage, r_pid, dur_val, serv_val in _as_bound_programs(book)._eval_diff_costs(case, tuple(reps), context):
+        for nsig in pid_to_norms[r_stage, r_pid]:
+            for pkey, item_node, item_op in by_norm[nsig]:
+                dur_cache[pkey] = dur_val
+                serv_cache[_serv_key(item_node, item_op)] = serv_val
 
 
 def prewarm_cohort_diff_ops(
@@ -1040,75 +1648,9 @@ def prewarm_cohort_diff_ops(
     context: _ReplayContext | None,
     book: _ReplayPrograms,
 ) -> None:
-    """Price each unique layer-label-normalized depth-varying op once across both caches."""
-    if context is None or not ops0:
-        return
-    dur_cache: dict[_StagePhysicalKey, float] = context._cohort_pkey_dur_cache
-    serv_cache: dict[_IsolatedRecipeKey, dict[str, float]] = context._cohort_diff_serviced_cache
-
-    by_layer: dict[int, list[OpSpec]] = defaultdict(list)
-    for op in ops0:
-        if _is_target_body_op(op):
-            by_layer[int(op.layer)].append(op)
-    diff_entries: dict[_StagePhysicalKey, OpSpec] = {}
-    for cohort in cohort_plan.cohorts:
-        if len(cohort.layer_indices) < 2:
-            continue
-        rep_ops = by_layer.get(int(cohort.representative_layer), ())
-        if not rep_ops:
-            continue
-        rep_pkeys = tuple((int(op.stage), physical_key(op)) for op in rep_ops)
-        for lyr in cohort.layer_indices:
-            if int(lyr) == int(cohort.representative_layer):
-                continue
-            l_ops = by_layer.get(int(lyr), ())
-            if len(l_ops) != len(rep_ops):
-                continue
-            for op_r, pkey_r, op_l in zip(rep_ops, rep_pkeys, l_ops, strict=True):
-                pkey_l = (int(op_l.stage), physical_key(op_l))
-                if (
-                    pkey_l != pkey_r
-                    and _is_diff_op_safe_to_price_isolated(op_l)
-                    and _is_diff_op_safe_to_price_isolated(op_r)
-                ):
-                    diff_entries.setdefault(pkey_r, op_r)
-                    diff_entries.setdefault(pkey_l, op_l)
-    if not diff_entries:
-        return
-
-    rec_map = book.recipes or {}
-    ctx_rec_map = context.recipes.recipes or {} if isinstance(context, _ContextRecipeBook) and context.recipes is not None else {}
-
-    def _serv_key(item: OpSpec) -> _IsolatedRecipeKey:
-        rec_obj = rec_map.get(item.recipe) if item.recipe else None
-        return (int(item.stage), physical_id(item), item.recipe, type(rec_obj).__qualname__ if rec_obj is not None else "")
-
-    by_norm: dict[tuple[Hashable, ...], list[tuple[_StagePhysicalKey, OpSpec]]] = defaultdict(list)
-    for pkey, op in diff_entries.items():
-        if pkey in dur_cache and _serv_key(op) in serv_cache:
-            continue
-        if op.recipe in rec_map and op.recipe in ctx_rec_map and rec_map[op.recipe] != ctx_rec_map[op.recipe]:
-            continue
-        by_norm[_layer_normalized_diff_sig(op, book)].append((pkey, op))
-    if not by_norm:
-        return
-    reps: list[OpSpec] = []
-    pid_to_norms: dict[tuple[int, str], list[tuple[Hashable, ...]]] = defaultdict(list)
-    for nsig, group in by_norm.items():
-        rep_op = group[0][1]
-        reps.append(rep_op)
-        pid_to_norms[(int(rep_op.stage), physical_id(rep_op))].append(nsig)
-    oc = operator_costs(case, tuple(reps), recipes=book, evaluation=context, replica=0)
-    for row in oc["operators"]:
-        raw_stage = row["operator"].get("stage")
-        r_stage = int(raw_stage or 0) if isinstance(raw_stage, (int, float, str)) else 0
-        r_pid = str(row["physical_id"])
-        dur_val = float(row["duration_ms"])
-        serv_val = dict(row.get("serviced") or {})
-        for nsig in pid_to_norms.get((r_stage, r_pid), ()):
-            for pkey, item in by_norm[nsig]:
-                dur_cache[pkey] = dur_val
-                serv_cache[_serv_key(item)] = serv_val
+    """# TEMP_B2_TO_B4_BRIDGE: delegate cohort diff prewarming to pure SSA core."""
+    nodes, works, origs = opspecs_to_logical_nodes(ops0)
+    prewarm_cohort_diff_ops_logical(case, nodes, cohort_plan, context, book, work_map=works, orig_map=origs)
 
 
 def _parse_span_task(task_name: str, known_ids: set[str]) -> tuple[int, str] | None:
@@ -1295,9 +1837,9 @@ def _diff_op_isolated_in_timeline(op_id: str, timeline: Sequence[_TimelineRow]) 
     return True
 
 
-def _accumulate_diff_cohort_metrics(
+def _accumulate_diff_cohort_metrics_logical(
     case: Case,
-    diff_pairs: Sequence[tuple[OpSpec, OpSpec]],
+    diff_pairs: Sequence[tuple[tuple[LogicalOpNode, OpSpec], tuple[LogicalOpNode, OpSpec]]],
     rep_timelines: Mapping[tuple[str, int], Sequence[_TimelineRow]],
     replicas: Sequence[int],
     context: _ReplayContext,
@@ -1305,8 +1847,8 @@ def _accumulate_diff_cohort_metrics(
     extra_serviced: _ResourceCounter,
     extra_busy: _ResourceCounter,
 ) -> bool:
-    """Accumulate exact serviced & busy deltas for strictly isolated depth-varying diff ops."""
-    for op_r, op_l in diff_pairs:
+    """Accumulate exact serviced & busy deltas for strictly isolated depth-varying diff SSA nodes."""
+    for (node_r, op_r), (_node_l, op_l) in diff_pairs:
         r_key = _body_layer_key(op_r)
         if (
             r_key is None
@@ -1314,27 +1856,27 @@ def _accumulate_diff_cohort_metrics(
             or not _is_diff_op_safe_to_price_isolated(op_l)
             or float(op_r.link_bytes or 0.0) > 0.0
             or float(op_l.link_bytes or 0.0) > 0.0
-            or not _diff_op_isolated_in_timeline(op_r.op_id, rep_timelines.get(r_key, ()))
+            or not _diff_op_isolated_in_timeline(node_r.op_id, rep_timelines.get(r_key) or ())
         ):
             return False
     metrics_cache: dict[_IsolatedRecipeKey, _ResourceMetrics] = context._cohort_diff_metrics_cache
 
-    def _diff_cache_key(item: OpSpec) -> _IsolatedRecipeKey:
-        rec_obj = book.recipes.get(item.recipe) if item.recipe else None
+    def _diff_cache_key(node: LogicalOpNode, op: OpSpec) -> _IsolatedRecipeKey:
+        impl_id, rec_obj = _bound_program_for(node, book)
         rec_tag = type(rec_obj).__qualname__ if rec_obj is not None else ""
-        return (int(item.stage), physical_id(item), item.recipe, rec_tag)
+        return (int(node.stage), physical_id(op), impl_id, rec_tag)
 
     diff_metrics: dict[tuple[int, str], _ResourceMetrics] = {}
-    for op_r, op_l in diff_pairs:
-        for item in (op_r, op_l):
-            skey = (int(item.stage), physical_id(item))
+    for pair_r, pair_l in diff_pairs:
+        for node, item in (pair_r, pair_l):
+            skey = (int(node.stage), physical_id(item))
             if skey in diff_metrics:
                 continue
-            ckey = _diff_cache_key(item)
+            ckey = _diff_cache_key(node, item)
             if ckey in metrics_cache:
                 diff_metrics[skey] = metrics_cache[ckey]
                 continue
-            ext = {dep: 0.0 for dep in _external_dependencies((item,))}
+            ext = {dep: 0.0 for dep in _external_dependencies_logical((node,))}
             rep_one = _evaluate_graph(
                 case, {0: (item,)}, recipes=book, external_inputs=ext,
                 evaluation=context, isolated=False, include_submission=False,
@@ -1356,11 +1898,13 @@ def _accumulate_diff_cohort_metrics(
                     target[res_name.replace("@r0:", f"@r{peer}:", 1)] += delta
 
     peers = replicas[1:]
-    for op_r, op_l in diff_pairs:
-        key_r = (int(op_r.stage), physical_id(op_r))
-        key_l = (int(op_l.stage), physical_id(op_l))
-        serv_l, busy_l = diff_metrics.get(key_l, ({}, {}))
-        serv_r, busy_r = diff_metrics.get(key_r, ({}, {}))
+    for (node_r, op_r), (node_l, op_l) in diff_pairs:
+        key_r = (int(node_r.stage), physical_id(op_r))
+        key_l = (int(node_l.stage), physical_id(op_l))
+        metrics_l = diff_metrics.get(key_l)
+        metrics_r = diff_metrics.get(key_r)
+        serv_l, busy_l = metrics_l if metrics_l is not None else ({}, {})
+        serv_r, busy_r = metrics_r if metrics_r is not None else ({}, {})
         _add_mirrored(extra_serviced, serv_l, 1.0)
         _add_mirrored(extra_busy, busy_l, 1.0)
         _add_mirrored(extra_serviced, serv_r, -1.0)
@@ -1368,8 +1912,9 @@ def _accumulate_diff_cohort_metrics(
     return True
 
 
-def _expand_cohort_serviced(
+def _expand_cohort_serviced_logical(
     case: Case,
+    replay_logical: _LogicalGraphs,
     replay_graphs: Mapping[int, Sequence[OpSpec]],
     report: _ReplayReport,
     op_rep_map: Mapping[str, str],
@@ -1383,7 +1928,9 @@ def _expand_cohort_serviced(
     exec_info = report.get("execution")
     if not isinstance(exec_info, Mapping) or not isinstance(exec_info.get("serviced"), Mapping):
         return report
+    nodes0 = replay_logical[0]
     ops0 = replay_graphs[0]
+    nodes_by_id = {node.op_id: node for node in nodes0}
     ops_by_id = {op.op_id: op for op in ops0}
     ops_by_rep_body: dict[int, dict[tuple[str, int], list[OpSpec]]] = {}
     for rep, r_ops in replay_graphs.items():
@@ -1394,18 +1941,20 @@ def _expand_cohort_serviced(
                 by_body[bkey].append(op)
         ops_by_rep_body[rep] = by_body
     skipped_layers_by_rep: dict[tuple[str, int], set[tuple[str, int]]] = defaultdict(set)
-    diff_pairs: list[tuple[OpSpec, OpSpec]] = []
+    diff_pairs: list[tuple[tuple[LogicalOpNode, OpSpec], tuple[LogicalOpNode, OpSpec]]] = []
     for skipped_id, rep_id in op_rep_map.items():
+        node_l = nodes_by_id.get(skipped_id)
+        node_r = nodes_by_id.get(rep_id)
         op_l = ops_by_id.get(skipped_id)
         op_r = ops_by_id.get(rep_id)
-        if op_l is None or op_r is None:
+        if node_l is None or node_r is None or op_l is None or op_r is None:
             continue
         l_key = _body_layer_key(op_l)
         r_key = _body_layer_key(op_r)
         if l_key is not None and r_key is not None:
             skipped_layers_by_rep[r_key].add(l_key)
-        if (int(op_l.stage), physical_key(op_l)) != (int(op_r.stage), physical_key(op_r)):
-            diff_pairs.append((op_r, op_l))
+        if (int(node_l.stage), physical_key(op_l)) != (int(node_r.stage), physical_key(op_r)):
+            diff_pairs.append(((node_r, op_r), (node_l, op_l)))
     extra: _ResourceCounter = defaultdict(float)
     extra_busy: _ResourceCounter = defaultdict(float)
     rep_timelines: dict[tuple[str, int], tuple[_TimelineRow, ...]] = {}
@@ -1413,7 +1962,7 @@ def _expand_cohort_serviced(
     for rep_key, skipped_keys in skipped_layers_by_rep.items():
         if not skipped_keys:
             continue
-        rep_cut = {r: tuple(ops_by_rep_body[r].get(rep_key, ())) for r in replicas}
+        rep_cut = {r: tuple(ops_by_rep_body[r][rep_key]) for r in replicas}
         if not rep_cut.get(0):
             continue
         cut_ext = {dep: 0.0 for r_ops in rep_cut.values() for dep in _external_dependencies(r_ops)}
@@ -1435,19 +1984,27 @@ def _expand_cohort_serviced(
         for res_name, busy_amt in _resource_values(rep_exec, "resource_busy_ms").items():
             if busy_amt and "scheduler@" not in res_name:
                 extra_busy[res_name] += float(busy_amt) * mult
-    if diff_pairs and not _accumulate_diff_cohort_metrics(
+    if diff_pairs and not _accumulate_diff_cohort_metrics_logical(
         case, diff_pairs, rep_timelines, replicas, context, book, extra, extra_busy,
     ):
         return None
     serviced = _resource_values(exec_info, "serviced")
     for res_name, delta in extra.items():
         if delta:
-            serviced[res_name] = max(0.0, float(serviced.get(res_name, 0.0)) + delta)
+            prev_s = serviced.get(res_name)
+            serviced[res_name] = max(0.0, float(0.0 if prev_s is None else prev_s) + delta)
     busy_ms = _resource_values(exec_info, "resource_busy_ms")
     for res_name, delta in extra_busy.items():
         if delta:
-            busy_ms[res_name] = max(0.0, float(busy_ms.get(res_name, 0.0)) + delta)
-    full_time_ms = float(report.get("complete_ms", report.get("duration_ms", _execution_time(exec_info))))
+            prev_b = busy_ms.get(res_name)
+            busy_ms[res_name] = max(0.0, float(0.0 if prev_b is None else prev_b) + delta)
+    raw_complete = report.get("complete_ms")
+    raw_duration = report.get("duration_ms")
+    full_time_ms = float(
+        raw_complete if raw_complete is not None
+        else raw_duration if raw_duration is not None
+        else _execution_time(exec_info)
+    )
     new_exec: _ExecutionSummary = {
         **exec_info,
         "time_ms": full_time_ms,
@@ -1668,15 +2225,28 @@ def _resolve_cohort_streams(
     return True, stream0
 
 
-def _screen_report(
-    case: Case, graphs: _Graphs, context: _ReplayContext, book: _ReplayPrograms,
-    replay: ReplayOptions, *, deadline: float | None = None, fast: bool = False, trace_limit: int = 0,
-    streams: Sequence[StreamPlan] = (), cut: bool = False,
+def _screen_report_logical(
+    case: Case,
+    graphs: _LogicalGraphs,
+    context: _ReplayContext,
+    book: _ReplayPrograms,
+    replay: ReplayOptions,
+    *,
+    work_by_site: Mapping[tuple[int, str], _BridgeWork] = MappingProxyType({}),
+    orig_by_site: Mapping[tuple[int, str], OpSpec] = MappingProxyType({}),
+    deadline: float | None = None,
+    fast: bool = False,
+    trace_limit: int = 0,
+    streams: Sequence[StreamPlan] = (),
+    cut: bool = False,
 ) -> _ReplayReport:
-    materialized = {rank: _materialize_control_deps(ops) for rank, ops in graphs.items()}
-    external = {dep: 0.0 for ops in materialized.values()
-                for dep in _external_dependencies(ops) if cut or dep == "analysis_input"}
-    replay_graphs = {rank: replay_ops(ops) for rank, ops in materialized.items()}
+    materialized = {rank: _materialize_control_deps_logical(nodes) for rank, nodes in graphs.items()}
+    external = {
+        dep: 0.0 for nodes in materialized.values()
+        for dep in _external_dependencies_logical(nodes) if cut or dep == "analysis_input"
+    }
+    replay_logical = {rank: replay_nodes_logical(nodes) for rank, nodes in materialized.items()}
+    replay_graphs = _bridge_graphs(replay_logical, work_by_site, orig_by_site)
     eff_trace = max(trace_limit, replay.event_limit) if not fast else 0
     token = ACTIVE_DEADLINE_MONO.set(Slot.of(deadline) if deadline is not None else EMPTY_SLOT)
     try:
@@ -1690,23 +2260,25 @@ def _screen_report(
             len(replay_graphs) == 1
             or (sym is not None and _replicas_hardware_symmetric(case, context, tuple(sorted(replay_graphs))))
         ):
-            refined = refine_layer_cohort_plan(case, replay_graphs[0], stream_plan=stream0)
-            prewarm_cohort_diff_ops(case, replay_graphs[0], refined, context, book)
-            replay_cohort = partial(execute_native_cohort_graph, case, replay_graphs,
-                                    recipes=book, evaluation=context)
-            raw_report, reduced_map, op_rep_map = replay_cohort(
-                cohort_plan=refined, external_inputs=external,
+            r0_work = {oid: w for (rep, oid), w in work_by_site.items() if rep == 0}
+            r0_orig = {oid: o for (rep, oid), o in orig_by_site.items() if rep == 0}
+            refined = refine_layer_cohort_plan_logical(
+                case, replay_logical[0], stream_plan=stream0, work_map=r0_work, orig_map=r0_orig,
+            )
+            prewarm_cohort_diff_ops_logical(
+                case, replay_logical[0], refined, context, book, work_map=r0_work, orig_map=r0_orig,
+            )
+            report, reduced_map, op_rep_map = _as_bound_programs(book)._eval_cohort(
+                case, replay_graphs,
+                cohort_plan=refined, external_inputs=external, evaluation=context,
                 include_submission=replay.include_submission, isolated=False,
                 trace_limit=eff_trace, compact=False,
                 fast_span_only=fast, stream_plans=(streams or None),
                 timeline_replicas=(0,) if len(replay_graphs) == 1 else None,
             )
-            if not _is_graph_report(raw_report):
-                raise ModelingError("rewrite_cohort_report_duration_missing")
-            report = raw_report
             if len(replay_graphs) > 1 and not fast:
                 report = _mirror_dedup_directional_evidence(case, context, replay_graphs, report)
-            if reduced_map is not None and op_rep_map:
+            if reduced_map and op_rep_map:
                 if sym is not None:
                     report = _expand_symmetric_peer_timeline(report, replay_graphs, sym[0], sym[1])
                 if eff_trace > 0:
@@ -1716,8 +2288,8 @@ def _screen_report(
                     # already scales ``execution["serviced"]`` and ``resource_busy_ms``
                     # to exact full depth; only fast-span reports need expansion here.
                     return report
-                expanded = _expand_cohort_serviced(
-                    case, replay_graphs, report, op_rep_map, context, book, replay,
+                expanded = _expand_cohort_serviced_logical(
+                    case, replay_logical, replay_graphs, report, op_rep_map, context, book, replay,
                 )
                 if expanded is not None:
                     return expanded
@@ -1756,26 +2328,39 @@ def _normalize_cut_streams(
     return tuple(norm)
 
 
-def _cut_layer_key(
-    graph: _Graphs, book: _ReplayPrograms, streams: Sequence[StreamPlan], need_eval: bool,
+def _cut_layer_key_logical(
+    graph: _LogicalGraphs,
+    book: _ReplayPrograms,
+    streams: Sequence[StreamPlan],
+    need_eval: bool,
+    *,
+    work_by_site: Mapping[tuple[int, str], _BridgeWork] = MappingProxyType({}),
+    orig_by_site: Mapping[tuple[int, str], OpSpec] = MappingProxyType({}),
 ) -> str:
     ranks = []
     ordinals_by_rank = {}
-    for rank, ops in sorted(graph.items()):
-        ordinals = {op.op_id: index for index, op in enumerate(ops)}
+    default_phase = _step_phase_default(tuple((rep, tuple(ns)) for rep, ns in graph.items()))
+    for rank, nodes in sorted(graph.items()):
+        ordinals = {node.op_id: index for index, node in enumerate(nodes)}
         ordinals_by_rank[rank] = ordinals
         op_sigs: list[tuple[Hashable, ...]] = []
-        for op in ops:
-            recipe = book.recipes.get(op.recipe) if op.recipe else None
+        for node in nodes:
+            _, recipe = _bound_program_for(node, book)
             recipe_sig = (type(recipe).__name__, repr(recipe)) if recipe is not None else None
-            signature = (
-                physical_key(op), op.stage, op.stream, recipe_sig, op.phase,
-                tuple(ordinals.get(dep, -1) for dep in op.deps),
+            bridged = _bridge_node_op(
+                node, default_phase=default_phase,
+                orig=orig_by_site.get((rank, node.op_id)),
+                work=work_by_site.get((rank, node.op_id)),
             )
-            op_sigs.append((op.op_id, *signature) if need_eval else signature)
+            signature = (
+                physical_key(bridged), node.stage, node.stream, recipe_sig, node.role,
+                tuple(-1 if (idx := ordinals.get(dep)) is None else idx for dep in node_deps(node)),
+            )
+            op_sigs.append((node.op_id, *signature) if need_eval else signature)
         ranks.append((rank, tuple(op_sigs)))
     norm_streams = streams if need_eval else _normalize_cut_streams(streams, ordinals_by_rank)
     return _json_digest((tuple(ranks), norm_streams, bool(need_eval)), default=_digest_default)
+
 
 _UniqueValue = TypeVar("_UniqueValue", bound=Hashable)
 
@@ -1793,6 +2378,12 @@ def _memo_put(cache: OrderedDict[_CacheKey, _CacheValue], key: _CacheKey, value:
     cache.move_to_end(key)
     while len(cache) > MAX_SCREEN_CACHE_ENTRIES:
         cache.popitem(last=False)
+
+
+def _external_dependencies_logical(nodes: Sequence[LogicalOpNode]) -> set[str]:
+    ids = {node.op_id for node in nodes}
+    return {dep for node in nodes for dep in node_deps(node) if dep not in ids}
+
 
 def _external_dependencies(ops: Sequence[OpSpec]) -> set[str]:
     ids = {op.op_id for op in ops}
@@ -1853,22 +2444,36 @@ def prepare_scenario(
     def prepare_seed(resolved: ResolvedScenario, recipes: _ReplayPrograms, tier: Tier) -> _Seed:
         prepared = _atomic_step(resolved)
         _check_budget(budget, deadline)
-        graphs = {entry.replica: entry.ops for entry in prepared.graph.executable}
+        logical_ranks, work_by_site, orig_by_site = _extract_logical_ranks(
+            resolved.logical_nodes, prepared.graph.executable,
+        )
+        graphs: dict[int, tuple[LogicalOpNode, ...]] = {rep: nodes for rep, nodes in logical_ranks}
         evaluation = _evaluate_origin_rewrite(
-            resolved, apply_plan(empty_plan(resolved.base_graph_sha256, resolved.framing_sha256), resolved),
+            resolved,
+            apply_plan_logical(empty_plan(resolved.base_graph_sha256, resolved.framing_sha256), resolved),
             tier, prim_table if isinstance(prim_table, PrimitiveTable) else None, request.replay, deadline,
         )
-        archetypes = intern_step_archetypes(next(iter(graphs.values()), ()))
-        layers: dict[int, dict[int, tuple[OpSpec, ...]]] = {}
+        first_rep, first_nodes = next(iter(graphs.items()), (0, ()))
+        archetypes = intern_step_archetypes_logical(
+            first_nodes,
+            work_map={oid: w for (rep, oid), w in work_by_site.items() if rep == first_rep},
+            orig_map={oid: o for (rep, oid), o in orig_by_site.items() if rep == first_rep},
+        )
+        layers: dict[int, dict[int, tuple[LogicalOpNode, ...]]] = {}
         sites: defaultdict[str, set[int]] = defaultdict(set)
         reference: dict[int, int] = {}
-        for replica, ops in graphs.items():
-            for layer, members in _layers(ops).items():
+        work_by_rank: dict[int, dict[str, _BridgeWork]] = defaultdict(dict)
+        for (rep, oid), bw in work_by_site.items():
+            work_by_rank[rep][oid] = bw
+        for replica, nodes in graphs.items():
+            for layer, members in _layers_logical(nodes).items():
                 layers.setdefault(layer, dict.fromkeys(graphs, ()))[replica] = tuple(members)
-            for op in ops:
-                rewrite = op.execution.rewrite.value_or(_EMPTY_REWRITE)
-                for key in (op.op_id, op.family, *rewrite.model_scope.entries, *rewrite.quant_scope.entries):
-                    sites[key].add(op.layer)
+            r_work = work_by_rank[replica]
+            for node in nodes:
+                rewrite = node.execution.rewrite.value_or(_EMPTY_REWRITE)
+                fam = _node_family_label(node, r_work.get(node.op_id))
+                for key in (node.op_id, fam, *rewrite.model_scope.entries, *rewrite.quant_scope.entries):
+                    sites[key].add(node.layer_idx)
         covered_layers = {layer for item in archetypes for layer in item.layer_indices}
         intervals: dict[int, tuple[int, int]] = {}
         for row in evaluation.operators:
@@ -1881,20 +2486,30 @@ def prepare_scenario(
                 low, high = intervals.get(layer, (start, end))
                 intervals[layer] = min(start, low), max(end, high)
         reference.update((layer, end - start) for layer, (start, end) in intervals.items())
-        return _Seed(resolved, recipes, evaluation, archetypes, layers, dict(sites),
-                     {rank: _operator_work_totals(ops) for rank, ops in graphs.items()},
-                     {layer: {rank: _operator_work_totals(ops) for rank, ops in cut.items()} for layer, cut in layers.items()},
-                     reference, sum(reference.values()))
+        return _Seed(
+            resolved, recipes, evaluation, archetypes, layers, work_by_site, orig_by_site, dict(sites),
+            {rank: _work_totals_logical(nodes, work_map=work_by_rank[rank]) for rank, nodes in graphs.items()},
+            {
+                layer: {
+                    rank: _work_totals_logical(nodes, work_map=work_by_rank[rank])
+                    for rank, nodes in cut.items()
+                }
+                for layer, cut in layers.items()
+            },
+            reference, sum(reference.values()),
+        )
 
     digest = _json_digest((scenario.scenario_sha256, replay_frame, bool(allow_unbound_formula)), default=_digest_default)
     mainline_digest = _json_digest(("mainline", mainline.graph.executable, mainline.case.runtime.to_dict()),
                                    default=_digest_default)
     u = prepare_seed(scenario, book, "unmerge")
+    mainline_logical, _, _ = rank_ops_to_logical(mainline.graph.executable)
     resolved_m = replace(
         scenario,
         base_graph_sha256=mainline_digest,
         atomic_step=mainline,
         atomic_ops=mainline.graph.executable,
+        logical_nodes=mainline_logical,
         stream_plans=mainline.graph.streams,
         semantic_regions=mainline.semantic_regions,
         scenario_contract=mainline.scenario_contract or scenario.scenario_contract,
@@ -1976,7 +2591,7 @@ def _has_matrix_tile_fields(recipe: _ReplayRecipe) -> TypeGuard[_MatrixRecipeFie
 
 @dataclass(frozen=True, slots=True)
 class _DboGrouped:
-    recipe: _ExpectedGroupedRecipe
+    grouped_program: _ExpectedGroupedRecipe
     cohorts: tuple[tuple[float, float], ...]
 
     def lower(self, context: _GroupedContext) -> Program:
@@ -2028,23 +2643,24 @@ class _DboGrouped:
             child = replace(phase_op, local_shape=(ceil(expected_rows), n, k), quant=quant, execution=execution)
             if not _is_grouped_phase(phase):
                 raise ModelingError("rewrite_dbo_phase_context_required")
-            program = self.recipe.lower(replace(phase, op=child, record_mapping=None))
+            program = self.grouped_program.lower(replace(phase, op=child, record_mapping=None))
             stages.append(Stage(name, program=Slot.of(program) if program is not None else EMPTY_SLOT))
         return KernelProgram(tuple(stages), minimum_ms=context.minimum_ms)
 
-def _cohort_moments(case: Case, op: OpSpec) -> tuple[_RoutingMoments, _RoutingMoments]:
+
+def _cohort_moments_logical(case: Case, node: LogicalOpNode) -> tuple[_RoutingMoments, _RoutingMoments]:
     model, parallel = case.model, case.runtime.parallel
-    layer = next((layer for layer in model.layer_plans if layer.index == op.layer), None)
-    transport = op.execution.transport.value_or(_EMPTY_TRANSPORT)
-    moe = op.execution.moe
+    layer = next((layer for layer in model.layer_plans if layer.index == node.layer_idx), None)
+    transport = node.execution.transport.value_or(_EMPTY_TRANSPORT)
+    moe = node.execution.moe
     if layer is None or not layer.num_experts or transport.physical_slot_rows.value_or(()):
-        raise ModelingError(f"rewrite_dbo_routing_unbound:{op.op_id}")
+        raise ModelingError(f"rewrite_dbo_routing_unbound:{node.op_id}")
     layer_plan = layer
     policy = RoutingPolicy(plan_slots=expert_slot_plan)
     ids = transport.representative_expert_ids.value_or(())
     eplb_damped = transport.routing_eplb_active.value if transport.routing_eplb_active.present else None
     zero_experts = moe.zero_experts.value_or(0)
-    target = (op.execution.token_work.expected_rows.value_or(0.0), moe.expected_active_experts.value_or(0.0))
+    target = (node.execution.token_work.expected_rows.value_or(0.0), moe.expected_active_experts.value_or(0.0))
 
     candidates: list[Callable[[int], _RoutingMoments]] = []
     if ids:
@@ -2061,8 +2677,8 @@ def _cohort_moments(case: Case, op: OpSpec) -> tuple[_RoutingMoments, _RoutingMo
                 zero_experts=zero_experts,
             )
 
-        if op.sharding.ep_rank.present:
-            candidates.append(partial(local_moments, owner=op.sharding.ep_rank.value))
+        if node.sharding.ep_rank.present:
+            candidates.append(partial(local_moments, owner=node.sharding.ep_rank.value))
         candidates.append(partial(local_moments, owner=None))
 
     valid_tokens = moe.routing_realization.value.valid_tokens if moe.routing_realization.present else 0
@@ -2077,68 +2693,133 @@ def _cohort_moments(case: Case, op: OpSpec) -> tuple[_RoutingMoments, _RoutingMo
         for tokens in token_guesses:
             if all(isclose(a, b) for a, b in zip(moments(tokens), target, strict=True)):
                 return moments(tokens // 2), moments(tokens - tokens // 2)
-    raise ModelingError(f"rewrite_dbo_routing_unbound:{op.op_id}")
+    raise ModelingError(f"rewrite_dbo_routing_unbound:{node.op_id}")
 
-def _device_counts(
-    ops: Sequence[OpSpec], targets: Iterable[str], book: _ReplayPrograms, case: Case,
+
+def _device_counts_logical(
+    nodes: Sequence[LogicalOpNode],
+    targets: Iterable[str],
+    book: _ReplayPrograms,
+    case: Case,
     include_submission: bool,
-) -> tuple[tuple[OpSpec, ...], _ReplayPrograms]:
+    *,
+    replica: int = 0,
+    work_map: Mapping[str, _BridgeWork] = MappingProxyType({}),
+    orig_map: Mapping[str, OpSpec] = MappingProxyType({}),
+) -> tuple[tuple[LogicalOpNode, ...], dict[str, _BridgeWork], _BoundPrograms]:
+    """Propagate device-resident group counts and splice SSA EP histogram gathers."""
     target_ids = set(targets)
     producers: dict[str, tuple[int, int]] = {}
     supported = {"grouped_gemm", "grouped_moe", "mc2_protocol", "alltoall", "alltoallv"}
-    updated = []
-    known = {op.op_id for op in ops}
-    for op in ops:
-        domain = op.stage, op.layer
-        transport = op.execution.transport.value_or(_EMPTY_TRANSPORT)
-        if (op.op_id in target_ids or transport.device_group_list.value_or(False)
-                or any(producers.get(dep) == domain for dep in op.deps)):
-            producers[op.op_id] = domain
-        if op.op_id in producers and (
-            op.family in supported or op.recipe in EAGER_MOE_DISPATCH_RECIPES
+    cur_nodes = tuple(nodes)
+    cur_work = dict(work_map)
+    typed_book = _as_bound_programs(book)
+    extra_bindings: dict[str, _ReplayRecipe] = {}
+    known = {node.op_id for node in cur_nodes}
+    default_phase = _step_phase_default(((replica, cur_nodes),))
+    for orig_node in tuple(cur_nodes):
+        node = next(n for n in cur_nodes if n.op_id == orig_node.op_id)
+        domain = node.stage, node.layer_idx
+        transport = node.execution.transport.value_or(_EMPTY_TRANSPORT)
+        if (
+            node.op_id in target_ids
+            or transport.device_group_list.value_or(False)
+            or any(producers.get(dep) == domain for dep in node_deps(node))
         ):
-            op = _with_device_group_list(op, elide_d2h=True)
-            if op.recipe in EAGER_MOE_DISPATCH_RECIPES:
-                # The existing dispatch recipe consumes device counts. Its eager
-                # entry-point ID otherwise inserts a host split-size rendezvous.
-                identifier = f"rewrite_device_counts:{op.recipe}"
-                book = register_recipe(book, identifier, book.select(op))
-                op = replace(op, recipe=identifier)
+            producers[node.op_id] = domain
+        ffn_role = node.execution.moe.ffn_role.text_or("")
+        is_eager_dispatch = ffn_role in _EAGER_MOE_DISPATCH_ROLES
+        if node.op_id in producers and (node.semantic_kind in supported or is_eager_dispatch):
+            updated_node = _with_device_group_list(node, elide_d2h=True)
+            gather_node: LogicalOpNode | None = None
+            if is_eager_dispatch:
+                # The existing dispatch recipe consumes device counts; binding via typed
+                # implementation ID clears the eager split-size host rendezvous tag.
+                identifier = f"rewrite_device_counts:{ffn_role}"
+                bridged_before = _bridge_node_op(
+                    node, default_phase=default_phase,
+                    orig=orig_map.get(node.op_id), work=cur_work.get(node.op_id),
+                )
+                extra_bindings[identifier] = typed_book.select(bridged_before)
+                updated_node = with_node_implementation(updated_node, identifier)
                 ep = transport.moe_ep_size.value_or(case.runtime.parallel.ep)
-                scope = op.capture.value.graph_replay_scope.value_or("none") if op.capture.present else "none"
-                if (include_submission and op.phase == "prefill" and ep > 1
-                        and scope == "none"
-                        and case.machine.host_solo_bw_gbps("d2h").present):
-                    # Keep the device rendezvous that the implicit host barrier
-                    # previously scheduled before it performed the D2H copy.
-                    gather = op.op_id.rsplit(".", 1)[0] + ".moe_histogram_gather"
+                scope = node.capture.value.graph_replay_scope.value_or("none") if node.capture.present else "none"
+                if (
+                    include_submission and node.role == "prefill" and ep > 1
+                    and scope == "none"
+                    and case.machine.host_solo_bw_gbps("d2h").present
+                ):
+                    gather = node.op_id.rsplit(".", 1)[0] + ".moe_histogram_gather"
                     if gather not in known:
+                        known.add(gather)
                         collective = transport.collective.value_or(_EMPTY_COLLECTIVE)
                         size = collective.split_dtype_bytes.value_or(DEFAULT_SPLIT_DTYPE_BYTES)
                         dtype = {1: "int8", 2: "int16", 4: "int32", 8: "int64"}.get(size)
                         if dtype is None:
-                            raise ModelingError(f"rewrite_split_dtype_width_unsupported:{op.op_id}:{size}")
-                        updated.append(comm_op(
-                            op_id=gather, deps=op.deps, stage=op.stage, layer=op.layer,
-                            requests=op.requests, family="allgather", phase=op.phase, recipe="ring_allgather",
-                            link_bytes=(ep - 1) * ep * size, shape=(ep, ep), dtype=dtype,
-                            sharding=OpShardingContract(group_axis=Slot.of(AxisName("ep"))),
-                        ))
-                    op = replace(op, deps=_ordered_unique((*op.deps, gather)))
-        updated.append(op)
-    return tuple(updated), book
+                            raise ModelingError(f"rewrite_split_dtype_width_unsupported:{node.op_id}:{size}")
+                        gather_bytes = (ep - 1) * ep * size
+                        dt_code = _resolve_dtype_code(dtype)
+                        gather_node = LogicalOpNode(
+                            op_id=gather,
+                            semantic_kind="allgather",
+                            layer_idx=node.layer_idx,
+                            role=node.role,
+                            logical_inputs=(),
+                            logical_outputs=(
+                                TensorSpec("output", (ep, ep), dt_code, _tensor_logical_bytes((ep, ep), dt_code)),
+                            ),
+                            data_deps=node.data_deps,
+                            control_deps=node.control_deps,
+                            quant_role="allgather",
+                            semantics=Slot.of(CollectiveSemantics(
+                                collective_kind="allgather",
+                                comm_domain="ep",
+                                ordered_group_ranks=tuple(range(ep)),
+                            )),
+                            sharding=OpShardingContract(
+                                group_axis=Slot.of(AxisName("ep")),
+                                comm_axis=Slot.of(AxisName("ep")),
+                                wire_bytes=Slot.of(float(gather_bytes)),
+                            ),
+                            execution=OpExecutionContract(
+                                lowering=OpLoweringContract(implementation=Slot.of("ring_allgather")),
+                            ),
+                            stage=node.stage,
+                            requests=node.requests,
+                            stream=node.stream,
+                        )
+                        cur_work[gather] = _BridgeWork(
+                            link_bytes=float(gather_bytes), dtype=dtype, family="allgather",
+                            shape_dims=(ep, ep), semantic_dims=(ep, ep), padded_dims=(ep, ep), launch_dims=(ep, ep),
+                        )
+                        extra_bindings["ring_allgather"] = typed_book.recipes.get("ring_allgather") or RingCollective()
+                    updated_node = replace(updated_node, data_deps=_ordered_unique((*updated_node.data_deps, gather)))
+            replacements: tuple[LogicalOpNode, ...] = (
+                (gather_node, updated_node) if gather_node is not None else (updated_node,)
+            )
+            cur_nodes, _ = replace_subgraph_nodes(
+                cur_nodes,
+                (node,),
+                replacements,
+                {NodeId(node.op_id): NodeId(node.op_id)},
+                rank=replica,
+                preserve_shape=False,
+                preserve_dtype=False,
+            )
+    return cur_nodes, cur_work, typed_book.with_bindings(extra_bindings)
 
-def _bind_collective_op(
-    op: OpSpec, replica: int, binding: CollectiveRewriteRecord, topology: _ReplayTopology,
+
+def _bind_collective_op_logical(
+    node: LogicalOpNode, replica: int, binding: CollectiveRewriteRecord, topology: _ReplayTopology,
     registered: dict[str, _ReplayRecipe],
-) -> OpSpec:
+) -> LogicalOpNode:
     recipes: dict[str, Callable[[], _ReplayRecipe]] = {
         "ring": RingCollective, "pairwise": PairwiseCollective, "oneshot": OneShotCollective,
     }
-    sharding = op.sharding
+    sharding = node.sharding
     group_axis = sharding.group_axis if sharding.group_axis.present else sharding.comm_axis
     axis = group_axis.value.value if group_axis.present else "tp"
-    stage = sharding.source_stage.value_or(op.stage)
+    stage = sharding.source_stage.value_or(node.stage)
     groups = topology.groups(axis, replica, stage, sharding=sharding)
     route: Callable[[int, int], Sequence[tuple[str, int, int]]] = topology.route
     pairs = ((a, b) for group in groups for a, b in (
@@ -2147,14 +2828,14 @@ def _bind_collective_op(
     if (binding.mode not in recipes or binding.topology_route not in topology.links
             or any(not any(name == binding.topology_route for name, _, _ in route(a, b))
                    for a, b in pairs)):
-        raise ModelingError(f"rewrite_collective_route_recipe_unbound:{op.op_id}")
-    identifier = f"rewrite_collective:{op.op_id}:{binding.mode}:{binding.topology_route}"
+        raise ModelingError(f"rewrite_collective_route_recipe_unbound:{node.op_id}")
+    identifier = f"rewrite_collective:{node.op_id}:{binding.mode}:{binding.topology_route}"
     registered[identifier] = recipes[binding.mode]()
-    return replace(op, recipe=identifier)
+    return with_node_implementation(node, identifier)
 
 
-def _op_or_absorbed_uses_simt(op: OpSpec, absorbed_ops: Sequence[OpSpec]) -> bool:
-    for item in (op, *absorbed_ops):
+def _op_or_absorbed_uses_simt_logical(node: LogicalOpNode, absorbed_nodes: Sequence[LogicalOpNode]) -> bool:
+    for item in (node, *absorbed_nodes):
         if not item.execution.rewrite.present:
             continue
         declaration = item.execution.rewrite.value
@@ -2166,48 +2847,69 @@ def _op_or_absorbed_uses_simt(op: OpSpec, absorbed_ops: Sequence[OpSpec]) -> boo
     return False
 
 
-def _prepare_fused_owner_pipe_work(op: OpSpec, *, uses_simt: bool) -> OpSpec:
-    """Apply split ``mte2_aic``/``mte2_aiv``, ``fixpipe``, & SIMT flags on Engine replay copy."""
-    execution = op.execution
+def _prepare_fused_owner_pipe_work_logical(
+    node: LogicalOpNode, work: _BridgeWork | None, *, uses_simt: bool,
+) -> tuple[LogicalOpNode, _BridgeWork | None]:
+    """Apply split ``mte2_aic``/``mte2_aiv``, ``fixpipe``, & SIMT flags on SSA owner node."""
+    execution = node.execution
     rewrite = execution.rewrite.value_or(_EMPTY_REWRITE)
     aic_b = rewrite.fused_mte2_aic_bytes.value_or(0.0)
     aiv_b = rewrite.fused_mte2_aiv_bytes.value_or(0.0)
-    fixpipe_b = op.quant.fixpipe_bytes.value_or(0.0)
-    work = execution.lowering.resource_work.value_or(_EMPTY_WORK)
-    mte2_bytes = op.mte2_bytes
+    fixpipe_b = node.quant.fixpipe_bytes.value_or(0.0)
+    rw = execution.lowering.resource_work.value_or(_EMPTY_WORK)
+    updated_work = work
     if aic_b > 0.0 and aiv_b > 0.0:
-        work = replace(work, mte2_aic_bytes=work.mte2_aic_bytes + aic_b, mte2_aiv_bytes=work.mte2_aiv_bytes + aiv_b)
-        mte2_bytes = 0.0
-    if fixpipe_b > 0.0 and work.fixpipe_bytes <= 0.0:
-        work = replace(work, fixpipe_bytes=fixpipe_b)
-    if work != execution.lowering.resource_work.value_or(_EMPTY_WORK):
-        execution = replace(execution, lowering=replace(execution.lowering, resource_work=Slot.of(work)))
+        rw = replace(rw, mte2_aic_bytes=rw.mte2_aic_bytes + aic_b, mte2_aiv_bytes=rw.mte2_aiv_bytes + aiv_b)
+        if updated_work is not None:
+            updated_work = replace(updated_work, mte2_bytes=0.0)
+    if fixpipe_b > 0.0 and rw.fixpipe_bytes <= 0.0:
+        rw = replace(rw, fixpipe_bytes=fixpipe_b)
+    if rw != execution.lowering.resource_work.value_or(_EMPTY_WORK):
+        execution = replace(execution, lowering=replace(execution.lowering, resource_work=Slot.of(rw)))
     if uses_simt and not rewrite.tile_uses_simt.value_or(False):
         execution = replace(execution, rewrite=Slot.of(replace(rewrite, tile_uses_simt=Slot.of(True))))
-    return op if execution is op.execution else replace(op, mte2_bytes=mte2_bytes, execution=execution)
+    updated_node = node if execution is node.execution else replace(node, execution=execution)
+    return updated_node, updated_work
 
 
-def _bind_formula_fused_recipe(
-    scenario: ResolvedScenario, atomic_entry: RankOps, op: OpSpec, applied: AppliedPlan,
+def _bind_formula_fused_recipe_logical(
+    scenario: ResolvedScenario,
+    replica: int,
+    atomic_nodes: Sequence[LogicalOpNode],
+    atomic_work: Mapping[str, _BridgeWork],
+    atomic_orig: Mapping[str, OpSpec],
+    node: LogicalOpNode,
+    node_work: _BridgeWork | None,
+    applied: AppliedPlan,
 ) -> tuple[FusedPipelineRecipe, bool]:
-    """Build a white-box L0-pipe ``FusedPipelineRecipe`` from absorbed atomic ops."""
-    by_id = {atom.op_id: atom for atom in atomic_entry.ops}
+    """Build a white-box L0-pipe ``FusedPipelineRecipe`` from absorbed SSA nodes."""
+    by_id = {atom.op_id: atom for atom in atomic_nodes}
     absorbed_by_op = applied.absorbed_by_region()
-    absorbed_ids = absorbed_by_op.get(op.op_id, ())
-    absorbed_ops = tuple(by_id[oid] for oid in absorbed_ids if oid in by_id) or (op,)
-    formula = FormulaKernelSpec.from_ops(absorbed_ops, name=op.recipe or op.op_id)
-    uses_simt = formula.uses_simt or _op_or_absorbed_uses_simt(op, absorbed_ops)
+    absorbed_ids = absorbed_by_op.get(node.op_id) or ()
+    absorbed_nodes = tuple(by_id[oid] for oid in absorbed_ids if oid in by_id) or (node,)
+    default_phase = _step_phase_default(((replica, tuple(atomic_nodes)),))
+    absorbed_ops = tuple(
+        _bridge_node_op(
+            item,
+            default_phase=default_phase,
+            orig=atomic_orig.get(item.op_id),
+            work=atomic_work.get(item.op_id) if item.op_id in by_id else node_work,
+        )
+        for item in absorbed_nodes
+    )
+    formula = FormulaKernelSpec.from_ops(absorbed_ops, name=node_implementation_id(node) or node.op_id)
+    uses_simt = formula.uses_simt or _op_or_absorbed_uses_simt_logical(node, absorbed_nodes)
     if uses_simt and not formula.uses_simt:
         formula = replace(formula, uses_simt=True)
-    datapath = _scenario_path(scenario, atomic_entry.replica, op.stage)
+    datapath = _scenario_path(scenario, replica, node.stage)
     if datapath is None:
-        raise ModelingError(f"MULTI_POOL_CAPACITY:{op.op_id}:ub_datapath_missing")
+        raise ModelingError(f"MULTI_POOL_CAPACITY:{node.op_id}:ub_datapath_missing")
     _, algo, _, ub_pk, ub_cap, l1_pk, l1_cap, l0_pk, l0_cap, solved_depth, sram_ok = (
         solve_formula_sram(formula, datapath, calibration_source=SEALED_TILELANG_CALIBRATION)
     )
     if not sram_ok:
         raise ModelingError(
-            f"MULTI_POOL_CAPACITY:{op.op_id}:{algo}:ub={ub_pk}>{ub_cap}"
+            f"MULTI_POOL_CAPACITY:{node.op_id}:{algo}:ub={ub_pk}>{ub_cap}"
             f":l1={l1_pk}/{l1_cap}:l0={l0_pk}/{l0_cap}"
         )
     depth = max(1, int(solved_depth))
@@ -2238,16 +2940,27 @@ def _recipe_content_digest(value: _DigestInput) -> str:
     return hashlib.sha256(repr(payload).encode("utf-8")).hexdigest()[:_RECIPE_DIGEST_LEN]
 
 
-def _bind_catalog_op(
-    scenario: ResolvedScenario, atomic_entry: RankOps, op: OpSpec, template: TemplateBinding | None,
-    applied: AppliedPlan, stream: StreamPlan | None, catalog_memo: CatalogReplayMemo,
+def _bind_catalog_op_logical(
+    scenario: ResolvedScenario,
+    replica: int,
+    atomic_nodes: Sequence[LogicalOpNode],
+    atomic_work: Mapping[str, _BridgeWork],
+    node: LogicalOpNode,
+    node_work: _BridgeWork | None,
+    template: TemplateBinding | None,
+    applied: AppliedPlan,
+    stream: StreamPlan | None,
+    catalog_memo: CatalogReplayMemo,
     registered: dict[str, _ReplayRecipe],
 ) -> tuple[str, FusedRegionSummary] | None:
-    resolved = resolve_catalog_recipe(scenario, atomic_entry, op, template, applied, stream, catalog_memo)
+    resolved = resolve_catalog_recipe_logical(
+        scenario, replica, atomic_nodes, node, template, applied, stream, catalog_memo,
+        atomic_work_map=atomic_work, node_work=node_work,
+    )
     if resolved is None:
         return None
     recipe, summary = resolved
-    identifier = catalog_recipe_id(atomic_entry.replica, op, template, summary)
+    identifier = catalog_recipe_id_logical(replica, node, template, summary)
     registered[identifier] = recipe
     return identifier, summary
 
@@ -2258,79 +2971,123 @@ def _is_executable_replay_recipe(recipe: _ReplayRecipe, book: _ReplayPrograms) -
     )
 
 
-def _resolve_fused_binding(
-    scenario: ResolvedScenario, atomic_entry: RankOps, op: OpSpec, applied: AppliedPlan,
-    book: _ReplayPrograms, catalog: tuple[str, FusedRegionSummary] | None,
-    handle: ScenarioHandle, registered: dict[str, _ReplayRecipe], *, allow_unbound_formula: bool,
-) -> tuple[OpSpec, _BindingState, bool]:
-    """Resolve a user profile, an executable program binding, or a formula in that order."""
+def _resolve_fused_binding_logical(
+    scenario: ResolvedScenario,
+    replica: int,
+    atomic_nodes: Sequence[LogicalOpNode],
+    atomic_work: Mapping[str, _BridgeWork],
+    atomic_orig: Mapping[str, OpSpec],
+    node: LogicalOpNode,
+    node_work: _BridgeWork | None,
+    applied: AppliedPlan,
+    book: _ReplayPrograms,
+    catalog: tuple[str, FusedRegionSummary] | None,
+    handle: ScenarioHandle,
+    registered: dict[str, _ReplayRecipe],
+    *,
+    allow_unbound_formula: bool,
+) -> tuple[LogicalOpNode, _BridgeWork | None, _BindingState, bool]:
+    """Resolve a user profile, an executable program binding, or a formula on SSA nodes."""
+    impl_id = node_implementation_id(node)
     edit_op = next(
         edit.operation for edit in applied.plan.edits
-        if op.op_id == f"rewrite:{edit.edit_id}"
+        if node.op_id == f"rewrite:{edit.edit_id}"
     )
     if not isinstance(edit_op, FuseRegion):
-        raise ModelingError(f"rewrite_fusion_recipe_unbound:{op.op_id}:{op.recipe}")
+        raise ModelingError(f"rewrite_fusion_recipe_unbound:{node.op_id}:{impl_id}")
     boundaries = edit_op.kernel_boundaries
     has_measured_store = isinstance(_context_cost(handle.evaluation_context).primitives, PrimitiveStore)
-    exact_recipe = book.recipes.get(op.recipe)
+    exact_recipe = book.recipes.get(impl_id) if impl_id else None
     if len(boundaries) == 1:
         assert_non_composite_implementation_id(boundaries[0].abi_id)
         if catalog or (exact_recipe is not None and _is_executable_replay_recipe(exact_recipe, book)):
+            if not catalog and exact_recipe is not None:
+                registered[impl_id] = exact_recipe
+                node = with_node_implementation(node, impl_id)
             state: _BindingState = "bound_measured" if has_measured_store and exact_recipe is not None else "bound_implementation"
-            return op, state, False
+            return node, node_work, state, False
     if (
         len(boundaries) == 1
-        and op.recipe in {"gemm", cann_symbols.Matmul, cann_symbols.QuantMatmulV4}
-        and op.execution.lowering.law2_block_gemm.value_or(False)
-        and op.flops > 0
+        and impl_id in {"gemm", cann_symbols.Matmul, cann_symbols.QuantMatmulV4}
+        and node.execution.lowering.law2_block_gemm.value_or(False)
+        and node_flops(node, node_work) > 0
     ):
-        selected = book.select(replace(op, family="gemm", recipe="gemm"))
+        selected = book.recipes.get("gemm") or book.families.get("gemm")
+        if selected is None:
+            default_phase = _step_phase_default(((replica, tuple(atomic_nodes)),))
+            bridged_gemm = replace(
+                _bridge_node_op(node, default_phase=default_phase, work=node_work),
+                family="gemm",
+            )
+            selected = book.select(bridged_gemm)
         if _is_executable_replay_recipe(selected, book):
             sig = _recipe_content_digest((type(selected).__qualname__, repr(selected)))
             identifier = f"rewrite_law2_gemm:{sig}"
             registered[identifier] = selected
             state = "bound_measured" if has_measured_store else "bound_implementation"
-            return replace(op, recipe=identifier), state, False
+            return with_node_implementation(node, identifier), node_work, state, False
     if (
         len(boundaries) == 1
         and edit_op.fusion_tier in {"K1_shipping", "K1_proposed_pr"}
-        and op.recipe in _SHIPPING_ABI_RECIPE_NAMES
+        and impl_id in _SHIPPING_ABI_RECIPE_NAMES
     ):
-        for candidate_key in _SHIPPING_ABI_RECIPE_NAMES[op.recipe]:
+        for candidate_key in _SHIPPING_ABI_RECIPE_NAMES[impl_id]:
             shipping_recipe = book.recipes.get(candidate_key) or book.families.get(candidate_key)
             if shipping_recipe is not None and _is_executable_replay_recipe(shipping_recipe, book):
                 identifier = f"rewrite_k1_abi:{candidate_key}"
                 registered[identifier] = shipping_recipe
                 state = "bound_measured" if has_measured_store else "bound_implementation"
-                return replace(op, recipe=identifier), state, False
+                return with_node_implementation(node, identifier), node_work, state, False
     if len(boundaries) != 1 or not allow_unbound_formula:
-        raise ModelingError(f"rewrite_fusion_recipe_unbound:{op.op_id}:{op.recipe}")
-    formula_recipe, uses_simt = _bind_formula_fused_recipe(scenario, atomic_entry, op, applied)
+        raise ModelingError(f"rewrite_fusion_recipe_unbound:{node.op_id}:{impl_id}")
+    formula_recipe, uses_simt = _bind_formula_fused_recipe_logical(
+        scenario, replica, atomic_nodes, atomic_work, atomic_orig, node, node_work, applied,
+    )
     sig = _recipe_content_digest(formula_recipe)
-    identifier = f"rewrite_formula:{op.recipe}:{sig}"
+    identifier = f"rewrite_formula:{impl_id}:{sig}"
     registered[identifier] = formula_recipe
-    bound_op = _prepare_fused_owner_pipe_work(replace(op, recipe=identifier), uses_simt=uses_simt)
-    return bound_op, "unbound_formula_projection", True
+    bound_node, bound_work = _prepare_fused_owner_pipe_work_logical(
+        with_node_implementation(node, identifier), node_work, uses_simt=uses_simt,
+    )
+    return bound_node, bound_work, "unbound_formula_projection", True
 
 
-def _bind_replay(
+def _bind_replay_logical(
     scenario: ResolvedScenario, applied: AppliedPlan, book: _ReplayPrograms,
     handle: ScenarioHandle, *, allow_unbound_formula: bool = False,
 ) -> _BoundReplay:
-    """Bind the selected executable recipes and collect catalog audit summaries."""
+    """[Cohesive-Pipeline] Bind selected executable recipes onto SSA ``LogicalOpNode`` graphs."""
     templates = {
         (binding.replica, binding.target_op): binding
         for binding in applied.template_bindings
     }
-    atomic = {entry.replica: entry for entry in scenario.atomic_ops}
-    summaries, unbound_ops, binding_states = [], [], []
+    atomic_ranks, atomic_work_site, atomic_orig_site = _extract_logical_ranks(
+        scenario.logical_nodes, scenario.atomic_ops,
+    )
+    applied_ranks, work_by_site, orig_by_site = _extract_logical_ranks(
+        applied.logical_nodes, applied.executable,
+    )
+    atomic_by_rep = {rep: nodes for rep, nodes in atomic_ranks}
+    atomic_work_by_rep: dict[int, dict[str, _BridgeWork]] = defaultdict(dict)
+    atomic_orig_by_rep: dict[int, dict[str, OpSpec]] = defaultdict(dict)
+    for (rep, oid), bw in atomic_work_site.items():
+        atomic_work_by_rep[rep][oid] = bw
+    for (rep, oid), op in atomic_orig_site.items():
+        atomic_orig_by_rep[rep][oid] = op
+
+    summaries: list[FusedRegionSummary] = []
+    unbound_ops: list[str] = []
+    binding_states: list[OpBindingState] = []
     tiles = {
         (binding.replica, binding.target_op): binding
         for binding in applied.tile_bindings
     }
     streams = {stream.rank: stream for stream in applied.streams}
     registered: dict[str, _ReplayRecipe] = {}
-    graphs: dict[int, tuple[OpSpec, ...]] = {}
+    graphs: dict[int, tuple[LogicalOpNode, ...]] = {}
+    out_work: dict[tuple[int, str], _BridgeWork] = dict(work_by_site)
+    out_orig: dict[tuple[int, str], OpSpec] = dict(orig_by_site)
+    typed_book = _as_bound_programs(book)
     catalog_memo = handle._catalog_memo
     topology = handle.evaluation_context.bindings.topology
     collective = {
@@ -2338,58 +3095,81 @@ def _bind_replay(
         for binding in applied.collective_rewrites
     }
     elided_sites = applied.elided_d2h_sites
-    for entry in applied.executable:
-        bound = []
+    default_phase = _step_phase_default(applied_ranks)
+
+    for replica, entry_nodes in applied_ranks:
+        rank_work = {oid: w for (rep, oid), w in out_work.items() if rep == replica}
+        rank_orig = {oid: o for (rep, oid), o in out_orig.items() if rep == replica}
         rank_elided = (
-            tuple(oid for rep, oid in elided_sites if rep == entry.replica)
+            tuple(oid for rep, oid in elided_sites if rep == replica)
             if elided_sites else applied.elided_d2h_ops
         )
-        ops, book = (_device_counts(entry.ops, rank_elided, book,
-                                    _atomic_step(scenario).case, handle._replay.include_submission)
-                     if rank_elided else (entry.ops, book))
-        for op in ops:
-            site = (entry.replica, op.op_id)
+        if rank_elided:
+            nodes, rank_work, typed_book = _device_counts_logical(
+                entry_nodes, rank_elided, typed_book, _atomic_step(scenario).case,
+                handle._replay.include_submission, replica=replica, work_map=rank_work, orig_map=rank_orig,
+            )
+        else:
+            nodes = entry_nodes
+        bound: list[LogicalOpNode] = []
+        r_atomic_nodes = atomic_by_rep[replica]
+        r_atomic_work = atomic_work_by_rep[replica]
+        r_atomic_orig = atomic_orig_by_rep[replica]
+        for node in nodes:
+            site = (replica, node.op_id)
+            nw = rank_work.get(node.op_id)
             template = templates.get(site)
-            catalog = _bind_catalog_op(
-                scenario, atomic[entry.replica], op, template, applied,
-                streams.get(entry.replica), catalog_memo, registered,
+            catalog = _bind_catalog_op_logical(
+                scenario, replica, r_atomic_nodes, r_atomic_work, node, nw, template, applied,
+                streams.get(replica), catalog_memo, registered,
             )
             if catalog:
                 identifier, summary = catalog
                 summaries.append(summary)
-                op = replace(op, recipe=identifier)
+                node = with_node_implementation(node, identifier)
             elif template:
                 is_law2_gemm_tpl = (
                     template.template_id == "gemm"
-                    and op.family == "rewrite_fused"
-                    and op.execution.lowering.law2_block_gemm.value_or(False)
+                    and node.semantic_kind == "rewrite_fused"
+                    and node.execution.lowering.law2_block_gemm.value_or(False)
                 )
-                if template.template_id not in book.recipes and not is_law2_gemm_tpl:
-                    raise ModelingError(f"rewrite_template_recipe_unbound:{op.op_id}:{template.template_id}")
-                op = replace(op, recipe=template.template_id)
+                if template.template_id not in typed_book.recipes and not is_law2_gemm_tpl:
+                    raise ModelingError(f"rewrite_template_recipe_unbound:{node.op_id}:{template.template_id}")
+                node = with_node_implementation(node, template.template_id)
+                if template.template_id in typed_book.recipes:
+                    registered[template.template_id] = typed_book.recipes[template.template_id]
             if (col_binding := collective.get(site)) is not None:
                 assert topology is not None
-                op = _bind_collective_op(op, entry.replica, col_binding, topology, registered)
-            if op.family == "rewrite_fused":
-                op, state, is_unbound = _resolve_fused_binding(
-                    scenario, atomic[entry.replica], op, applied, book, catalog, handle, registered,
+                node = _bind_collective_op_logical(node, replica, col_binding, topology, registered)
+            if node.semantic_kind == "rewrite_fused":
+                node, nw, state, is_unbound = _resolve_fused_binding_logical(
+                    scenario, replica, r_atomic_nodes, r_atomic_work, r_atomic_orig,
+                    node, nw, applied, typed_book, catalog, handle, registered,
                     allow_unbound_formula=allow_unbound_formula,
                 )
-                binding_states.append(OpBindingState(op.op_id, state))
+                if nw is not None:
+                    rank_work[node.op_id] = nw
+                binding_states.append(OpBindingState(node.op_id, state))
                 if is_unbound:
-                    unbound_ops.append(op.op_id)
+                    unbound_ops.append(node.op_id)
             binding = tiles.get(site)
             tile = binding.tile_spec if binding else None
             if binding is None:
-                bound.append(op)
+                bound.append(node)
                 continue
-            recipe = registered.get(op.recipe) or book.select(op)
+            cur_impl = node_implementation_id(node)
+            recipe = registered.get(cur_impl)
+            if recipe is None:
+                bridged_cur = _bridge_node_op(
+                    node, default_phase=default_phase, orig=rank_orig.get(node.op_id), work=nw,
+                )
+                recipe = typed_book.select(bridged_cur)
             grouped_recipe = recipe if isinstance(recipe, _ExpectedGroupedRecipe) else None
             if isinstance(tile, TilePipelineSpec):
-                shape, _ = _solve_replay_tiles(scenario, entry.replica, op, tile, streams.get(entry.replica))
+                shape, _ = _solve_tiles_logical(scenario, replica, node, tile, streams.get(replica), work=nw)
                 matrix = grouped_recipe.matrix if grouped_recipe is not None else recipe
                 if not _has_matrix_tile_fields(matrix):
-                    raise ModelingError(f"rewrite_tile_recipe_unbound:{op.op_id}")
+                    raise ModelingError(f"rewrite_tile_recipe_unbound:{node.op_id}")
                 m, n, k = shape.tile_shape.m, shape.tile_shape.n, shape.tile_shape.k
                 matrix = replace(matrix, tile_m=m, tile_n=n, tile_k=k, slots=shape.depth)
                 if grouped_recipe is not None and _is_grouped_recipe_dataclass(grouped_recipe):
@@ -2399,39 +3179,50 @@ def _bind_replay(
                     grouped_recipe = None
                     recipe = matrix
             if binding.cohort_split == "dbo_2cohort":
-                matrix_declaration = op.execution.matrix.value_or(_EMPTY_MATRIX)
-                if (grouped_recipe is None or len(op.local_shape) != GROUPED_MATRIX_RANK or op.local_shape[0] < 2
+                matrix_declaration = node.execution.matrix.value_or(_EMPTY_MATRIX)
+                nshape = node_shape(node, nw)
+                if (grouped_recipe is None or len(nshape) != GROUPED_MATRIX_RANK or nshape[0] < 2
                         or matrix_declaration.expert_rows.value_or(()) or matrix_declaration.rows_by_expert.value_or(())):
-                    raise ModelingError(f"rewrite_dbo_recipe_unbound:{op.op_id}")
-                recipe = _DboGrouped(grouped_recipe, _cohort_moments(_atomic_step(scenario).case, op))
+                    raise ModelingError(f"rewrite_dbo_recipe_unbound:{node.op_id}")
+                recipe = _DboGrouped(grouped_recipe, _cohort_moments_logical(_atomic_step(scenario).case, node))
                 grouped_recipe = None
-            # Register the base matrix; selection will apply its grouped adapter once.
-            reg_recipe = grouped_recipe.matrix if grouped_recipe is not None else recipe
-            if isinstance(reg_recipe, PlannedRecipe) and op.recipe in registered:
-                identifier = op.recipe
+            reg_recipe = recipe
+            if isinstance(reg_recipe, PlannedRecipe) and cur_impl in registered:
+                identifier = cur_impl
             else:
                 sig = _recipe_content_digest((type(reg_recipe).__qualname__, repr(reg_recipe)))
                 identifier = f"rewrite_tile:{sig}"
                 registered[identifier] = reg_recipe
-            bound.append(replace(op, recipe=identifier))
-        graphs[entry.replica] = tuple(bound)
-    for identifier, recipe in registered.items():
-        book = register_recipe(book, identifier, recipe)
+            bound.append(with_node_implementation(node, identifier))
+        graphs[replica] = tuple(bound)
+        for oid, bw in rank_work.items():
+            out_work[replica, oid] = bw
+    typed_book = typed_book.with_bindings(registered)
     if applied.prefetch_leases:
-        for replica, ops in graphs.items():
-            graphs[replica], book = bind_prefetch_ops(
-                _atomic_step(scenario).case, replica, ops, book, applied.prefetch_leases,
+        for replica, nodes in list(graphs.items()):
+            rank_work = {oid: w for (rep, oid), w in out_work.items() if rep == replica}
+            rank_orig = {oid: o for (rep, oid), o in out_orig.items() if rep == replica}
+            updated_nodes, updated_work, typed_book = bind_prefetch_ops_logical(
+                _atomic_step(scenario).case, replica, nodes, typed_book, applied.prefetch_leases,
                 partial(handle._prefetch_hardware_for, replica),
+                work_map=rank_work, orig_map=rank_orig,
             )
-    bound_streams = bind_prefetch_streams(graphs, applied.streams, applied.prefetch_leases)
+            graphs[replica] = updated_nodes
+            for oid, bw in updated_work.items():
+                out_work[replica, oid] = bw
+    bound_streams = bind_prefetch_streams_logical(graphs, applied.streams, applied.prefetch_leases)
     return (
-        graphs, book, tuple(summaries), bound_streams,
+        graphs, out_work, out_orig, typed_book, tuple(summaries), bound_streams,
         _ordered_unique(unbound_ops), _ordered_unique(binding_states),
     )
-def _cut_plans(graphs: Mapping[int, Sequence[OpSpec]], streams: Sequence[StreamPlan]) -> tuple[StreamPlan, ...]:
+
+
+def _cut_plans_logical(
+    graphs: _LogicalGraphs, streams: Sequence[StreamPlan],
+) -> tuple[StreamPlan, ...]:
     plans = []
     for plan in streams:
-        ids = {op.op_id for op in graphs[plan.rank]}
+        ids = {node.op_id for node in graphs[plan.rank]}
         events = []
         for event in plan.events:
             waits = tuple(target for target in event.wait_before if target in ids)
@@ -2440,6 +3231,8 @@ def _cut_plans(graphs: Mapping[int, Sequence[OpSpec]], streams: Sequence[StreamP
         plans.append(replace(plan, assignments=tuple(pair for pair in plan.assignments if pair[0] in ids),
                              events=tuple(events)))
     return tuple(plans)
+
+
 def _screen_scenario(seed: _Seed, plan: RewritePlan) -> tuple[ResolvedScenario, dict[int, dict[tuple[str, str], float]] | None]:
     scenario = seed.scenario
     if scenario.stream_plans or not plan.edits:
@@ -2457,47 +3250,96 @@ def _screen_scenario(seed: _Seed, plan: RewritePlan) -> tuple[ResolvedScenario, 
                 layers.update(seed.sites.get(ref.id, ()))
         else:
             return scenario, seed.work
-    ranks = tuple(RankOps(entry.replica, tuple(
-        op for layer in sorted(layers) for op in seed.layers[layer][entry.replica]
-    )) for entry in scenario.atomic_ops)
+    sorted_layers = sorted(layers)
+    logical_ranks: tuple[LogicalRankNodes, ...] = tuple(
+        (
+            entry.replica,
+            tuple(node for layer in sorted_layers for node in seed.layers[layer][entry.replica]),
+        )
+        for entry in scenario.atomic_ops
+    )
+    default_phase = _step_phase_default(logical_ranks)
+    ranks = tuple(
+        RankOps(
+            replica,
+            tuple(
+                _bridge_node_op(
+                    node,
+                    default_phase=default_phase,
+                    orig=seed.orig_by_site.get((replica, node.op_id)),
+                    work=seed.work_by_site.get((replica, node.op_id)),
+                )
+                for node in nodes
+            ),
+        )
+        for replica, nodes in logical_ranks
+    )
     work = seed.layer_work[next(iter(layers))] if len(layers) == 1 else None
-    return replace(scenario, atomic_ops=ranks), work
+    return replace(scenario, atomic_ops=ranks, logical_nodes=logical_ranks), work
 
-def _replay_cut(
-    handle: ScenarioHandle, seed: _Seed, graph: _Graphs, book: _ReplayPrograms,
-    streams: Sequence[StreamPlan], need_eval: bool, trace: int, deadline: float | None,
+
+def _replay_cut_logical(
+    handle: ScenarioHandle,
+    seed: _Seed,
+    graph: _LogicalGraphs,
+    book: _ReplayPrograms,
+    streams: Sequence[StreamPlan],
+    need_eval: bool,
+    trace: int,
+    deadline: float | None,
+    *,
+    work_by_site: Mapping[tuple[int, str], _BridgeWork],
+    orig_by_site: Mapping[tuple[int, str], OpSpec],
 ) -> tuple[int, _ReplayEvaluation | None]:
-    key = (seed.scenario.base_graph_sha256, _cut_layer_key(graph, book, streams, need_eval), trace)
+    cut_key = _cut_layer_key_logical(
+        graph, book, streams, need_eval, work_by_site=work_by_site, orig_by_site=orig_by_site,
+    )
+    key = (seed.scenario.base_graph_sha256, cut_key, trace)
     with handle._cache_lock:
         cached = handle._layer_cache.get(key)
         if cached is not None:
             handle._layer_cache.move_to_end(key)
             return cached
     scenario = seed.scenario
-    report = _screen_report(_atomic_step(scenario).case, graph, handle.evaluation_context, book, handle._replay,
-                     deadline=deadline, fast=not need_eval, trace_limit=trace, streams=streams, cut=True)
+    report = _screen_report_logical(
+        _atomic_step(scenario).case, graph, handle.evaluation_context, book, handle._replay,
+        work_by_site=work_by_site, orig_by_site=orig_by_site,
+        deadline=deadline, fast=not need_eval, trace_limit=trace, streams=streams, cut=True,
+    )
     span = round(report["duration_ms"] * NS_PER_MS)
-    evaluation = _replay_evaluation(scenario, graph, report, key[1], "should_achieve") if need_eval else None
+    evaluation = (
+        _replay_evaluation_logical(
+            scenario, graph, report, cut_key, "should_achieve",
+            work_by_site=work_by_site, orig_by_site=orig_by_site,
+        )
+        if need_eval else None
+    )
     with handle._cache_lock:
         _memo_put(handle._layer_cache, key, (span, evaluation))
     return span, evaluation
 
-def _remap_cut_evaluation(row: _ReplayEvaluation, src_graph: Mapping[int, Sequence[OpSpec]], dst_graph: Mapping[int, Sequence[OpSpec]]) -> _ReplayEvaluation:
-    """Remap a cut-layer evaluation onto a structurally identical peer layer."""
+
+def _remap_cut_evaluation_logical(
+    row: _ReplayEvaluation, src_graph: _LogicalGraphs, dst_graph: _LogicalGraphs,
+) -> _ReplayEvaluation:
+    """Remap a cut-layer evaluation onto a structurally identical peer SSA layer."""
     id_map: dict[tuple[int, str], str] = {}
-    for rank, src_ops in src_graph.items():
-        dst_ops = dst_graph.get(rank, ())
-        for src_op, dst_op in zip(src_ops, dst_ops, strict=True):
-            id_map[(rank, src_op.op_id)] = dst_op.op_id
+    for rank, src_nodes in src_graph.items():
+        dst_nodes = dst_graph.get(rank) or ()
+        for src_node, dst_node in zip(src_nodes, dst_nodes, strict=True):
+            id_map[(rank, src_node.op_id)] = dst_node.op_id
     new_ops = tuple(
         replace(
             item,
             occurrence=replace(
                 item.occurrence,
-                op_id=id_map.get((item.occurrence.replica, item.occurrence.op_id), item.occurrence.op_id),
+                op_id=id_map[occ_key] if (occ_key := (item.occurrence.replica, item.occurrence.op_id)) in id_map else item.occurrence.op_id,
             ),
             predecessors=tuple(
-                replace(pred, op_id=id_map.get((pred.replica, pred.op_id), pred.op_id))
+                replace(
+                    pred,
+                    op_id=id_map[p_key] if (p_key := (pred.replica, pred.op_id)) in id_map else pred.op_id,
+                )
                 for pred in item.predecessors
             ),
         )
@@ -2506,11 +3348,11 @@ def _remap_cut_evaluation(row: _ReplayEvaluation, src_graph: Mapping[int, Sequen
     service: dict[tuple[int, str], Sequence[tuple[float, float]]] = row.service_intervals
     cohorts: dict[tuple[int, str], dict[int, tuple[tuple[float, float], ...]]] = row.cohort_replicas
     new_service = {
-        (rep, id_map.get((rep, oid), oid)): spans
+        (rep, id_map[s_key] if (s_key := (rep, oid)) in id_map else oid): spans
         for (rep, oid), spans in service.items()
     }
     new_cohorts = {
-        (rep, id_map.get((rep, oid), oid)): groups
+        (rep, id_map[c_key] if (c_key := (rep, oid)) in id_map else oid): groups
         for (rep, oid), groups in cohorts.items()
     }
     return replace(row, operators=new_ops, service_intervals=new_service, cohort_replicas=new_cohorts)
@@ -2527,9 +3369,9 @@ def _stream_main_budget_full(scenario: ResolvedScenario, plan: StreamPlan | None
     return plan is None or all(_main_stream_uncapped(plan, _replay_datapath(scenario, replica, stage)) for stage in stages)
 
 
-def _stream_changed_layers(
+def _stream_changed_layers_logical(
     scenario: ResolvedScenario,
-    graphs: Mapping[int, Sequence[OpSpec]],
+    graphs: _LogicalGraphs,
     bound_streams: Sequence[StreamPlan],
     domain: set[int],
 ) -> set[int]:
@@ -2542,8 +3384,8 @@ def _stream_changed_layers(
         new_plan = new_by_rank.get(rank)
         if orig_plan == new_plan:
             continue
-        ops = graphs.get(rank, ())
-        stages = {int(op.stage) for op in ops}
+        nodes = graphs.get(rank) or ()
+        stages = {int(node.stage) for node in nodes}
         orig_main = next((lane for lane in orig_plan.lanes if lane.stream_id == MAIN_STREAM), None) if orig_plan else None
         new_main = next((lane for lane in new_plan.lanes if lane.stream_id == MAIN_STREAM), None) if new_plan else None
         main_unchanged = (
@@ -2566,19 +3408,19 @@ def _stream_changed_layers(
                 touched_ids.add(event.record_after)
                 touched_ids.update(event.wait_before)
         if touched_ids:
-            affected.update(int(op.layer) for op in ops if op.op_id in touched_ids)
+            affected.update(int(node.layer_idx) for node in nodes if node.op_id in touched_ids)
     return affected
 
 
-def _effective_cut_streams(
-    scenario: ResolvedScenario, graph: Mapping[int, Sequence[OpSpec]], cut_streams: tuple[StreamPlan, ...],
+def _effective_cut_streams_logical(
+    scenario: ResolvedScenario, graph: _LogicalGraphs, cut_streams: tuple[StreamPlan, ...],
 ) -> tuple[StreamPlan, ...]:
     """Drop no-op cut StreamPlans (zero non-main assignments/events, full main budget)."""
     if not cut_streams:
         return ()
     for plan in cut_streams:
-        ops = graph.get(plan.rank, ())
-        stages = {int(op.stage) for op in ops}
+        nodes = graph.get(plan.rank) or ()
+        stages = {int(node.stage) for node in nodes}
         if (
             plan.events
             or any(lane != MAIN_STREAM for _, lane in plan.assignments)
@@ -2588,7 +3430,7 @@ def _effective_cut_streams(
     return ()
 
 
-def _estimate(
+def _estimate_logical(
     handle: ScenarioHandle, seed: _Seed, scenario: ResolvedScenario, applied: AppliedPlan,
     budget: EvalBudget, deadline: float | None, *, allow_unbound_formula: bool = False,
 ) -> _Estimate:
@@ -2599,14 +3441,15 @@ def _estimate(
     if (all(receipt.status == "noop" for receipt in applied.edit_receipts)
             or all(isinstance(edit.operation, QuantizeContract) for edit in applied.plan.edits)):
         return baseline_ns, seed.total_ns, baseline, baseline, None, (), (), ()
-    graphs, book, summaries, bound_streams, unbound_ops, binding_states = _bind_replay(
+    graphs, work_by_site, orig_by_site, book, summaries, bound_streams, unbound_ops, binding_states = _bind_replay_logical(
         scenario, applied, seed.book, handle, allow_unbound_formula=allow_unbound_formula,
     )
-    layers = {replica: _layers(ops) for replica, ops in graphs.items()}
-    domain = {op.layer for rank in scenario.atomic_ops for op in rank.ops}
-    stream_layers = _stream_changed_layers(scenario, graphs, bound_streams, domain)
+    layers = {replica: _layers_logical(nodes) for replica, nodes in graphs.items()}
+    scenario_ranks, _, _ = _extract_logical_ranks(scenario.logical_nodes, scenario.atomic_ops)
+    domain = {node.layer_idx for _, nodes in scenario_ranks for node in nodes}
+    stream_layers = _stream_changed_layers_logical(scenario, graphs, bound_streams, domain)
     changed = sorted(layer for layer in domain if layer in stream_layers or any(
-        tuple(by_layer.get(layer, ())) != seed.layers[layer][rank] for rank, by_layer in layers.items()
+        tuple(by_layer.get(layer) or ()) != seed.layers[layer][rank] for rank, by_layer in layers.items()
     ))
     if not seed.reference.keys() >= set(changed):
         raise ModelingError("rewrite_edited_layer_outside_archetype_coverage")
@@ -2615,9 +3458,10 @@ def _estimate(
         # Screen the extra DMA service per replica using each die's own HBM bandwidth.
         extra_ms = max(
             (fsum(
-                op.hbm_bytes / handle._prefetch_hardware_for(rep, op.stage).hbm_bytes_per_ms
-                for op in ops if op.family == "prefetch"
-            ) for rep, ops in graphs.items()),
+                node_hbm_bytes(node, work_by_site.get((rep, node.op_id)))
+                / handle._prefetch_hardware_for(rep, node.stage).hbm_bytes_per_ms
+                for node in nodes if node.semantic_kind == "prefetch"
+            ) for rep, nodes in graphs.items()),
             default=0.0,
         )
         extra_ns = round(extra_ms * NS_PER_MS)
@@ -2629,28 +3473,32 @@ def _estimate(
         tile.cohort_split == "dbo_2cohort" for tile in applied.tile_bindings)
     rebind = any(isinstance(edit.operation, (FuseRegion, SelectTemplate)) for edit in applied.plan.edits)
     need_eval = overlap or rebind
+    applied_ranks, _, _ = _extract_logical_ranks(applied.logical_nodes, applied.executable)
     catalog_layers = {
-        op.layer
+        node.layer_idx
         for summary in summaries
-        for rank_entry in applied.executable
-        for op in rank_entry.ops
-        if op.op_id == summary.region_id
+        for _, rank_nodes in applied_ranks
+        for node in rank_nodes
+        if node.op_id == summary.region_id
     }
     grouped_cuts: OrderedDict[
         tuple[str, int] | tuple[str, str, int],
-        list[tuple[int, dict[int, tuple[OpSpec, ...]], tuple[StreamPlan, ...]]],
+        list[tuple[int, dict[int, tuple[LogicalOpNode, ...]], tuple[StreamPlan, ...]]],
     ] = OrderedDict()
     for layer in changed:
-        graph = {rank: tuple(by_layer.get(layer, ())) for rank, by_layer in layers.items()}
-        cut_streams = _effective_cut_streams(scenario, graph, _cut_plans(graph, bound_streams))
+        graph = {rank: tuple(by_layer.get(layer) or ()) for rank, by_layer in layers.items()}
+        cut_streams = _effective_cut_streams_logical(scenario, graph, _cut_plans_logical(graph, bound_streams))
         if layer in catalog_layers:
             gkey: tuple[str, int] | tuple[str, str, int] = ("unique", layer)
         else:
-            after_sig = _cut_layer_key(graph, book, cut_streams, False)
+            after_sig = _cut_layer_key_logical(
+                graph, book, cut_streams, False, work_by_site=work_by_site, orig_by_site=orig_by_site,
+            )
             if rebind:
                 orig_graph = seed.layers[layer]
-                before_sig = _cut_layer_key(
-                    orig_graph, seed.book, _cut_plans(orig_graph, scenario.stream_plans), False,
+                before_sig = _cut_layer_key_logical(
+                    orig_graph, seed.book, _cut_plans_logical(orig_graph, scenario.stream_plans), False,
+                    work_by_site=seed.work_by_site, orig_by_site=seed.orig_by_site,
                 )
             else:
                 before_sig = ""
@@ -2666,17 +3514,23 @@ def _estimate(
         mult = len(members)
         layer_overlap = any(len(plan.lanes) > 1 for plan in cut_streams) or (
             bool(dbo_targets) and any(
-                (rep, op.op_id) in dbo_targets for rep, ops in graph.items() for op in ops
+                (rep, node.op_id) in dbo_targets for rep, nodes in graph.items() for node in nodes
             )
         )
-        span, row = _replay_cut(handle, seed, graph, book, cut_streams,
-                                need_eval, MAX_OVERLAP_TRACE_EVENTS if layer_overlap else 0, deadline)
+        span, row = _replay_cut_logical(
+            handle, seed, graph, book, cut_streams,
+            need_eval, MAX_OVERLAP_TRACE_EVENTS if layer_overlap else 0, deadline,
+            work_by_site=work_by_site, orig_by_site=orig_by_site,
+        )
         reference = seed.reference[layer]
         comparison = None
         if rebind:
             original = seed.layers[layer]
-            reference, comparison = _replay_cut(handle, seed, original, seed.book,
-                _cut_plans(original, scenario.stream_plans), True, 0, deadline)
+            reference, comparison = _replay_cut_logical(
+                handle, seed, original, seed.book,
+                _cut_plans_logical(original, scenario.stream_plans), True, 0, deadline,
+                work_by_site=seed.work_by_site, orig_by_site=seed.orig_by_site,
+            )
             assert comparison is not None
             comparisons.append(comparison)
         archetype_ns += (span - reference) * mult
@@ -2684,21 +3538,33 @@ def _estimate(
             rows.append(row)
             if overlap and mult > 1:
                 for other_layer, other_graph, _ in members[1:]:
-                    rows.append(_remap_cut_evaluation(row, graph, other_graph))
+                    rows.append(_remap_cut_evaluation_logical(row, graph, other_graph))
                     if comparison is not None:
-                        comparisons.append(_remap_cut_evaluation(comparison, seed.layers[layer], seed.layers[other_layer]))
-    return (max(0, baseline_ns + archetype_ns - seed.total_ns), archetype_ns,
-            _merge_replay_evaluations(rows) or baseline, _merge_replay_evaluations(comparisons) or baseline,
-            (graphs, book, seed.book, handle.evaluation_context, deadline), summaries,
-            unbound_ops, binding_states)
+                        comparisons.append(_remap_cut_evaluation_logical(comparison, seed.layers[layer], seed.layers[other_layer]))
+    bridged_service = _bridge_graphs(graphs, work_by_site, orig_by_site)
+    case = _atomic_step(scenario).case
+    return (
+        max(0, baseline_ns + archetype_ns - seed.total_ns), archetype_ns,
+        _merge_replay_evaluations(rows) or baseline, _merge_replay_evaluations(comparisons) or baseline,
+        (
+            bridged_service,
+            book._make_site_pricer(case, handle.evaluation_context),
+            _as_bound_programs(seed.book)._make_site_pricer(case, handle.evaluation_context),
+            handle.evaluation_context,
+            deadline,
+        ),
+        summaries, unbound_ops, binding_states,
+    )
 
-def evaluate_rewrites(
+
+def evaluate_rewrites_logical(
     scenario: ScenarioHandle,
     candidates: Sequence[RewritePlan],
     *,
     budget: EvalBudget = _DEFAULT_BUDGET,
     allow_unbound_formula: bool | None = None,
 ) -> BatchEvaluation:
+    """Single pure SSA ``LogicalOpNode`` bounded screening oracle for rewrite plans."""
     started = monotonic()
     deadline = _deadline(budget, scenario._replay)
     coverage = _coverage(scenario)
@@ -2722,13 +3588,15 @@ def evaluate_rewrites(
                 continue
             seed = _baseline(scenario, plan)
             resolved, work = _screen_scenario(seed, plan)
-            applied = apply_plan(plan, resolved)
-            wall, archetype_wall, evidence, comparison, service_replay, summaries, unbound_ops, b_states = _estimate(
+            applied = apply_plan_logical(plan, resolved)
+            wall, archetype_wall, evidence, comparison, service_replay, summaries, unbound_ops, b_states = _estimate_logical(
                 scenario, seed, resolved, applied, budget, deadline, allow_unbound_formula=use_formula,
             )
-            verification = verify_plan(resolved, applied, step_eval=evidence, wall_ns=wall,
+            verification = verify_plan_logical(
+                resolved, applied, step_eval=evidence, wall_ns=wall,
                 scope="archetype", baseline_eval=comparison, baseline_work=work, service_replay=service_replay,
-                region_summaries=summaries, catalog_memo=scenario._catalog_memo)
+                region_summaries=summaries, catalog_memo=scenario._catalog_memo,
+            )
             _check_budget(budget, deadline)
             failure = next((gate.reason for gate in verification.gates if not gate.passed), "")
             coverage = len(seed.reference) / len(seed.layers) if seed.layers else 1.0
@@ -2750,6 +3618,19 @@ def evaluate_rewrites(
                 _memo_put(scenario._candidates, cache_key, result)
         results.append(result)
     return BatchEvaluation(scenario.scenario_digest, "archetype", tuple(results), (monotonic() - started) * 1000)
+
+
+def evaluate_rewrites(
+    scenario: ScenarioHandle,
+    candidates: Sequence[RewritePlan],
+    *,
+    budget: EvalBudget = _DEFAULT_BUDGET,
+    allow_unbound_formula: bool | None = None,
+) -> BatchEvaluation:
+    """# TEMP_B2_TO_B4_BRIDGE: delegate ``evaluate_rewrites`` to single pure SSA core."""
+    return evaluate_rewrites_logical(
+        scenario, candidates, budget=budget, allow_unbound_formula=allow_unbound_formula,
+    )
 
 def _validate_primitive_table(value: Hashable) -> None:
     if not isinstance(value, PrimitiveTable):
@@ -2945,7 +3826,7 @@ def _evaluate_origin_rewrite(
         ACTIVE_DEADLINE_MONO.reset(token)
 
 
-def finalize_plan(
+def finalize_plan_logical(
     scenario: ScenarioHandle,
     plan: RewritePlan,
     *,
@@ -2957,6 +3838,7 @@ def finalize_plan(
     rate_mode: str | None = None,
     allow_unbound_formula: bool | None = None,
 ) -> FullPlanEvaluation:
+    """Single pure SSA ``LogicalOpNode`` full-plan evaluation, dual certification, and verification."""
     started = monotonic()
     deadline = _deadline(budget, scenario._replay)
     _check_budget(budget, deadline)
@@ -2980,8 +3862,8 @@ def finalize_plan(
             return cached_eval
     seed = _baseline(scenario, plan)
     resolved, baseline = seed.scenario, seed.evaluation
-    applied = apply_plan(plan, resolved)
-    _, _, summaries, _, unbound_ops, b_states = _bind_replay(
+    applied = apply_plan_logical(plan, resolved)
+    _, _, _, _, summaries, _, unbound_ops, b_states = _bind_replay_logical(
         resolved, applied, seed.book, scenario, allow_unbound_formula=use_formula,
     )
     step = baseline if not plan.edits else _evaluate_origin_rewrite(
@@ -2999,7 +3881,7 @@ def finalize_plan(
                 _verify_region_summary_bindings(
                     resolved, applied, summaries, require_catalog=True, catalog_memo=scenario._catalog_memo,
                 )
-            dual_program, event_dag, _ = build_dual_inputs_from_scenario(
+            dual_program, event_dag, _ = build_dual_inputs_logical(
                 resolved,
                 applied=applied,
                 region_summaries=summaries,
@@ -3018,7 +3900,7 @@ def finalize_plan(
         else:
             dual_program, event_dag, dual_certificate = cached
     _check_budget(budget, deadline)
-    verification = verify_plan(
+    verification = verify_plan_logical(
         resolved, applied, step_eval=step, wall_ns=wall, scope="archetype",
         baseline_eval=baseline, baseline_work=seed.work, region_summaries=summaries,
         catalog_memo=scenario._catalog_memo,
@@ -3062,10 +3944,32 @@ def finalize_plan(
             _memo_put(scenario._finalized, fin_key, result)
     return result
 
+
+def finalize_plan(
+    scenario: ScenarioHandle,
+    plan: RewritePlan,
+    *,
+    budget: EvalBudget = _DEFAULT_BUDGET,
+    dual_certificate: DualBoundCertificate | None = None,
+    dual_program: ResourceChoiceProgram | None = None,
+    event_dag: EventDagSpec | None = None,
+    primitive_table: PrimitiveTable | Literal[False] | None = None,
+    rate_mode: str | None = None,
+    allow_unbound_formula: bool | None = None,
+) -> FullPlanEvaluation:
+    """# TEMP_B2_TO_B4_BRIDGE: delegate ``finalize_plan`` to single pure SSA core."""
+    return finalize_plan_logical(
+        scenario, plan, budget=budget, dual_certificate=dual_certificate,
+        dual_program=dual_program, event_dag=event_dag, primitive_table=primitive_table,
+        rate_mode=rate_mode, allow_unbound_formula=allow_unbound_formula,
+    )
+
+
 __all__ = (
     "ScenarioRequest", "EvalBudget", "StepArchetype", "ScenarioHandle", "BottleneckOp", "ScenarioDossier",
     "OpBindingState",
     "CandidateEvaluation", "BatchEvaluation", "FullPlanEvaluation", "OracleCache",
-    "intern_step_archetypes", "prepare_scenario", "evaluate_rewrites", "finalize_plan",
+    "intern_step_archetypes_logical", "intern_step_archetypes", "prepare_scenario",
+    "evaluate_rewrites_logical", "evaluate_rewrites", "finalize_plan_logical", "finalize_plan",
     "primitive_table_digest_token",
 )

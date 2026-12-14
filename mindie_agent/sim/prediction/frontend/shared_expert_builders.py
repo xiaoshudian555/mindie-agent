@@ -37,7 +37,6 @@ from mindie_agent.sim.ir.op_extended_contracts import (
     MatrixExecutionDeclaration,
     OperandExecutionDeclaration,
 )
-from mindie_agent.sim.ir.op_semantics import NormPointwiseSemantics
 from mindie_agent.sim.ir.physical_plan import is_shared_dequant_swiglu, shared_dequant_swiglu_work
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.values.typed import LoweringValue, rebind_op_precision, typed_value
@@ -294,10 +293,6 @@ def _rewrite(ops: tuple[OpSpec, ...], gate: OpSpec, revision: str) -> tuple[OpSp
         raise ModelingError("shared_quant_activation_geometry_mismatch")
     if not shared_swiglu_fused_width(revision, width):
         return ops
-    if (activation.semantics.present and isinstance(algebra := activation.semantics.value, NormPointwiseSemantics)
-            and (algebra.activation.kind == "clipped_swiglu" or algebra.activation.clamp_limit.value_or(0.0) > 0)
-            and (algebra.activation.alpha != 1.0 or algebra.activation.beta != 0.0)):
-        return ops
 
     def consumes_activation(op: OpSpec) -> bool:
         if op.deps == (activation.op_id,):
@@ -431,6 +426,28 @@ def _rewrite(ops: tuple[OpSpec, ...], gate: OpSpec, revision: str) -> tuple[OpSp
     return tuple(result)
 
 
+def _down_consumes_int8_activation(ops: tuple[OpSpec, ...], gate: OpSpec) -> bool:
+    """True when the shared-expert down projection consumes INT8 activations."""
+    act_ids = {
+        op.op_id for op in ops
+        if _roles(op) == ("shared_expert", "activation") and gate.op_id in op.deps
+    }
+    if not act_ids:
+        return False
+    quant_ids = {
+        op.op_id for op in ops
+        if op.family == "quantize" and any(dep in act_ids for dep in op.deps)
+    }
+    producers = act_ids | quant_ids
+    downs = [
+        op for op in ops
+        if _roles(op) == ("shared_expert", "down")
+        and op.family == "down_projection"
+        and any(dep in producers for dep in op.deps)
+    ]
+    return len(downs) == 1 and downs[0].quant.activation_format.value_or(DTypeCode("bf16")).value == "int8"
+
+
 def lower_shared_experts(ops: Iterable[OpSpec], revision: str = "", *, explicit: bool = True) -> tuple[OpSpec, ...]:
     """Apply the source-owned shared INT8 path to eligible SwiGLU regions."""
     current = tuple(ops)
@@ -452,6 +469,7 @@ def lower_shared_experts(ops: Iterable[OpSpec], revision: str = "", *, explicit:
         if not explicit and (
             gate.op_id not in activations or not gate.ports.activation_producer.present
             or gate.plan_required or gate.source_boundary or gate.execution.pointwise.bias.value_or(False)
+            or not _down_consumes_int8_activation(current, gate)
         ):
             continue
         if gate.quant.activation_format.value_or(DTypeCode(gate.quant.input_format.value_or("int8"))).value != "int8":

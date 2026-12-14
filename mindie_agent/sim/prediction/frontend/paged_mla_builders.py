@@ -17,9 +17,10 @@ from typing import TYPE_CHECKING, Protocol, TypedDict, TypeGuard
 
 import mindie_agent.sim.prediction.frontend.paged_mla_source_contract as paged_mla
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, MlaParams, PagedAttentionParams
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract, SequenceLengthPair
 from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
@@ -48,7 +49,9 @@ from mindie_agent.sim.prediction.operators.paged_mla.paged_mla_dispatch import (
     FIA_ABI,
     FLASH_ABI,
 )
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.tensors import TensorLayout
 
 if TYPE_CHECKING:
     from mindie_agent.sim.prediction.frontend.paged_mla_source_contract import (
@@ -56,6 +59,7 @@ if TYPE_CHECKING:
         _NativeMetadata,
         _WireValue,
     )
+    from mindie_agent.sim.prediction.lowering import BuilderCoordinates
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.invocation import Occurrence
     from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
@@ -133,6 +137,12 @@ if TYPE_CHECKING:
 
     class _PagedMlaBuilder(Protocol):
         @property
+        def prefix(self) -> str: ...
+
+        @property
+        def common(self) -> BuilderCoordinates: ...
+
+        @property
         def model(self) -> ModelSpec: ...
 
         @property
@@ -141,12 +151,26 @@ if TYPE_CHECKING:
         @property
         def ops(self) -> list[OpSpec]: ...
 
+        def add(self, op: OpSpec, /) -> str: ...
+
         def work(
             self, name: str, deps: Iterable[str | None], shape: tuple[int, ...], /, *,
             flops: float = ..., vector: float = ..., read: float = ..., write: float = ...,
             hbm_read: float | None = ..., family: str = ..., dtype: str = ...,
             ports: OpPortContract = ..., execution: OpExecutionContract = ...,
         ) -> str: ...
+
+
+def _logical_role(phase: str) -> LogicalRole:
+    match phase:
+        case "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify":
+            return phase
+        case "draft_prefill":
+            return "draft"
+        case "denoise_step":
+            return "denoise"
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
 
 
 IMPLEMENTATION = paged_mla.IMPLEMENTATION
@@ -725,11 +749,7 @@ def lower_attention(
     dep_list.append(store)
     if is_flash and metadata_producer:
         dep_list.append(metadata_producer)
-    deps = tuple(dep_list)
-    name = b.work('paged_mla_decode', deps, out_shape,
-                  flops=flops, vector=vector_ops, read=mte2_bytes,
-                  hbm_read=max(0.0, hbm_bytes - mte3_bytes), write=mte3_bytes,
-                  family='attention', dtype=operands['query_dtype'])
+    deps = tuple(dep for dep in dep_list if dep)
     abi = SymbolName(declaration["aclnn_symbol"])
     native_name = SymbolName(declaration["native_kind"])
     latent, rope = operands["latent_width"], operands["rope_width"]
@@ -789,9 +809,36 @@ def lower_attention(
         block_size=Slot.of(geometry["page_size"]), inputs=inputs, outputs=(output,),
         native_kinds=(native_name.value,),
     )
-    b.ops[-1] = replace(
-        b.ops[-1], recipe=implementation, source_boundary="kernel",
-        capture=Slot.of(replace(b.ops[-1].capture_replay, requires_mutable_task_update=Slot.of(True))),
+    q_dtype = parse_dtype_code(operands["query_dtype"])
+    phase_str = b.common["phase"]
+    ssa = LogicalGraphBuilder(
+        layer_idx=b.common["layer"], role=_logical_role(phase_str),
+        stage=b.common["stage"], requests=b.common["requests"],
+    )
+    q_val = ssa.input("q", (active, physical, latent + rope if is_flash else latent), q_dtype, producer=NodeId(query))
+    kv_val = ssa.input("k", (kv_length, 1, latent + rope), DTypeCode.BF16, producer=NodeId(kv_producer or store))
+    ssa_out_layout = replace(TensorLayout.contiguous(out_shape), storage_shape=padded_shape)
+    ssa.attention(
+        q_val, kv_val, kind="attention", v_head_dim=latent, output_dtype=Slot.of(DTypeCode.BF16),
+        kv_layout=op_enums.parse_tensor_layout(operands["cache_layout"]),
+        output_layout=Slot.of(ssa_out_layout), attention_contract=Slot.of(native_attention),
+        physical_query_rows=Slot.of(capacity), physical_heads=Slot.of(physical),
+        name=f"{b.prefix}.paged_mla_decode", recipe=implementation,
+    )
+    (bridged,) = ssa.emit_op_spec_bridge()
+    paged_op = replace(
+        bridged,
+        phase=phase_str,
+        deps=deps,
+        dtype=operands["query_dtype"],
+        layout="contiguous",
+        flops=flops,
+        vector_ops=vector_ops,
+        hbm_bytes=max(0.0, hbm_bytes - mte3_bytes) + mte3_bytes,
+        mte2_bytes=mte2_bytes,
+        mte3_bytes=mte3_bytes,
+        source_boundary="kernel",
+        capture=Slot.of(replace(bridged.capture_replay, requires_mutable_task_update=Slot.of(True))),
         ports=OpPortContract(tensor_inputs=inputs, tensor_outputs=(output,)),
         quant=OpQuantContract(query_dtype=Slot.of(DTypeCode.BF16), kv_cache_dtype=Slot.of(DTypeCode.BF16),
                               output_dtype=Slot.of(DTypeCode.BF16)),
@@ -806,6 +853,5 @@ def lower_attention(
                 native_call=Slot.of(call), execution_core=Slot.of("mix"),
             ),
         ),
-        padded_shape=padded_shape, launch_shape=padded_shape,
     )
-    return name
+    return b.add(paged_op)

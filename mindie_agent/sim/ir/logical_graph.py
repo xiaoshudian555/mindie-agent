@@ -27,15 +27,30 @@ from .bindings import (
     ValidatedDomainId,
     _cache_canonical_defaults,
     _require_dtype_code,
+    cached_canonical_sha256,
+    canonical_json_value,
     canonical_sha256,
 )
+from .cache_abi import KvPointwiseKind
 from .comm_group_algebra import CANONICAL_RANK_GRID_ORDER
 from .feature_plan import StepPhase
-from .leaf_linkage import SpeculativeMethod
+from .leaf_linkage import SpeculativeMethod, SpeculativeRole
 from .linear_sharding import EMPTY_LINEAR_SHARDING, LinearShardingPlan
+from .op_contracts import (
+    EMPTY_OP_PORT_CONTRACT,
+    EMPTY_OP_QUANT_CONTRACT,
+    EMPTY_OP_SHARDING_CONTRACT,
+    OpPortContract,
+    OpQuantContract,
+    OpShardingContract,
+    PhysicalCaptureDeclaration,
+)
 from .op_domain_contracts import EMPTY_LOGICAL_OP_ATTRIBUTES, LogicalOpAttributes
 from .op_enums import KernelFamily, PcpLanePolicy, QuantRole
+from .op_enums import StateObligationPlane as StateObligationPlane
+from .op_execution_contracts import EMPTY_OP_EXECUTION_CONTRACT, OpExecutionContract
 from .op_semantics import OpAlgebraicSemantics
+from .provenance import EMPTY_PROVENANCE, OpaqueProvenance
 from .total_values import EMPTY_SLOT, Slot
 
 _SHA256_HEX_LENGTH = 64
@@ -228,9 +243,7 @@ class SpeculativeContract:
 
 
 LogicalRole = StepPhase | Literal["draft", "verify"]
-StateObligationPlane: TypeAlias = Literal[
-    "kv_k", "kv_v", "kv_latent", "dsa_index", "local_window_kv", "ssm", "conv", "offload_tier",
-]
+SourceBoundaryKind: TypeAlias = Literal["", "kernel", "call"]
 LogicalNodeKey: TypeAlias = tuple[int, str]
 # State effect fields are owner, native layer, plane, resident bytes, write bytes, and versions.
 LogicalStateEffect: TypeAlias = tuple[LogicalNodeKey, int, StateObligationPlane, int, int, int, int]
@@ -334,6 +347,19 @@ class LogicalOpNode:
     is_component_exit: bool = False
     published_call_output_port: Slot[str] = EMPTY_SLOT
     logical_attrs: LogicalOpAttributes = EMPTY_LOGICAL_OP_ATTRIBUTES
+    ports: OpPortContract = EMPTY_OP_PORT_CONTRACT
+    quant: OpQuantContract = EMPTY_OP_QUANT_CONTRACT
+    sharding: OpShardingContract = EMPTY_OP_SHARDING_CONTRACT
+    execution: OpExecutionContract = EMPTY_OP_EXECUTION_CONTRACT
+    capture: Slot[PhysicalCaptureDeclaration] = EMPTY_SLOT
+    provenance: OpaqueProvenance = EMPTY_PROVENANCE
+    stage: int = 0
+    requests: tuple[str, ...] = ()
+    stream: str = ""
+    source_boundary: SourceBoundaryKind = ""
+    contraction_members: tuple[LogicalOpNode, ...] = ()
+    speculative_role: Slot[SpeculativeRole] = EMPTY_SLOT
+    kv_pointwise_kind: Slot[KvPointwiseKind] = EMPTY_SLOT
 
     @property
     def declares_component_exit(self) -> bool:
@@ -341,6 +367,40 @@ class LogicalOpNode:
 
     def publishes_call_output(self, port: str) -> bool:
         return self.published_call_output_port.present and self.published_call_output_port.value == port
+
+    def semantic_projection(self) -> JsonObject:
+        """Canonical causal fields for a logical node, omitting opaque provenance recursively."""
+        encode = canonical_json_value
+        return {
+            "control_deps": encode(self.control_deps),
+            "data_deps": encode(self.data_deps),
+            "layer_idx": encode(self.layer_idx),
+            "input_producers": encode(self.input_producers),
+            "native_layer_id": encode(self.native_layer_id),
+            "logical_inputs": encode(self.logical_inputs),
+            "logical_outputs": encode(self.logical_outputs),
+            "op_id": encode(self.op_id),
+            "quant_role": encode(self.quant_role),
+            "role": encode(self.role),
+            "semantic_kind": encode(self.semantic_kind),
+            "semantics": encode(self.semantics),
+            "source_bindings": encode(self.source_bindings),
+            "is_component_exit": encode(self.is_component_exit),
+            "published_call_output_port": encode(self.published_call_output_port),
+            "logical_attrs": encode(self.logical_attrs),
+            "ports": encode(self.ports),
+            "quant": encode(self.quant),
+            "sharding": encode(self.sharding),
+            "execution": encode(self.execution),
+            "capture": encode(self.capture),
+            "stage": encode(self.stage),
+            "requests": encode(self.requests),
+            "stream": encode(self.stream),
+            "source_boundary": encode(self.source_boundary),
+            "contraction_members": [member.semantic_projection() for member in self.contraction_members],
+            "speculative_role": encode(self.speculative_role),
+            "kv_pointwise_kind": encode(self.kv_pointwise_kind),
+        }
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -360,6 +420,19 @@ class LogicalOpNode:
             "is_component_exit": encode(self.is_component_exit),
             "published_call_output_port": encode(self.published_call_output_port),
             "logical_attrs": encode(self.logical_attrs),
+            "ports": encode(self.ports),
+            "quant": encode(self.quant),
+            "sharding": encode(self.sharding),
+            "execution": encode(self.execution),
+            "capture": encode(self.capture),
+            "provenance": encode(self.provenance),
+            "stage": encode(self.stage),
+            "requests": encode(self.requests),
+            "stream": encode(self.stream),
+            "source_boundary": encode(self.source_boundary),
+            "contraction_members": encode(self.contraction_members),
+            "speculative_role": encode(self.speculative_role),
+            "kv_pointwise_kind": encode(self.kv_pointwise_kind),
         }
 
     def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
@@ -367,7 +440,10 @@ class LogicalOpNode:
             wire(self.control_deps), wire(self.data_deps), wire(self.layer_idx), wire(self.input_producers), wire(self.native_layer_id),
             wire(self.logical_inputs), wire(self.logical_outputs), wire(self.op_id), wire(self.quant_role), wire(self.role),
             wire(self.semantic_kind), wire(self.semantics), wire(self.source_bindings), wire(self.is_component_exit),
-            wire(self.published_call_output_port), wire(self.logical_attrs),
+            wire(self.published_call_output_port), wire(self.logical_attrs), wire(self.ports), wire(self.quant),
+            wire(self.sharding), wire(self.execution), wire(self.capture), wire(self.provenance), wire(self.stage),
+            wire(self.requests), wire(self.stream), wire(self.source_boundary), wire(self.contraction_members),
+            wire(self.speculative_role), wire(self.kv_pointwise_kind),
         )
 
 
@@ -414,7 +490,7 @@ class LogicalModelGraph:
 
     @property
     def graph_payload_sha256(self) -> str:
-        return canonical_sha256(self)
+        return cached_canonical_sha256(self)
 
     @property
     def logical_graph_sha256(self) -> str:

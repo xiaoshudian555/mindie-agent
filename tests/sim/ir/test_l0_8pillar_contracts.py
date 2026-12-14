@@ -527,7 +527,6 @@ def test_leaf_program_derives_core_type_and_roofline_uses_stage_role():
         occ, ("probe",), "vector", gbsa_abi, (), (),
         VectorNormKernelSpec(variant="attention_metadata", rows=4, width=16),
         0, EMPTY_SLOT, 0, "eager", (), (),
-        declared_work=ResourceWorkTerms(hbm_read_bytes=128.0, hbm_write_bytes=128.0),
     )
     gbsa_program = VECTOR_DESCRIPTOR.kernel.build_program(gbsa_op, hw)
     assert gbsa_program.core_type == "AICPU"
@@ -665,9 +664,11 @@ def test_b3b2_plan_and_graph_dtype_fields_reject_raw_str_smuggling():
     with pytest.raises(ModelingError, match="fused_expert_compute_dtypes_requires_optional_dtype_code"):
         PhysicalKernelOp(
             (0, 0, 0, "moe"), ("moe",), "moe_dispatch", abi, (), (),
-            VectorNormKernelSpec(variant="elementwise_generic"), 0, EMPTY_SLOT, 0, "eager", (), (),
+            VectorNormKernelSpec(variant="pointwise_alu"), 0, EMPTY_SLOT, 0, "eager", (), (),
             fused_expert_compute_dtypes=("bf16", ""),
         )
+    with pytest.raises(ModelingError, match="invalid_vector_norm_variant"):
+        VectorNormKernelSpec(variant="elementwise_generic")  # type: ignore[arg-type]
     with pytest.raises(ModelingError, match="physical_port_binding_dtype_requires_dtype_code"):
         PhysicalPortBinding("x", "prod", "out", "bf16")
     with pytest.raises(ModelingError, match="structural_alias_witness_dtype_requires_dtype_code"):

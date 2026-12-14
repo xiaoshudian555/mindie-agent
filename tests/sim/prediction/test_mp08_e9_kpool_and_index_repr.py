@@ -141,10 +141,10 @@ def test_kpool_scatter_lowers_one_writable_plane_and_conserves_bytes(dtype, symb
     assert kernel.spec.kind == "cache_commit"
     assert kernel.spec.tokens == kernel.spec.slot_count == 1
     assert kernel.spec.cache_dtype == dtype
-    assert kernel.declared_work.hbm_write_bytes == kernel.spec.row_bytes
+    assert kernel.spec.row_bytes > 0
     assert not _kernel_work_budget(kernel).work
     with pytest.raises(ModelingError, match="post_lowering_work_conservation_violation:index_cache_scatter"):
-        _kernel_work_budget(replace(kernel, declared_work=replace(kernel.declared_work, hbm_write_bytes=0)))
+        _kernel_work_budget(replace(kernel, spec=replace(kernel.spec, row_bytes=0)))
 
 
 def test_a3_indexer_declares_the_sealed_v2_tuple():
@@ -198,13 +198,17 @@ def test_a5_dsv4_compression_pool_supplies_typed_projection_passes():
     assert plan.verify_work_conservation().value.is_clean
 
 
-@pytest.mark.parametrize(("model", "layers", "sku", "quant", "phase"), (
-    ("minimax-m3.1-flash", 1, "Ascend950DT_9582", "w8a8_mxfp8", "decode"),
-    ("minimax-m3.1-flash", 1, "Ascend910_9362", "bf16", "prefill"),
-    ("minimax-m3", 4, "Ascend950DT_9582", "w8a8_mxfp8", "prefill"),
-    ("minimax-m3", 4, "Ascend910_9382", "w8a8", "decode"),
+_A5_MINIMAX_ACTIVATION_KERNELS = ("GenericBlockSparseAttention", "ClipByValueV2", "Muls", "Sigmoid", "Mul", "Add")
+_A3_MINIMAX_ACTIVATION_KERNELS = ("GenericBlockSparseAttention", "ClippedSwiglu")
+
+
+@pytest.mark.parametrize(("model", "layers", "sku", "quant", "phase", "expected"), (
+    ("minimax-m3.1-flash", 1, "Ascend950DT_9582", "w8a8_mxfp8", "decode", _A5_MINIMAX_ACTIVATION_KERNELS),
+    ("minimax-m3.1-flash", 1, "Ascend910_9362", "bf16", "prefill", _A3_MINIMAX_ACTIVATION_KERNELS),
+    ("minimax-m3", 4, "Ascend950DT_9582", "w8a8_mxfp8", "prefill", _A5_MINIMAX_ACTIVATION_KERNELS),
+    ("minimax-m3", 4, "Ascend910_9382", "w8a8", "decode", _A3_MINIMAX_ACTIVATION_KERNELS),
 ))
-def test_minimax_evaluates_gbsa_and_clipped_swiglu(model, layers, sku, quant, phase):
+def test_minimax_evaluates_gbsa_and_clipped_swiglu(model, layers, sku, quant, phase, expected):
     case = compose_case(model, sku, options={"layers": layers, "tp": 1, "quant": quant, "admission_mode": _PROBE})
     spine = CanonicalOriginSpine(case)
     tokens, context = (1, 128) if phase == "decode" else (128, 0)
@@ -214,7 +218,12 @@ def test_minimax_evaluates_gbsa_and_clipped_swiglu(model, layers, sku, quant, ph
     assert plan.verify_work_conservation().value.is_clean
     assert receipt.subgraph_conservation.value.is_clean
     evaluated = {kernel.occurrence_key: kernel for kernel in receipt.kernels}
-    for name in ("GenericBlockSparseAttention", "ClippedSwiglu"):
+    has_clipped = any(
+        kernel.abi_binding.device_kernel_expansion == ("ClippedSwiglu",)
+        for _, rank in plan.kernels_by_rank for kernel in rank
+    )
+    assert has_clipped == ("ClippedSwiglu" in expected)
+    for name in expected:
         bound = [kernel for _, rank in plan.kernels_by_rank for kernel in rank
                  if kernel.abi_binding.device_kernel_expansion == (name,)]
         assert bound

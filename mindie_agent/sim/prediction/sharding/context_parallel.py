@@ -380,8 +380,5 @@ from mindie_agent.sim.schema.common import (
     dtype_bytes as dtype_bytes,
 )
 from mindie_agent.sim.schema.operators import (
-    OpSpec as OpSpec,
-)
-from mindie_agent.sim.schema.operators import (
     Work as Work,
 )

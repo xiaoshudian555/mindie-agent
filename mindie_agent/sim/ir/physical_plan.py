@@ -37,7 +37,7 @@ from mindie_agent.contracts.stage_e_admission import (
     SimulationAdmissionMode,
     StackReleasePin,
 )
-from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
+from mindie_agent.sim.ir.bindings import CanonicalBytesEncoder, CanonicalValueEncoder
 from mindie_agent.sim.ir.total_values import JsonObject
 
 from .affine_legalize import BitAffineLayout, check_authorized_bit_region
@@ -70,7 +70,7 @@ from .leaf_linkage import (
     StreamOverlapContract,
     TensorPortContract,
 )
-from .leaf_program import LeafExecutionProgram, MemoryFootprintDelta, ResourceWorkTerms
+from .leaf_program import LeafExecutionProgram, MemoryFootprintDelta
 from .leaf_specs import (
     KDA_COMMIT_PLAN_OPS_PER_REQUEST,
     ROTARY_APPLY_ABIS,
@@ -86,7 +86,6 @@ from .leaf_specs import (
     MoeDispatchKernelSpec,
     MoeRoutingKernelSpec,
     RecurrentKernelSpec,
-    RouterTopkMode,
     SpecializedVectorAbi,
     VectorNormKernelSpec,
     attention_matrix_work,
@@ -123,6 +122,7 @@ from .op_semantics import (
     VectorTermBinding,
 )
 from .subgraph_conservation import (
+    CUBE_WORK_KINDS,
     MATRIX_WORK_KINDS,
     PrecisionTransition,
     SemanticWorkCapacity,
@@ -160,8 +160,44 @@ _SCALE_FORMATS = MappingProxyType({"fp8_e8m0": "e8m0", "ue8m0": "e8m0", "mxfp8":
 _QUANT_OPS_PER_ELEMENT = 4
 _SILU_OPS_PER_ELEMENT = 5
 _SWIGLU_OPS_PER_ELEMENT = 5
+_SWIGLU_BUDGET_PASSES = 9
 _CLAMPED_SWIGLU_OPS_PER_ELEMENT = 8
+_HC_INV_RMS_PASSES = 3
+_HC_AFFINE_PASSES = 5
+_SOFTPLUS_ALU_OPS = 5
+_SOFTPLUS_SFU_OPS = 2
+_L2NORM_ALU_OPS = 5
+_KV_ROUND_OPS = 3
+_KV_CLAMP_OPS = 2
+_QSA_FIA_MASK_PREP_OPS = 4
+_QSA_FIA_MASK_SCATTER_OPS = 2
+_MULS_ADD_OPS = 2
+_SHARDED_PREPARE_OPS = 2
+_SHARDED_PACK_OPS = 2
+_SHARDED_PACK_ELEM_OPS = 4
+_SHARDED_RADIX_ID_BITS = 20
+_SHARDED_RADIX_DIGIT_BITS = 13
+_SHARDED_SCORE_BITS_BF16 = 16
+_SHARDED_SCORE_BITS_FP32 = 32
+_SHARDED_RADIX_GATHER_OPS = 4
+_PCP_RESTORE_OPS = 2
+_ENGRAM_REQ_SEARCH_OPS = 5
+_PLE_LOOKUP_OPS = 2
+_PLE_GATE_SPEC_OPS = 3
+_ENGRAM_GATE_ELEMENT_OPS = 10
+_ENGRAM_GATE_ROW_SCALAR_OPS = 16
+_ENGRAM_DEFAULT_MAX_NGRAM = 4
+_ENGRAM_ROLLING_HASH_OPS = 7
+_ENGRAM_MOD_OFFSET_OPS = 2
 _REJECTION_VOCAB_TILE = 8192
+_DCP_PACK_LSE_OPS = 4
+_QK_LOCAL_STATS_SQUARE_SUM_OPS = 2
+_ROUTE_NORMALIZE_PASSES = 3
+_CFG_GUIDANCE_OPS_PER_EXTRA_BRANCH = 3
+_GDN_PREPARE_ABIS = frozenset({"fused_gdn_prepare_kernel", "fused_qkvzba_split_reshape_cat_kernel"})
+_PURE_MOVE_VECTOR_VARIANTS = frozenset({"tensor_move", "rope_precompute", "constant_pad_nd"})
+_PURE_MOVE_VECTOR_ABIS = frozenset({"constant_pad_nd", cann_symbols.Cat, "Cat"})
+_GATED_ACTIVATION_FAMILIES = frozenset({"swigluoai", "swiglustep", "situ", "situglu"})
 
 ReplayOpKey = tuple[int, str]
 
@@ -489,6 +525,13 @@ class PhysicalTensorLayout:
             "affine_version": encode(self.affine_version),
         }
 
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (
+            wire(self.dtype), wire(self.logical_shape), wire(self.name), wire(self.payload_bytes),
+            wire(self.physical_bytes), wire(self.physical_shape), wire(self.scale_bytes),
+            wire(self.storage_format), wire(self.affine_view), wire(self.affine_version),
+        )
+
 
 _E8M0_DTYPES = frozenset({"fp8_e8m0", "e8m0", "ue8m0"})
 _FOUR_BIT_PAYLOAD_DTYPES = frozenset({"fp4", "fp4_e2m1", "int4", "mxfp4", "mxfp4_e2m1", "mx_fp4"})
@@ -709,7 +752,6 @@ class PhysicalKernelOp:
     input_ports: tuple[TensorPortContract, ...] = ()
     output_ports: tuple[TensorPortContract, ...] = ()
     stream_overlap: Slot[StreamOverlapContract] = field(default_factory=Slot.empty)
-    declared_work: ResourceWorkTerms = field(default_factory=ResourceWorkTerms)
     feature_lineage_ids: tuple[str, ...] = ()
     capture_eligibility: Slot[CaptureEligibility] = field(default_factory=Slot.empty)
     semantics: Slot[OpAlgebraicSemantics] = EMPTY_SLOT
@@ -744,10 +786,10 @@ class PhysicalKernelOp:
         return replica, stage, die, source_id
 
     def validate_subgraph_declarations(self, *, required_aic: int = 0, required_aiv: int = 0) -> None:
-        aic, aiv = self.declared_work.total_aic_flops, self.declared_work.total_aiv_ops
-        if (required_aic or matrix_geometry_flops(self.spec)) and (not isfinite(aic) or aic <= 0):
+        aic, aiv = kernel_work_totals(self)
+        if (required_aic or matrix_geometry_flops(self.spec)) and aic <= 0:
             raise ModelingError(f"subgraph_conservation_violation:zero_declared_aic_flops:{self.occurrence_key}")
-        if required_aiv and (not isfinite(aiv) or aiv <= 0):
+        if required_aiv and aiv <= 0:
             raise ModelingError(f"subgraph_conservation_violation:zero_declared_aiv_ops:{self.occurrence_key}")
         for port in (*self.input_ports, *self.output_ports):
             demand = tensor_port_scale_demand(port)
@@ -768,7 +810,6 @@ class PhysicalKernelOp:
             "capture_mode": encode(self.capture_mode),
             "control_deps": encode(self.control_deps),
             "data_deps": encode(self.data_deps),
-            "declared_work": encode(self.declared_work),
             "family": encode(self.family),
             "feature_lineage_ids": encode(self.feature_lineage_ids),
             "output_address_runs": encode(self.output_address_runs),
@@ -792,6 +833,21 @@ class PhysicalKernelOp:
             "fused_expert_compute_dtypes": encode(self.fused_expert_compute_dtypes),
             "matrix_epilogue_ops_per_element": encode(self.matrix_epilogue_ops_per_element),
         }
+
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (
+            wire(self.abi_binding), wire(self.capture_eligibility), wire(self.capture_mode),
+            wire(self.control_deps), wire(self.data_deps), wire(self.family),
+            wire(self.feature_lineage_ids), wire(self.output_address_runs),
+            wire(tuple(member.kernel_sha256 for member in self.region_members)),
+            wire(self.floating_transpose_precision), wire(self.hccl_group),
+            wire(self.input_ports), wire(self.inputs), wire(self.occurrence_key),
+            wire(self.output_ports), wire(self.outputs), wire(self.source_logical_ids),
+            wire(self.spec), wire(self.stream_id), wire(self.stream_overlap),
+            wire(self.workspace_bytes), wire(self.semantics), wire(self.logical_attrs),
+            wire(self.implicit_weight_scale_bytes), wire(self.fused_expert_geometry),
+            wire(self.fused_expert_compute_dtypes), wire(self.matrix_epilogue_ops_per_element),
+        )
 
 
 def _work_dtype(dtype: str | DTypeCode) -> DTypeCode:
@@ -920,8 +976,7 @@ def _moe_routing_budget(kernel: PhysicalKernelOp, spec: MoeRoutingKernelSpec, bu
 def _rotary_budget(kernel: PhysicalKernelOp, spec: VectorNormKernelSpec, budget: _KernelWorkBudget) -> None:
     params = spec.rotary.value
     dtype = spec.input_dtype
-    recipe = kernel.logical_attrs.source_recipe.value_or("")
-    if recipe in {"split_qkv_rmsnorm_mrope_fused", "split_qkv_rmsnorm_rope_fused"}:
+    if params.split_qkv_fused:
         query = next((port for port in kernel.output_ports if port.port_name in {"query", "out_q"}), None)
         key = next((port for port in kernel.output_ports if port.port_name in {"key", "out_k"}), None)
         if query is None or key is None:
@@ -966,9 +1021,7 @@ def _vector_budget(kernel: PhysicalKernelOp, spec: VectorNormKernelSpec, budget:
                 or len(kernel.inputs) != 1 or len(kernel.outputs) != 1
                 or kernel.inputs[0].affine_view != Slot.of(source) or kernel.outputs[0].affine_view != Slot.of(target)
                 or kernel.inputs[0].affine_version != Slot.of(transfer.source_version)
-                or kernel.outputs[0].affine_version != Slot.of(transfer.destination_version)
-                or kernel.declared_work.hbm_read_bytes != source.payload_bytes
-                or kernel.declared_work.hbm_write_bytes != target.payload_bytes):
+                or kernel.outputs[0].affine_version != Slot.of(transfer.destination_version)):
             raise ModelingError(f"post_lowering_work_conservation_violation:affine_transfer:{kernel.occurrence_key}")
         if spec.vector_terms.present:
             _vector_ssa_budget(spec.vector_terms.value, budget)
@@ -981,13 +1034,23 @@ def _vector_budget(kernel: PhysicalKernelOp, spec: VectorNormKernelSpec, budget:
         return
     dtype, rows, width, variant = spec.input_dtype, spec.rows, spec.width, spec.variant
     elements = rows * width
-    recipe = kernel.logical_attrs.source_recipe.value_or("")
     binding = kernel.abi_binding
     operator = (binding.aclnn_symbol or binding.abi_id or binding.implementation_id).removeprefix(CANN_ENTRY_PREFIX)
     if variant == "attention_metadata":
         return
     if spec.compression_pool.present:
         budget.vector(dtype, alu=spec.compression_pool.value.arithmetic())
+        if binding.aclnn_symbol == cann_symbols.Compressor:
+            norm_port = next(
+                (port for port in kernel.output_ports if port.port_name == "norm" and len(port.logical_shape) > 1),
+                None,
+            )
+            if norm_port is not None and (norm_rows := prod(norm_port.logical_shape[:-1])) > 0:
+                alu, reduction, sfu = rms_work(
+                    norm_rows, norm_port.logical_shape[-1], weighted=spec.has_norm_weight,
+                    bias=spec.has_bias, weight_offset=spec.has_norm_weight_offset,
+                )
+                budget.vector(dtype, alu=alu, reduce=reduction, sfu=sfu)
     elif spec.candidate_merge.present:
         budget.vector(dtype, sort=round(spec.candidate_merge.value.work()[2]))
     elif variant == "topk_sort" and spec.reduction_extent:
@@ -999,7 +1062,7 @@ def _vector_budget(kernel: PhysicalKernelOp, spec: VectorNormKernelSpec, budget:
     elif spec.kda_gate_width:
         alu, sfu = kda_gate_work(rows, width, spec.kda_gate_width)
         budget.vector(dtype, alu=alu, sfu=sfu)
-    elif recipe == "kda_prepare_commit_plan":
+    elif variant == "kda_commit_plan":
         budget.vector(dtype, alu=elements * KDA_COMMIT_PLAN_OPS_PER_REQUEST)
     elif variant == "gdn_gating":
         alu, sfu, casts = gdn_gate_work(
@@ -1012,20 +1075,13 @@ def _vector_budget(kernel: PhysicalKernelOp, spec: VectorNormKernelSpec, budget:
     elif spec.pad_geometry.present:
         input_rows, output_rows = spec.pad_geometry.value
         budget.vector(dtype, alu=sequence_right_pad_work(input_rows, output_rows, width))
-    elif recipe == "sequence_parallel_aligned_clone":
-        return
-    elif recipe == "router_group_score_top2" and kernel.input_ports:
+    elif spec.router_topk_mode.present and kernel.input_ports:
+        mode = spec.router_topk_mode.value
         input_shape = kernel.input_ports[0].logical_shape
-        budget.vector(dtype, sort=router_topk_work(rows, prod(input_shape[1:]), width, "group_score"))
-    elif recipe in {"router_group_topk", "router_expert_topk"} and kernel.input_ports:
-        mode: RouterTopkMode = "group_topk" if recipe == "router_group_topk" else "expert_topk"
-        budget.vector(dtype, sort=router_topk_work(rows, kernel.input_ports[0].logical_shape[-1], width, mode))
-    elif recipe == "select_expert_logits" and kernel.input_ports:
-        budget.vector(dtype, sort=router_topk_work(rows, kernel.input_ports[0].logical_shape[-1], width, "expert_topk"))
+        experts = prod(input_shape[1:]) if mode == "group_score" else input_shape[-1]
+        budget.vector(dtype, sort=router_topk_work(rows, experts, width, mode))
     elif spec.dcp_lse_merge.present:
         budget.vector(dtype, reduce=spec.dcp_lse_merge.value.arithmetic(rows, width))
-    elif recipe in {"candidate_sort_cast", "compress_input_cast"}:
-        budget.vector(dtype, alu=elements)
     elif variant == "reduce_sum":
         budget.vector(dtype, reduce=reduction_sum_work(elements, spec.reduction_extent))
     elif variant in {"rmsnorm", SpecializedVectorAbi.UNIT_OFFSET_RMS, "layernorm", "add_rmsnorm", "add_rmsnorm_quant"}:
@@ -1040,17 +1096,17 @@ def _vector_budget(kernel: PhysicalKernelOp, spec: VectorNormKernelSpec, budget:
             quant_alu, quant_reduce = group_quant_work(active_rows, width, spec.quant_group_size)
             alu, reduction = alu + quant_alu, reduction + quant_reduce
         budget.vector(dtype, alu=alu, reduce=reduction, sfu=sfu)
-    elif variant == "swiglu_quant" or operator == "SwiGluQuant" or recipe == "swiglu_quantize":
+    elif variant == "swiglu_quant" or spec.fused_swiglu_quant or operator == "SwiGluQuant":
         payload = max((prod(port.logical_shape) for port in kernel.output_ports), default=0)
         budget.vector(dtype, alu=max(elements // 2, payload) * (9 + _QUANT_OPS_PER_ELEMENT) + 8 * rows)
     elif spec.rotary.present:
         _rotary_budget(kernel, spec, budget)
     elif kernel.semantics.present and isinstance(semantics := kernel.semantics.value, NormPointwiseSemantics) and (
         semantics.activation.kind == "clipped_swiglu"
-        and (recipe == "clipped_swiglu_sigmoid" or operator == "ClippedSwiglu")
+        and (spec.clipped_swiglu_stage == Slot.of("gate_sigmoid") or operator == "ClippedSwiglu")
     ):
         activation = semantics.activation
-        if recipe == "clipped_swiglu_sigmoid":
+        if spec.clipped_swiglu_stage == Slot.of("gate_sigmoid"):
             budget.vector(dtype, alu=elements * (1 + (activation.alpha != 1.0)), sfu=elements)
         else:
             budget.vector(dtype, alu=elements * clipped_swiglu_passes(activation.alpha, activation.beta))
@@ -1065,34 +1121,133 @@ def _vector_budget(kernel: PhysicalKernelOp, spec: VectorNormKernelSpec, budget:
             + weighted_scale_ops_per_element * norm_elements
             + inverse_rms_ops_per_statistic * prod(statistics.logical_shape)
         ))
+    elif spec.triton_program.present:
+        program = spec.triton_program.value
+        full_programs = program.grid_programs - int(program.tail_work.present)
+        tail = program.tail_work.value if program.tail_work.present else None
+        alu = full_programs * (program.work.vector_ops + program.work.epilogue_ops) + (
+            (tail.vector_ops + tail.epilogue_ops) if tail is not None else 0
+        )
+        reduce_ops = full_programs * program.work.reduction_ops + (tail.reduction_ops if tail is not None else 0)
+        sfu_ops = full_programs * program.work.sfu_ops + (tail.sfu_ops if tail is not None else 0)
+        if alu == 0 and reduce_ops == 0 and sfu_ops == 0:
+            if program.implementation_id in _GDN_PREPARE_ABIS:
+                alu = elements
+            elif program.implementation_id == "_pack_t1_peer":
+                alu = rows * _DCP_PACK_LSE_OPS
+        budget.vector(dtype, alu=alu, reduce=reduce_ops, sfu=sfu_ops)
+    elif spec.kv_pointwise_kind.present:
+        kv_kind = spec.kv_pointwise_kind.value
+        kv_ops = _KV_ROUND_OPS if kv_kind == "round" else _KV_CLAMP_OPS if kv_kind == "clamp" else 1
+        budget.vector(dtype, alu=elements * kv_ops)
     else:
-        elements = max(elements, sum(prod(port.logical_shape) for port in kernel.output_ports))
-        passes_by_recipe = {
-            "swiglu": 9, "swiglu_clamped": 9, "linear_output_norm_gate": 9, "hc_inverse_rms": 3,
-        }
-        if operator == "DynamicBlockQuantV2" or kernel.family in {"swiglu", "swiglu_clamped"}:
-            operations = 9 * elements
-        elif recipe in passes_by_recipe:
-            operations = passes_by_recipe[recipe] * elements
-        else:
-            operations = round(kernel.declared_work.total_aiv_ops)
-        cast_dtype = spec.output_dtype if recipe == "hc_values_fp32" else dtype
-        budget.vector(cast_dtype, alu=operations)
-        if recipe == "catalog_engram_gate_apply":
-            budget.vector(dtype, alu=5 * elements + 16 * rows)
-        if kernel.family in {"softmax", "attention_merge", "dcp_logsumexp_attention_update"}:
-            budget.vector(dtype, reduce=5 * elements)
-        if kernel.family in {"sigmoid", "gelu", "gelu_tanh", "exp", "tanh"}:
-            budget.vector(dtype, sfu=5 * elements)
-        if variant == "rejection_sampler":
-            vocab = kernel.logical_attrs.vocab_size.value_or(width)
-            tiles = ceil(vocab / _REJECTION_VOCAB_TILE)
-            kind: SemanticWorkKind = "vector_alu" if kernel.family == "acceptance" else "sort_topk"
-            budget.add(kind, dtype, rows * tiles * 10)
-        elif variant == "topk_sort":
-            budget.vector(dtype, sort=elements * max(1, width.bit_length()))
+        _vector_typed_variant_budget(kernel, spec, budget, operator=operator)
     if variant in {"quantize", "dequantize", "cast", "swiglu_quant", "add_rmsnorm_quant"}:
         budget.transition(dtype, spec.output_dtype)
+
+
+def _vector_typed_variant_budget(
+    kernel: PhysicalKernelOp, spec: VectorNormKernelSpec, budget: _KernelWorkBudget, *,
+    operator: str,
+) -> None:
+    dtype, rows, width, variant = spec.input_dtype, spec.rows, spec.width, spec.variant
+    elements = max(rows * width, sum(prod(port.logical_shape) for port in kernel.output_ports))
+    cast_dtype = spec.output_dtype if spec.cast_arithmetic_in_output_dtype else dtype
+    abi_id = kernel.abi_binding.abi_id
+    if abi_id == "_split_qkv_and_compute_local_qk_var_kernel":
+        qk_elements = sum(
+            prod(port.logical_shape) for port in kernel.output_ports if port.port_name in {"query", "key"}
+        )
+        stat_port = next((port for port in kernel.output_ports if port.port_name == "output"), None)
+        stat_elements = prod(stat_port.logical_shape) if stat_port is not None else rows * width
+        stat_dtype = stat_port.dtype if stat_port is not None else spec.output_dtype
+        budget.vector(stat_dtype, alu=_QK_LOCAL_STATS_SQUARE_SUM_OPS * qk_elements + stat_elements)
+        return
+    if operator == "Softplus":
+        budget.vector(dtype, alu=_SOFTPLUS_ALU_OPS * elements, sfu=_SOFTPLUS_SFU_OPS * elements)
+    elif operator in {"l2norm_fwd_kernel2_loop", "L2Normalize"}:
+        budget.vector(dtype, alu=_L2NORM_ALU_OPS * elements, reduce=max(0, elements - rows), sfu=rows)
+    elif operator == "GeGlu":
+        geglu_alu, geglu_sfu = gelu_work(elements, "gelu_tanh")
+        budget.vector(dtype, alu=geglu_alu + elements, sfu=geglu_sfu)
+    elif variant == "silu_mul" or operator == "Silu":
+        budget.vector(dtype, alu=_SILU_OPS_PER_ELEMENT * elements, sfu=elements)
+    elif operator == "muls_add_kernel":
+        budget.vector(dtype, alu=_MULS_ADD_OPS * elements)
+    elif variant == "engram_gate_apply":
+        budget.vector(dtype, alu=_ENGRAM_GATE_ELEMENT_OPS * elements + _ENGRAM_GATE_ROW_SCALAR_OPS * rows)
+    else:
+        if operator == "DynamicBlockQuantV2" or variant in {"swiglu", "gated_rmsnorm"} or kernel.family in {"swiglu", "swiglu_clamped"}:
+            operations = _SWIGLU_BUDGET_PASSES * elements
+        elif variant == "hc_inv_rms":
+            operations = _HC_INV_RMS_PASSES * elements
+        elif variant == "hc_affine":
+            operations = _HC_AFFINE_PASSES * elements
+        elif variant == "qsa_mask_prep":
+            operations = _QSA_FIA_MASK_PREP_OPS * elements
+        elif variant == "qsa_mask_scatter":
+            operations = _QSA_FIA_MASK_SCATTER_OPS * elements
+        elif variant == "engram_request_index":
+            operations = _ENGRAM_REQ_SEARCH_OPS * elements
+        elif variant == "ple_ngram_ids":
+            operations = _PLE_LOOKUP_OPS * elements
+        elif variant == "ple_gate":
+            operations = _PLE_GATE_SPEC_OPS * elements
+        elif variant == "route_normalize":
+            operations = _ROUTE_NORMALIZE_PASSES * elements
+        elif operator == "_prepare_local_sort_inputs":
+            operations = _SHARDED_PREPARE_OPS * elements
+        elif operator == "_pack_candidates":
+            operations = _SHARDED_PACK_OPS * elements
+        elif operator == "_pack_sorted_candidates":
+            score_port = next((port for port in kernel.input_ports if port.dtype != DTypeCode.INT32), None)
+            score_bits = _SHARDED_SCORE_BITS_FP32 if (
+                score_port is not None and score_port.dtype == DTypeCode.FP32
+            ) else _SHARDED_SCORE_BITS_BF16
+            radix_passes = ceil((_SHARDED_RADIX_ID_BITS + score_bits) / _SHARDED_RADIX_DIGIT_BITS)
+            log_k = max(1, (width - 1).bit_length()) if width > 1 else 1
+            per_pass_ops = (log_k * (log_k + 1)) // 2 + _SHARDED_RADIX_GATHER_OPS
+            operations = rows * width * (radix_passes * per_pass_ops + _SHARDED_PACK_ELEM_OPS)
+        elif kernel.logical_attrs.abi.present and kernel.logical_attrs.abi.value.pcp_restore_idx.value_or(False):
+            operations = _PCP_RESTORE_OPS * elements
+        elif variant == "engram_query":
+            lookback = next((port for port in kernel.input_ports if port.port_name == "lookback"), None)
+            max_ngram = (lookback.logical_shape[-1] + 1) if (
+                lookback is not None and lookback.logical_shape
+            ) else _ENGRAM_DEFAULT_MAX_NGRAM
+            operations = rows * (max_ngram * _ENGRAM_ROLLING_HASH_OPS + width * _ENGRAM_MOD_OFFSET_OPS)
+        elif variant == "quantize":
+            operations = _QUANT_OPS_PER_ELEMENT * elements
+        elif variant in {"dequantize", "cast", "tensor_fill", "tensor_copy_alu", "gdn_projection_split"} or abi_id in _GDN_PREPARE_ABIS:
+            operations = elements
+        elif (operator == "Adds" and len(kernel.input_ports) == 1 and len(kernel.output_ports) == 1
+              and (in_shape := kernel.input_ports[0].logical_shape)
+              and (out_shape := kernel.output_ports[0].logical_shape)
+              and in_shape[1:] == out_shape[1:] and out_shape[0] > 0
+              and in_shape[0] > out_shape[0] and in_shape[0] % out_shape[0] == 0):
+            operations = _CFG_GUIDANCE_OPS_PER_EXTRA_BRANCH * (in_shape[0] // out_shape[0] - 1) * prod(out_shape)
+        elif variant in _PURE_MOVE_VECTOR_VARIANTS or operator in _PURE_MOVE_VECTOR_ABIS or (
+            kernel.family in {"engram_rh2d", "tensor_copy"}
+        ):
+            operations = 0
+        elif variant in {"indexed_gather", "gather_d"}:
+            operations = rows if spec.embedding_role in {Slot.of("vocab"), Slot.of("markov")} else elements
+        elif variant == "pointwise_activation" and kernel.family in _GATED_ACTIVATION_FAMILIES:
+            operations = _SWIGLU_BUDGET_PASSES * elements
+        else:
+            operations = elements
+        budget.vector(cast_dtype, alu=operations)
+    if variant == "softmax" or kernel.family in {"softmax", "attention_merge", "dcp_logsumexp_attention_update"}:
+        budget.vector(dtype, reduce=5 * elements)
+    if kernel.family in {"sigmoid", "gelu", "gelu_tanh", "exp", "tanh"}:
+        budget.vector(dtype, sfu=5 * elements)
+    if variant == "rejection_sampler":
+        vocab = kernel.logical_attrs.vocab_size.value_or(width)
+        tiles = ceil(vocab / _REJECTION_VOCAB_TILE)
+        kind: SemanticWorkKind = "vector_alu" if kernel.family == "acceptance" else "sort_topk"
+        budget.add(kind, dtype, rows * tiles * 10)
+    elif variant == "topk_sort":
+        budget.vector(dtype, sort=elements * max(1, width.bit_length()))
 
 
 def _vector_ssa_budget(program: VectorSemantics, budget: _KernelWorkBudget) -> None:
@@ -1124,7 +1279,6 @@ def vector_semantic_work(terms: tuple[VectorTermBinding, ...]) -> dict[tuple[Sem
 
 
 def _recurrent_budget(kernel: PhysicalKernelOp, spec: RecurrentKernelSpec, budget: _KernelWorkBudget) -> None:
-    recipe = kernel.logical_attrs.source_recipe.value_or("")
     if spec.variant == "recover_ssm_commit" and spec.recover_ssm.present:
         budget.vector(spec.dtype, alu=spec.recover_commit_work())
         return
@@ -1133,7 +1287,7 @@ def _recurrent_budget(kernel: PhysicalKernelOp, spec: RecurrentKernelSpec, budge
         budget.add("matrix_mac", spec.dtype, flops)
         budget.vector(spec.dtype, alu=vector_ops)
         return
-    if spec.gdn.present and recipe.startswith("chunk_products"):
+    if spec.gdn.present and spec.gdn.value.stage == "chunk_products":
         flops, vector_ops = spec.gdn_chunk_products_work()
         budget.add("matrix_mac", spec.dtype, flops)
         budget.vector(spec.dtype, alu=vector_ops)
@@ -1141,10 +1295,13 @@ def _recurrent_budget(kernel: PhysicalKernelOp, spec: RecurrentKernelSpec, budge
     if spec.kda.present and kernel.abi_binding.implementation_id == "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra":
         budget.vector(spec.dtype, alu=spec.kda_chunk_products_work() + spec.fused_qk_l2norm_ops)
         return
-    if spec.gdn.present and recipe == "gdn_state_arch35_chunk32":
+    if spec.gdn.present and spec.gdn.value.stage == "chunk32_state":
         flops, vector_ops = spec.gdn_chunk32_state_work()
         budget.add("matrix_mac", "bf16", flops)
         budget.vector("fp32", alu=vector_ops)
+        return
+    if spec.gdn.present and spec.variant == "gdn_decode":
+        budget.vector(spec.dtype, alu=spec.gdn_decode_work())
         return
     tokens = sum(spec.lengths)
     if spec.gdn.present or spec.kda.present:
@@ -1203,7 +1360,6 @@ def hc_combine_arithmetic(rows: int, hidden: int, streams: int, has_injection: b
 def _hyper_connection_budget(kernel: PhysicalKernelOp, spec: HyperConnKernelSpec, budget: _KernelWorkBudget) -> None:
     rows, hidden, dtype = spec.tokens, spec.hidden_size, spec.dtype
     implementation = kernel.abi_binding.implementation_id
-    recipe = kernel.logical_attrs.source_recipe.value_or("")
     if spec.text_gated.present:
         matrix, (alu, reduce, sfu), down, mixed, _ = text_gated_arithmetic(spec)
         budget.add("matrix_mac", dtype, matrix)
@@ -1223,11 +1379,11 @@ def _hyper_connection_budget(kernel: PhysicalKernelOp, spec: HyperConnKernelSpec
             if kernel.inputs and hidden:
                 streams = kernel.inputs[0].logical_shape[-1] // hidden
                 budget.vector(dtype, alu=hyper_connection_gate_mix_work(rows, hidden, streams))
-        elif recipe == "hc_final_collapse_sigmoid":
+        elif params.collapse_mode == "final_sigmoid":
             budget.vector(dtype, alu=_HC_COLLAPSE_SIGMOID_OPS * rows * hidden)
-        elif recipe == "hc_final_collapse_mix" and not any(port.port_name == "injection" for port in kernel.input_ports):
+        elif params.collapse_mode == "final_mix" and not any(port.port_name == "injection" for port in kernel.input_ports):
             budget.vector(dtype, alu=2 * rows * hidden * streams)
-        elif implementation in {HC_COMBINE, HC_COMBINE_FINAL, HC_COMBINE_NORM} and recipe != "hc_pre_mix":
+        elif implementation in {HC_COMBINE, HC_COMBINE_FINAL, HC_COMBINE_NORM} and spec.variant != "mhc_pre_mix":
             has_injection = any(port.port_name == "injection" for port in kernel.input_ports)
             budget.vector(dtype, alu=hc_combine_arithmetic(rows, hidden, streams, has_injection))
             if implementation == HC_COMBINE_NORM:
@@ -1276,12 +1432,11 @@ def _kernel_work_budget(kernel: PhysicalKernelOp) -> _KernelWorkBudget:
             budget.transitions.update(local.transitions)
         return budget
     if spec.kind == "matrix":
-        if (spec.variant == "dequant_swiglu_quant" and spec.k == 0
-                and kernel.abi_binding.aclnn_symbol == cann_symbols.DequantSwigluQuant):
-            alu, reduction, sfu = shared_dequant_swiglu_work(spec.m, spec.n // 2)
+        if spec.variant == "dequant_swiglu_quant" and spec.k == 0 and kernel.abi_binding.aclnn_symbol == cann_symbols.DequantSwigluQuant:
+            alu, reduction, sfu = shared_dequant_swiglu_work(spec.m, spec.n if (grouped := bool(spec.grouped.present and spec.grouped.value.group_rows)) else spec.n // 2)
             budget.vector("fp32", alu=alu, reduce=reduction, sfu=sfu)
-            budget.transition(spec.dtype_a, "fp32")
-            budget.transition("fp32", spec.output_dtype)
+            for src_dt, dst_dt in ((spec.dtype_a, "fp32"), ("fp32", spec.output_dtype), *((spec.dtype_a, spec.output_dtype),) * int(grouped)):
+                budget.transition(src_dt, dst_dt)
             return budget
         budget.add("matrix_mac", spec.compute_dtype, _gemm_geometry_flops(spec))
         elements = spec.m * spec.n
@@ -1332,10 +1487,7 @@ def _kernel_work_budget(kernel: PhysicalKernelOp) -> _KernelWorkBudget:
             budget.add("attention_qk", spec.head_weight_dtype, cube)
             budget.vector(spec.query_dtype, sort=round(vector))
             return budget
-        binding = kernel.abi_binding
-        operator = (binding.aclnn_symbol or binding.abi_id or binding.implementation_id).removeprefix(CANN_ENTRY_PREFIX)
-        recipe = kernel.logical_attrs.source_recipe.value_or("")
-        sort_dtype = spec.output_dtype if operator == "LightningIndexer" and recipe != "index_scores" else spec.query_dtype
+        sort_dtype = spec.sort_dtype.value_or(spec.query_dtype)
         if spec.selection_scan_rows.present:
             budget.vector(sort_dtype, sort=index_score_selection_work(
                 spec.scanned_rows, spec.index_heads, spec.selection_scan_rows.value,
@@ -1354,12 +1506,10 @@ def _kernel_work_budget(kernel: PhysicalKernelOp) -> _KernelWorkBudget:
                 and kernel.logical_attrs.kv_plane_count == Slot.of(1)):
             roles = {port.port_name: port for port in kernel.input_ports}
             slots = roles.get("slot_mapping")
-            payload_bytes = spec.tokens * spec.row_bytes
-            if (not spec.tokens or spec.source_dtype != spec.cache_dtype or spec.slot_count != spec.tokens
+            if (not spec.tokens or not spec.row_bytes or spec.source_dtype != spec.cache_dtype
+                    or spec.slot_count != spec.tokens
                     or slots is None or slots.logical_shape != (spec.tokens,)
-                    or slots.dtype not in {"int32", "int64"}
-                    or kernel.declared_work.hbm_read_bytes != payload_bytes + slots.payload_bytes
-                    or kernel.declared_work.hbm_write_bytes != payload_bytes):
+                    or slots.dtype not in {"int32", "int64"}):
                 raise ModelingError(f"post_lowering_work_conservation_violation:index_cache_scatter:{kernel.occurrence_key}")
             return budget
         if spec.variant == "index_cache_writer" and spec.index_payload_width:
@@ -1587,8 +1737,16 @@ def _proves_payload_prefix(
     )
 
 
+def kernel_work_totals(kernel: PhysicalKernelOp) -> tuple[int, int]:
+    """Derive typed Cube FLOPs and Vector ops strictly from kernel spec, ports, and semantics."""
+    budget = _kernel_work_budget(kernel)
+    aic = sum(amount for (kind, _), amount in budget.work.items() if kind in MATRIX_WORK_KINDS)
+    aiv = sum(amount for (kind, _), amount in budget.work.items() if kind not in CUBE_WORK_KINDS)
+    return aic, aiv
+
+
 def abi_cube_work(kernel: PhysicalKernelOp) -> tuple[tuple[str, int], ...]:
-    """Derive the declared Cube work for typed launches without producer FLOP terms."""
+    """Derive the Cube work by precision for typed launches from spec, ports, and semantics."""
     totals: defaultdict[str, int] = defaultdict(int)
     for (kind, dtype), amount in _kernel_work_budget(kernel).work.items():
         if kind in MATRIX_WORK_KINDS:
@@ -1596,8 +1754,16 @@ def abi_cube_work(kernel: PhysicalKernelOp) -> tuple[tuple[str, int], ...]:
     return tuple(totals.items())
 
 
+def abi_vector_work(kernel: PhysicalKernelOp) -> int:
+    """Derive Vector work from the bound invocation geometry and semantics."""
+    return sum(
+        amount for (kind, _), amount in _kernel_work_budget(kernel).work.items()
+        if kind not in CUBE_WORK_KINDS
+    )
+
+
 def abi_rotary_work(kernel: PhysicalKernelOp) -> int:
-    """Count declared rotary work from the bound invocation geometry."""
+    """Count rotary work from the bound invocation geometry."""
     spec = kernel.spec
     if not isinstance(spec, VectorNormKernelSpec) or not spec.rotary.present:
         return 0
@@ -1615,10 +1781,6 @@ def _kernel_supply(kernel: PhysicalKernelOp, demands: Sequence[SubgraphDemandEnt
                 or precision.bypassed_conversion in kernel.data_deps):
             raise ModelingError(f"post_lowering_work_conservation_violation:floating_transpose_precision:{kernel.occurrence_key}")
     budget = _kernel_work_budget(kernel)
-    declared_cube: defaultdict[DTypeCode, float] = defaultdict(float)
-    for dtype, flops in kernel.declared_work.aic_flops:
-        if isfinite(flops) and flops > 0:
-            declared_cube[_work_dtype(dtype)] += flops
     work: list[SemanticWorkCapacity] = []
     transitions: set[PrecisionTransition] = set()
     for entry in demands:
@@ -1627,9 +1789,6 @@ def _kernel_supply(kernel: PhysicalKernelOp, demands: Sequence[SubgraphDemandEnt
             if key not in budget.work:
                 continue
             amount = min(item.logical_ops, budget.work[key])
-            if item.kind in MATRIX_WORK_KINDS:
-                amount = min(amount, round(declared_cube[key[1]]))
-                declared_cube[key[1]] -= amount
             if amount:
                 budget.work[key] -= amount
                 work.append(SemanticWorkCapacity(item.kind, item.dtype, amount))
@@ -1646,9 +1805,7 @@ def _kernel_supply(kernel: PhysicalKernelOp, demands: Sequence[SubgraphDemandEnt
             kernel.abi_binding.launch_path == "hccl"
             and not (spec.kind == "moe_dispatch" and spec.stage == "mc2_gemm")
         )),
-        is_generic_vector=not kernel.region_members and (
-            spec.kind == "vector_norm" and spec.variant == "elementwise_generic"
-        ),
+        is_generic_vector=False,
     )
 
 
@@ -1933,6 +2090,11 @@ class PhysicalPortBinding:
             "producer_port_name": encode(self.producer_port_name), "dtype": encode(self.dtype),
         }
 
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (
+            wire(self.port_name), wire(self.producer_op_id), wire(self.producer_port_name), wire(self.dtype),
+        )
+
 
 PhysicalPortBindings = tuple[PhysicalPortBinding, ...]
 AdmittedOccurrences = tuple[tuple[int, OccurrenceKey, PhysicalPortBindings], ...]
@@ -2150,13 +2312,23 @@ class PhysicalKernelPlan:
                 key = kernel.subgraph_source_key
                 op_id = kernel.occurrence_key[-1]
                 work = required.get((*key, f"{op_id}:compute"))
-                kernel.validate_subgraph_declarations(
-                    required_aic=work.required_aic_flops if work is not None else 0,
-                    required_aiv=work.required_aiv_ops if work is not None else 0,
-                )
+                kernel_aic, kernel_aiv = kernel_work_totals(kernel)
+                required_aic = work.required_aic_flops if work is not None else 0
+                required_aiv = work.required_aiv_ops if work is not None else 0
+                if (required_aic or matrix_geometry_flops(kernel.spec)) and kernel_aic <= 0:
+                    raise ModelingError(f"subgraph_conservation_violation:zero_declared_aic_flops:{kernel.occurrence_key}")
+                if required_aiv and kernel_aiv <= 0:
+                    raise ModelingError(f"subgraph_conservation_violation:zero_declared_aiv_ops:{kernel.occurrence_key}")
+                for port in (*kernel.input_ports, *kernel.output_ports):
+                    port_demand = tensor_port_scale_demand(port)
+                    if port_demand.present and port.scale_bytes < port_demand.value.required_physical_scale_bytes:
+                        raise ModelingError(
+                            f"subgraph_conservation_violation:zero_or_underdeclared_scale_bytes:"
+                            f"{kernel.occurrence_key}:{port.port_name}"
+                        )
                 if demand.present:
-                    aic[key] += round(kernel.declared_work.total_aic_flops)
-                    aiv[key] += round(kernel.declared_work.total_aiv_ops)
+                    aic[key] += kernel_aic
+                    aiv[key] += kernel_aiv
                     scales[key] += kernel.implicit_weight_scale_bytes
                     for direction, ports in (("input", kernel.input_ports), ("output", kernel.output_ports)):
                         for index, port in enumerate(ports):
@@ -2369,3 +2541,19 @@ class PhysicalKernelPlan:
             "structural_aliases": encode(self.structural_aliases),
         }
         return fields
+
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (
+            wire(self.abi_snapshot_digest), wire(self.capture_declarations),
+            wire(self.directed_wire_cuts_us), wire(self.execution_envelope),
+            wire(self.feature_plan), wire(self.hardware_env), wire(self.kernels_by_rank),
+            wire(self.logical_graph_sha256), wire(self.memory_bindings_sha256),
+            wire(self.persistent_buffers), wire(self.replay_context),
+            wire(self.requests_by_replica), wire(self.resolved_deployment_sha256),
+            wire(self.resolved_scheduling), wire(self.rewrite_plan_digest),
+            wire(self.schema_version), wire(self.semantic_regions), wire(self.sparse_span_digest),
+            wire(self.stack_id), wire(self.workload_binding_sha256), wire(self.capture_segments),
+            wire(self.sealed_leaf_programs), wire(self.sealed_region_programs),
+            wire(self.subgraph_demand), wire(self.pre_contraction_demand),
+            wire(self.structural_aliases),
+        )

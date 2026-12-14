@@ -695,11 +695,8 @@ def build_composable(
             declaration = dict(aux.value.mtp.value.source)["declaration"]
             gaps = [gap for gap in gaps if gap != f"optional_draft_structure_unresolved:{declaration}"]
     quant, quant_gaps = _resolve_composable_quant(c)
-    if family == "standard_deepseek" and any(p.owns_index_k for p in plans):
-        if not quant.index_dtype:
-            raise ModelingError("model_index_dtype_required")
-        if quant.index_dtype == "bf16" and quant.index_scale_dtype in {"", "none"}:
-            quant = replace(quant, index_dtype="int8", index_scale_dtype="fp16")
+    if family == "standard_deepseek" and any(p.owns_index_k for p in plans) and not quant.index_dtype:
+        raise ModelingError("model_index_dtype_required")
     gaps.extend(quant_gaps)
     if c.get("hidden_act", "silu") not in {"silu", "swiglu", "situ"}:
         gaps.append(f"ffn_activation:{c['hidden_act']}:silu_proxy")

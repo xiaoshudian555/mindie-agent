@@ -18,7 +18,6 @@ from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.ir import ResolvedAbiCapability, ResolvedHardwareEnv
 from mindie_agent.sim.ir.bindings import DTypeCode, DTypePeakEntry, PortName, ResourceKey
 from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
-from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
 from mindie_agent.sim.ir.leaf_specs import (
     DiffusionKernelSpec,
     DiffusionNormRopeParams,
@@ -126,13 +125,11 @@ def test_vector_add_rms_keeps_operand_and_gamma_reload_ports(hardware: ResolvedH
 
 def test_vector_kv_affine_work_uses_canonical_precision(hardware: ResolvedHardwareEnv) -> None:
     spec = VectorNormKernelSpec(
-        variant="elementwise_generic", rows=2, width=8,
+        variant="pointwise_alu", rows=2, width=8,
         input_dtype=DTypeCode.FP32, output_dtype=DTypeCode.FP32,
         compute_dtype=DTypeCode.FP32, kv_pointwise_kind=Slot.of("add_offset"),
     )
-    op = replace(
-        _op("vector", symbols.Add, symbols.Add, spec), declared_work=ResourceWorkTerms(hbm_read_bytes=96),
-    )
+    op = _op("vector", symbols.Add, symbols.Add, spec)
     program = VECTOR_DESCRIPTOR.kernel.build_program(op, hardware)
     assert program.total_work.aiv_ops_by_dtype == (("fp32", 16),)
     assert program.useful_flops.value == (("fp32", 16),)

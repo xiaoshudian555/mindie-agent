@@ -29,12 +29,14 @@ from mindie_agent.sim.ir.op_semantics import VectorSemantics, VectorTermBinding
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.frontend.native_index_pool_semantics import vector_port
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.operators import OpSpec
 
 if TYPE_CHECKING:
     from mindie_agent.sim.prediction.lowering import BuilderCoordinates
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
+    from mindie_agent.sim.schema.parallel import ParallelSpec
     from mindie_agent.sim.schema.workload import RequestView
 
     class _NegSinBuilder(Protocol):
@@ -247,3 +249,87 @@ def synthesize_mqsmla_cache_inputs(
             producer=Slot.of(NodeId(topk_id)),
         ))
     return tuple(inputs)
+
+
+_DSA_KV_STREAM, _DSA_INDEXER_AUX_STREAM = "dsa_kv_stream", "dsa_indexer_aux"
+_DSA_BASE_KV_SUFFIXES = frozenset({"kv_a", "kv_norm", "kv_rotary"})
+_DSA_INDEX_WEIGHT_SUFFIXES = frozenset({"index_weights", "index_weights_fp32", "index_weights_scale"})
+_DSA_V4_COMPRESS_SUFFIXES = frozenset({
+    "compress_input_cast", "compress_values", "compress_gates", "compress_pool", "compress_norm", "compress_rotary", "compressed_store",
+})
+_SPARSE_INDEXER_AUX_SUFFIXES = frozenset({"index_q", "index_query_hadamard", "index_key_hadamard"})
+
+
+def apply_window_mla_kv_stream(
+    ops: list[OpSpec], *, prefix: str, plan: LayerPlan, mode: str,
+    parallel: ParallelSpec, is_v41: bool, runtime: Software | None,
+) -> None:
+    """Assign window-compressed MLA KV/indexer-weight branch ops to ``dsa_kv_stream``."""
+    if (plan.mla_variant != "latent_mqa" or plan.cache_kind != "window_compressed"
+            or mode in {"draft", "draft_prefill"} or plan.scope == "draft"
+            or (not is_v41 and int(parallel.pcp or 1) > 1)):
+        return
+    if runtime is not None and (toggle := declared_field(runtime.metadata, "multistream_dsv4_dsa_overlap")).present and not bool(toggle.value):
+        return
+    has_pcp_gather = any(op.op_id == f"{prefix}.pcp_kv_gather" for op in ops)
+    suffixes = set(_DSA_BASE_KV_SUFFIXES) | (set() if has_pcp_gather else {"kv_store"})
+    if plan.indexer or plan.owns_index_k or plan.index_query_per_layer:
+        suffixes |= _DSA_INDEX_WEIGHT_SUFFIXES
+    if not is_v41 and plan.compressor_kind != "gated_ring":
+        suffixes |= _DSA_V4_COMPRESS_SUFFIXES
+    target_ids = {f"{prefix}.{suffix}" for suffix in suffixes}
+    kv_rotary_id, has_kv_rotary = f"{prefix}.kv_rotary", False
+    for index, op in enumerate(ops):
+        if op.op_id in target_ids and not op.stream:
+            ops[index] = replace(op, stream=_DSA_KV_STREAM)
+            has_kv_rotary |= op.op_id == kv_rotary_id
+    if has_pcp_gather and has_kv_rotary:
+        restore_idx = next((i for i, op in enumerate(ops) if op.op_id == f"{prefix}.pcp_kv_restore"), None)
+        if restore_idx is not None and kv_rotary_id not in ops[restore_idx].deps:
+            ops[restore_idx] = attach_control_predecessor(ops[restore_idx], kv_rotary_id)
+
+
+def apply_sparse_indexer_aux_stream(
+    ops: list[OpSpec], *, prefix: str, plan: LayerPlan, mode: str,
+    layer_dcp: int, runtime: Software | None,
+) -> None:
+    """Assign no-RoPE dense sparse-MLA indexer Q/Hadamard projections to ``dsa_indexer_aux``."""
+    mso = bool(runtime is not None and runtime.multistream_overlap_shared_expert)
+    if (plan.mla_variant != "latent_mla" or plan.cache_kind != "dense"
+            or not plan.indexer or plan.index_kpool != 1 or plan.mla_do_rope
+            or mode in {"draft", "draft_prefill"} or plan.scope == "draft"
+            or (int(layer_dcp) <= 1 and not mso)):
+        return
+    target_ids = {f"{prefix}.{suffix}" for suffix in _SPARSE_INDEXER_AUX_SUFFIXES}
+    for index, op in enumerate(ops):
+        if op.op_id in target_ids and not op.stream:
+            ops[index] = replace(op, stream=_DSA_INDEXER_AUX_STREAM)
+    key_had_id, q_aux_ids = f"{prefix}.index_key_hadamard", (f"{prefix}.index_q", f"{prefix}.index_query_hadamard")
+    key_idx = next((i for i, op in enumerate(ops) if op.op_id == key_had_id and op.stream == _DSA_INDEXER_AUX_STREAM), None)
+    if key_idx is not None:
+        moved_ids = {op.op_id for op in ops[key_idx + 1:] if op.op_id in q_aux_ids and op.stream == _DSA_INDEXER_AUX_STREAM}
+        if moved_ids:
+            moved, kept = [op for op in ops if op.op_id in moved_ids], [op for op in ops if op.op_id not in moved_ids]
+            insert_at = next(i for i, op in enumerate(kept) if op.op_id == key_had_id)
+            kept[insert_at] = attach_control_predecessor(kept[insert_at], moved[-1].op_id)
+            ops[:] = kept[:insert_at] + moved + kept[insert_at:]
+    store_id, q_quant_id = f"{prefix}.index_store", f"{prefix}.index_query_quantize"
+    store_idx = next((i for i, op in enumerate(ops) if op.op_id == store_id), None)
+    q_quant_idx = next((i for i, op in enumerate(ops) if op.op_id == q_quant_id), None)
+    if (store_idx is not None and q_quant_idx is not None and q_quant_idx > store_idx
+            and store_id not in ops[q_quant_idx].deps):
+        ops.insert(store_idx, ops.pop(q_quant_idx))
+    consumed_ids = {dep for op in ops for dep in op.deps}
+    aux_tails = [
+        op.op_id for op in ops
+        if op.stream == _DSA_INDEXER_AUX_STREAM
+        and op.op_id.endswith(("_hadamard", ".index_q"))
+        and op.op_id not in consumed_ids
+    ]
+    idx_pos = next((i for c in (f"{prefix}.index_quant_lightning", f"{prefix}.index_lightning") for i, op in enumerate(ops) if op.op_id == c), None)
+    if aux_tails and idx_pos is not None:
+        anchor = ops[idx_pos]
+        for tail_id in aux_tails:
+            if tail_id != anchor.op_id and tail_id not in anchor.deps:
+                anchor = attach_control_predecessor(anchor, tail_id)
+        ops[idx_pos] = anchor

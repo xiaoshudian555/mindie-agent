@@ -16,8 +16,9 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 from mindie_agent.sim.catalog.ops import vector_op
-from mindie_agent.sim.ir.bindings import DTypeCode, NodeId
-from mindie_agent.sim.ir.domain_types import SymbolName
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
+from mindie_agent.sim.ir.domain_types import OpFamilyId, SymbolName
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import OpQuantContract
 from mindie_agent.sim.ir.op_domain_contracts import DeclarationSource, MatrixEpilogueContract
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
@@ -28,8 +29,10 @@ from mindie_agent.sim.ir.op_extended_contracts import (
     TransportExecutionDeclaration,
 )
 from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
+from mindie_agent.sim.schema.tensors import TensorLayout
 
 if TYPE_CHECKING:
     from collections.abc import Container, Mapping, Sequence
@@ -47,6 +50,19 @@ class _ReceiveGeometry:
 
 
 FP32_SCALE_BYTES = int(dtype_bytes("fp32"))
+
+
+def _ssa_role(phase: str) -> LogicalRole:
+    match phase:
+        case ("prefill" | "decode" | "mixed" | "denoise"
+              | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify"):
+            return phase
+        case "draft_prefill":
+            return "draft"
+        case "denoise_step":
+            return "denoise"
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
 
 
 _CALLER_ASCEND_CALLER_REPOSITORY = SourceRef('vllm-ascend', '', '', '')
@@ -229,7 +245,7 @@ def _matrix(op: OpSpec, contract: _ReceiveGeometry, *, scale_producer: str | Non
     if precision_abi.present:
         precision_abi = Slot.of(replace(precision_abi.value, weight_scale_dtype="bf16", weight_scale_bytes=2))
     return replace(
-        op, deps=deps, padded_shape=(capacity, n, k), mte2_bytes=read, hbm_bytes=read + op.mte3_bytes,
+        op, deps=deps, mte2_bytes=read, hbm_bytes=read + op.mte3_bytes,
         precision_abi=precision_abi, quant=quant,
         execution=replace(op.execution, matrix=Slot.of(matrix), lowering=_lowering(op, "GroupedMatmul")),
     )
@@ -258,9 +274,42 @@ def _pointwise(op: OpSpec, contract: _ReceiveGeometry, *, quantize: bool = False
         write = capacity * width * 2
         vector = capacity * width * _SWIGLU_OPS_PER_OUTPUT
         kind = "SwiGlu"
+    dtype_code = parse_dtype_code(op.dtype)
+    builder = LogicalGraphBuilder(
+        layer_idx=op.layer, role=_ssa_role(op.phase), stage=op.stage, requests=op.requests,
+    )
+    src_val = builder.input(
+        "x", (rows, width), dtype_code,
+        producer=NodeId(op.deps[0]) if op.deps else None,
+    )
+    out_layout = replace(TensorLayout.contiguous((rows, width)), storage_shape=(capacity, width))
+    builder.native_vector(
+        ((PortName("x"), src_val),),
+        family=OpFamilyId(op.family),
+        output_dtype=Slot.of(dtype_code),
+        output_layout=Slot.of(out_layout),
+        name=op.op_id, recipe=op.recipe, stream=op.stream, capture=op.capture,
+    )
+    (bridged,) = builder.emit_op_spec_bridge()
     return replace(
-        op, padded_shape=(capacity, width), launch_shape=(capacity, width), mte2_bytes=read,
-        mte3_bytes=write, hbm_bytes=read + write, vector_ops=vector, quant=quant,
+        bridged,
+        phase=op.phase,
+        deps=op.deps,
+        dtype=op.dtype,
+        layout=op.layout,
+        notes=op.notes,
+        returns=op.returns,
+        source_boundary=op.source_boundary,
+        mte2_bytes=read,
+        mte3_bytes=write,
+        hbm_bytes=read + write,
+        vector_ops=vector,
+        ports=op.ports,
+        quant=quant,
+        sharding=op.sharding,
+        semantics=op.semantics,
+        precision_abi=op.precision_abi,
+        provenance=op.provenance,
         execution=replace(op.execution, lowering=_lowering(op, kind)),
     )
 
@@ -295,7 +344,29 @@ def _rewrite(ops: Sequence[OpSpec], gate: OpSpec) -> tuple[OpSpec, ...]:
         scale_format, scale_bytes = _scale_storage(proj.quant)
         if scale_format == "fp32":
             casts[proj.op_id] = _scale_cast(proj, contract.local_experts, proj.local_shape[1], scale_bytes)
-    capacity_shape = (contract.capacity_rows, gate.local_shape[-1])
+    d_rows = dispatch.local_shape[0] if dispatch.local_shape else contract.valid_rows
+    d_width = dispatch.local_shape[-1] if dispatch.local_shape else gate.local_shape[-1]
+    d_dtype = parse_dtype_code(dispatch.dtype)
+    d_builder = LogicalGraphBuilder(
+        layer_idx=dispatch.layer, role=_ssa_role(dispatch.phase),
+        stage=dispatch.stage, requests=dispatch.requests,
+    )
+    d_src = d_builder.input(
+        "x", (d_rows, d_width), d_dtype,
+        producer=NodeId(dispatch.deps[0]) if dispatch.deps else None,
+    )
+    d_builder.moe_transport(
+        d_src,
+        kind="mc2_protocol",
+        axis="ep",
+        world_size=max(1, dispatch.sharding.comm_group_size.value_or(1)),
+        stage="dispatch",
+        output_rows=Slot.of(d_rows),
+        capacity_rows=Slot.of(contract.capacity_rows),
+        output_dtype=Slot.of(d_dtype),
+        name=dispatch.op_id, recipe=dispatch.recipe, stream=dispatch.stream, capture=dispatch.capture,
+    )
+    (bridged_dispatch,) = d_builder.emit_op_spec_bridge()
     replacements = {
         gate.op_id: _matrix(gate, contract,
                             scale_producer=casts[gate.op_id].op_id if gate.op_id in casts else None),
@@ -304,7 +375,26 @@ def _rewrite(ops: Sequence[OpSpec], gate: OpSpec) -> tuple[OpSpec, ...]:
         down.op_id: _matrix(down, contract,
                             scale_producer=casts[down.op_id].op_id if down.op_id in casts else None),
         dispatch.op_id: replace(
-            dispatch, padded_shape=capacity_shape, launch_shape=capacity_shape,
+            bridged_dispatch,
+            phase=dispatch.phase,
+            deps=dispatch.deps,
+            dtype=dispatch.dtype,
+            layout=dispatch.layout,
+            notes=dispatch.notes,
+            returns=dispatch.returns,
+            source_boundary=dispatch.source_boundary,
+            hbm_bytes=dispatch.hbm_bytes,
+            mte2_bytes=dispatch.mte2_bytes,
+            mte3_bytes=dispatch.mte3_bytes,
+            link_bytes=dispatch.link_bytes,
+            vector_ops=dispatch.vector_ops,
+            flops=dispatch.flops,
+            ports=dispatch.ports,
+            sharding=dispatch.sharding,
+            execution=dispatch.execution,
+            semantics=dispatch.semantics,
+            precision_abi=dispatch.precision_abi,
+            provenance=dispatch.provenance,
             quant=replace(dispatch.quant, activation_scale_shape=Slot.of((contract.capacity_rows,))),
         ),
     }

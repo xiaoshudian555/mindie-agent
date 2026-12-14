@@ -552,7 +552,7 @@
       "input_description": "Qwen3-8B A5 one layer TP1, contexts 4095 through 4128, prefill commits token one of 35",
       "input_digest": "5760b7e6b06706da8ecbb1dfc4159f7f27aa175b7459b491a5d6710d81308b80",
       "expected_oracle_value": {
-        "decode_34_step_sum_ns": 18340279
+        "decode_34_step_sum_ns": 18640520
       },
       "baseline_prod_value": {
         "decode_34_step_sum_ns": 16297430

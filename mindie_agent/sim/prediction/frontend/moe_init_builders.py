@@ -164,7 +164,11 @@ def apply(ops: Sequence[OpSpec], runtime: Software) -> tuple[OpSpec, ...]:
         replacements[pack.op_id] = replace(
             pack, recipe=RECIPE, family="moe_init_routing", source_boundary="kernel",
             returns=("activation_scales", "expert_counts", "inverse_indices"), ports=ports,
-            execution=replace(pack.execution, lowering=lowering, kernels=Slot.of(kernels)),
+            execution=replace(
+                pack.execution,
+                moe=replace(pack.execution.moe, ffn_role=Slot.of("route_pack")),
+                lowering=lowering, kernels=Slot.of(kernels),
+            ),
             quant=replace(
                 pack.quant, input_format=Slot.of("bf16"), output_format=Slot.of("fp8_e4m3"),
                 activation_scale_format=Slot.of("fp8_e8m0"), activation_group_size=Slot.of(MX_SCALE_GROUP_SIZE),

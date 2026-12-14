@@ -186,7 +186,8 @@ def _indexer_contracts(
         compress_ratio=plan.compress_ratio, query_dtype=dtype, cache_dtype=dtype,
         head_weight_dtype=weight_dtype, return_values=int8,
         shared_prefix=shared_prefix, quant_v2_reduction=reduction, request_spans=tuple(
-            (end - start, view.context + start) for view in views for start, end in _owned_spans(view)
+            (end - start, max(0, int(view.kv_len)) if plan.noncausal_attention else view.context + end)
+            for view in views for start, end in _owned_spans(view)
         ),
     )
     native_call = NativeCallDeclaration(

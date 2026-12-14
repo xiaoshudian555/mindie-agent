@@ -15,12 +15,13 @@ from __future__ import annotations
 from collections.abc import Collection, Sequence
 from dataclasses import replace
 from itertools import accumulate
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName
 from mindie_agent.sim.ir.domain_types import NodeId, SymbolName
 from mindie_agent.sim.ir.leaf_specs import GroupedMatrixParams
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import OpShardingContract
 from mindie_agent.sim.ir.op_domain_contracts import DeclarationSource
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
@@ -29,10 +30,13 @@ from mindie_agent.sim.ir.op_extended_contracts import (
     OperandExecutionDeclaration,
 )
 from mindie_agent.sim.ir.provenance import OpaqueProvenance
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
-from mindie_agent.sim.schema.operators import OpSpec
+
+if TYPE_CHECKING:
+    from mindie_agent.sim.schema.operators import OpSpec
 
 _CALLER_ASCEND_CALLER_REPOSITORY = SourceRef('vllm-ascend', '', '', '')
 
@@ -44,6 +48,19 @@ _CALLER_QUANTIZATION_METHODS_W8A8_W8A8_DYNAMIC_PY_408_415 = SourceRef('', '', 'v
 
 
 TARGET_BACKEND: Literal["ascend"] = "ascend"
+
+
+def _ssa_role(phase: str) -> LogicalRole:
+    match phase:
+        case ("prefill" | "decode" | "mixed" | "denoise"
+              | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify"):
+            return phase
+        case "draft_prefill":
+            return "draft"
+        case "denoise_step":
+            return "denoise"
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
 
 
 SOURCES: tuple[SourceRef, ...] = (
@@ -155,18 +172,29 @@ def lower(ops: Sequence[OpSpec], native_roles: Collection[str]) -> tuple[OpSpec,
         name = producer.op_id + ".group_list_prefix"
         adds = max(0, experts - 1)
         count_and_prefix_bytes = 2 * count_bytes
-        prefix = OpSpec(
-            precision_abi=EMPTY_SLOT,
-            op_id=name, family="prefix_sum", phase=op.phase, stage=op.stage,
-            layer=op.layer, requests=op.requests, deps=(producer.op_id,),
-            semantic_shape=(experts,), local_shape=(experts,),
-            padded_shape=(experts,), launch_shape=(1,), dtype=_CUMSUM_DTYPE, layout="flat",
-            recipe=RECIPE,
+        builder = LogicalGraphBuilder(
+            layer_idx=op.layer, role=_ssa_role(op.phase),
+            stage=op.stage, requests=op.requests,
+        )
+        counts_val = builder.input(
+            "expert_counts", (experts,), DTypeCode.INT64,
+            producer=NodeId(producer.op_id), port=PortName("expert_counts"),
+        )
+        builder.moe_routing(
+            counts_val, kind="prefix_sum",
+            output_dtype=Slot.of(DTypeCode.INT64),
+            single_block_launch=Slot.of(True),
+            name=name, recipe=RECIPE, stream=op.stream, capture=op.capture,
+        )
+        (bridged_prefix,) = builder.emit_op_spec_bridge()
+        prefix = replace(
+            bridged_prefix,
+            phase=op.phase,
+            layout="flat",
             vector_ops=float(adds),
             hbm_bytes=count_and_prefix_bytes + _CUMSUM_ELEMENT_BYTES,
             mte2_bytes=float(count_bytes), mte3_bytes=float(count_bytes),
-            source_boundary="kernel", stream=op.stream,
-            capture=op.capture,
+            source_boundary="kernel",
             sharding=OpShardingContract(group_count=Slot.of(experts)),
             execution=OpExecutionContract(lowering=OpLoweringContract(
                 source=Slot.of(SOURCE), native_kind=Slot.of(SymbolName("Cumsum")),

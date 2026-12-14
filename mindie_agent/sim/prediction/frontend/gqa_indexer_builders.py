@@ -12,15 +12,25 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol
 
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.catalog.attention_common import comm_op, local_kv_heads
 from mindie_agent.sim.catalog.cache import completed_rows
 from mindie_agent.sim.catalog.context_parallel import cp_interleave, dcp_indexer_sharded
 from mindie_agent.sim.catalog.ops import cache_store_op, gemm_op, vector_op
 from mindie_agent.sim.ir import op_enums
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName
 from mindie_agent.sim.ir.domain_types import AxisName
-from mindie_agent.sim.ir.op_contracts import OpQuantContract, OpShardingContract
+from mindie_agent.sim.ir.op_contracts import (
+    IntSpan,
+    OpPortContract,
+    OpQuantContract,
+    OpShardingContract,
+    PackedProjectionSlice,
+)
+from mindie_agent.sim.ir.op_domain_contracts import NativeCallDeclaration, TensorGeometry
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.frontend.gqa_indexer_geometry import (
     _index_view_work,
@@ -79,7 +89,7 @@ INDEX_ROPE_OPS: float = 6.0
 INDEX_QUANT_OPS: float = 4.0
 
 
-WEIGHT_CAST_SCALE_OPS: float = 2.0
+WEIGHT_CAST_OPS: float = 1.0
 
 
 DEFAULT_KV_BLOCK_SIZE: int = 128
@@ -387,6 +397,58 @@ def lower_gqa_indexer(
             region_dtype=region_dtype,
             native_region_supported=native_region_supported,
         )
+        if _is_qsa_pooled_indexer(plan) and tail_ops:
+            score_op = tail_ops[0]
+            if score_op.recipe == "index_scores" and score_op.deps == (q_ready_id, idx_ready):
+                idx_dt = Slot.of(DTypeCode(quant.index_dtype))
+                key_rows = max(valid, new_idx_rows)
+                qsa_call = NativeCallDeclaration(
+                    abi_id=Slot.of(cann_symbols.LightningIndexer),
+                    native_kinds=(cann_symbols.LightningIndexerV2,),
+                    inputs=(
+                        TensorGeometry(PortName("query"), idx_dt, Slot.of((padded_tokens, idx_heads, idx_dim))),
+                        TensorGeometry(PortName("key"), idx_dt, Slot.of((key_rows, local_idx_kv_heads, idx_dim))),
+                        TensorGeometry(PortName("weights"), idx_dt, Slot.of((padded_tokens, idx_heads))),
+                    ),
+                    outputs=(
+                        TensorGeometry(PortName("sparse_indices"), Slot.of(DTypeCode.INT32), Slot.of((padded_tokens, sel_topk))),
+                        TensorGeometry(PortName("sparse_values"), Slot.of(DTypeCode.FP32), Slot.of((padded_tokens, sel_topk))),
+                    ),
+                )
+                tail_ops = (
+                    score_op.with_execution(replace(
+                        score_op.execution,
+                        lowering=replace(score_op.execution.lowering, native_implementation=Slot.of(qsa_call)),
+                    )),
+                    *tail_ops[1:],
+                )
+        elif _is_block_msa_indexer(plan) and fused_flag and tail_ops:
+            k_src = pcp_idx_ops[-1] if pcp_idx_ops else (store_ops[-1] if store_ops else None)
+            if k_src is not None:
+                idx_dt = Slot.of(DTypeCode(quant.index_dtype))
+                k_shape = k_src.ports.output_shape.value_or(k_src.local_shape)
+                patched: list[OpSpec] = []
+                for op in tail_ops:
+                    if op.execution.lowering.native_kind.present and op.execution.lowering.native_kind.value.value == cann_symbols.MsaIndexScore:
+                        q_rows = op.execution.attention.physical_query_rows.value_or(padded_tokens)
+                        out_dt = op.quant.output_dtype.value_or(DTypeCode.FP32)
+                        msa_call = NativeCallDeclaration(
+                            abi_id=Slot.of(cann_symbols.MsaIndexScore),
+                            native_kinds=(cann_symbols.MsaIndexScore,),
+                            inputs=(
+                                TensorGeometry(PortName("q"), idx_dt, Slot.of((q_rows, idx_heads, idx_dim))),
+                                TensorGeometry(PortName("k"), idx_dt, Slot.of(k_shape)),
+                            ),
+                            outputs=(
+                                TensorGeometry(PortName("scores"), Slot.of(out_dt), Slot.of((idx_heads, q_rows, sel_topk))),
+                            ),
+                        )
+                        op = op.with_execution(replace(
+                            op.execution,
+                            lowering=replace(op.execution.lowering, native_implementation=Slot.of(msa_call)),
+                        ))
+                    patched.append(op)
+                tail_ops = tuple(patched)
         ops.extend((*prep_ops, *store_ops, *pcp_idx_ops, *tail_ops))
         _declare_gqa_indexer_group(
             ops, prefix=prefix, plan=plan, parallel=parallel, model=model,
@@ -532,7 +594,7 @@ def _region_csa_prep_ops(
         layer=plan.index,
         requests=requests,
         elements=w_elems,
-        ops_per_element=WEIGHT_CAST_SCALE_OPS,
+        ops_per_element=WEIGHT_CAST_OPS,
         dtype="fp32",
         family="cast",
         phase=mode,
@@ -641,6 +703,20 @@ def _index_cache_inputs(
     region_scale_dtype: str | None = None,
 ) -> tuple[tuple[OpSpec, ...], str, str | None, tuple[OpSpec, ...], tuple[OpSpec, ...], str | None, str]:
     local_k_heads = max(1, int(local_idx_kv_heads))
+    is_qsa = _is_qsa_pooled_indexer(plan)
+    q_width = idx_heads * idx_dim
+    k_width = local_k_heads * idx_dim
+    qk_width = q_width + k_width
+    qk_ports = (
+        OpPortContract(
+            packed_projection_slices=(
+                PackedProjectionSlice(PortName("q"), IntSpan(0, padded_tokens), IntSpan(0, q_width)),
+                PackedProjectionSlice(PortName("k"), IntSpan(0, padded_tokens), IntSpan(q_width, qk_width)),
+            ),
+        )
+        if is_qsa
+        else OpPortContract()
+    )
     idx_wq = gemm_op(
         op_id=prefix + ".index_wq",
         deps=(deps,),
@@ -648,54 +724,68 @@ def _index_cache_inputs(
         layer=plan.index,
         requests=requests,
         m=padded_tokens,
-        n=idx_heads * idx_dim,
+        n=qk_width if is_qsa else q_width,
         k=model.hidden_size,
         quant=quant,
         category="indexer",
         phase=mode,
         recipe="index_wq",
         family="index_projection",
-    )
-    idx_wk = gemm_op(
-        op_id=prefix + ".index_wk",
-        deps=(deps,),
-        stage=stage,
-        layer=plan.index,
-        requests=requests,
-        m=padded_tokens,
-        n=local_k_heads * idx_dim,
-        k=model.hidden_size,
-        quant=quant,
-        category="indexer",
-        phase=mode,
-        recipe="index_wk",
-        family="index_projection",
+        ports=qk_ports,
     )
     is_region = _is_region_csa_indexer(plan)
+    prep_ops: tuple[OpSpec, ...]
+    store_deps: tuple[str, ...]
     weights_ready_id: str | None
-    if is_region:
-        eff_region_dt, eff_region_scale = (
-            (region_dtype, region_scale_dtype)
-            if (region_dtype is not None and region_scale_dtype is not None)
-            else _region_csa_precision(quant, runtime, machine)
-        )
-        prep_ops, q_ready_id, weights_ready_id, store_deps = _region_csa_prep_ops(
-            prefix=prefix, deps=deps, stage=stage, plan=plan, requests=requests,
-            padded_tokens=padded_tokens, idx_heads=idx_heads, idx_dim=idx_dim,
-            local_k_heads=local_k_heads, idx_wq=idx_wq, idx_wk=idx_wk,
-            model=model, quant=quant, mode=mode, region_dtype=eff_region_dt,
-        )
-        k_ready_id = store_deps[0]
-        store_cache_dtype: str | None = eff_region_dt
-        store_scale_dtype: str | None = eff_region_scale
-    else:
-        prep_ops = (idx_wq, idx_wk)
+    store_cache_dtype: str | None
+    store_scale_dtype: str | None
+    if is_qsa:
+        prep_ops = (idx_wq,)
         q_ready_id = idx_wq.op_id
         weights_ready_id = None
-        k_ready_id = idx_wk.op_id
+        k_ready_id = idx_wq.op_id
         store_deps = (k_ready_id,)
         store_cache_dtype = None
         store_scale_dtype = None
+    else:
+        idx_wk = gemm_op(
+            op_id=prefix + ".index_wk",
+            deps=(deps,),
+            stage=stage,
+            layer=plan.index,
+            requests=requests,
+            m=padded_tokens,
+            n=local_k_heads * idx_dim,
+            k=model.hidden_size,
+            quant=quant,
+            category="indexer",
+            phase=mode,
+            recipe="index_wk",
+            family="index_projection",
+        )
+        if is_region:
+            eff_region_dt, eff_region_scale = (
+                (region_dtype, region_scale_dtype)
+                if (region_dtype is not None and region_scale_dtype is not None)
+                else _region_csa_precision(quant, runtime, machine)
+            )
+            prep_ops, q_ready_id, weights_ready_id, store_deps = _region_csa_prep_ops(
+                prefix=prefix, deps=deps, stage=stage, plan=plan, requests=requests,
+                padded_tokens=padded_tokens, idx_heads=idx_heads, idx_dim=idx_dim,
+                local_k_heads=local_k_heads, idx_wq=idx_wq, idx_wk=idx_wk,
+                model=model, quant=quant, mode=mode, region_dtype=eff_region_dt,
+            )
+            k_ready_id = store_deps[0]
+            store_cache_dtype = eff_region_dt
+            store_scale_dtype = eff_region_scale
+        else:
+            prep_ops = (idx_wq, idx_wk)
+            q_ready_id = idx_wq.op_id
+            weights_ready_id = None
+            k_ready_id = idx_wk.op_id
+            store_deps = (k_ready_id,)
+            store_cache_dtype = None
+            store_scale_dtype = None
     store_ops = _emit_index_store(
         prefix=prefix,
         deps=store_deps,

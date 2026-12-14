@@ -1803,7 +1803,7 @@ def _bind_trial_rows(
                 key = caller.get((replica, dep))
             if key is not None:
                 predecessors.append(OpOccurrence.from_rank_key(key))
-        issued = leaf.issued_work.value_or(kernel.declared_work)
+        issued = leaf.issued_work.value_or(ResourceWorkTerms())
         work = [WorkItem("cube", "flop", value, EMPTY_SLOT if mode is None else Slot.of(mode)) for mode, value in issued.aic_flops]
         terms: tuple[tuple[str, WorkUnit, float], ...] = (
             ("vector", "op", leaf.vector_ops), ("hbm", "bytes", leaf.hbm_total_bytes),
@@ -1911,10 +1911,6 @@ def contract_physical_region(
     source_ids = tuple(dict.fromkeys((
         atom for kernel in members for atom in kernel.source_logical_ids
     ), True))
-    declared_work = ResourceWorkTerms(
-        aic_flops=tuple(term for member in members for term in member.declared_work.aic_flops),
-        aiv_ops=sum(member.declared_work.total_aiv_ops for member in members),
-    )
     kernel = replace(
         anchor, family=_REGION_FAMILY, abi_binding=abi, source_logical_ids=source_ids,
         inputs=tuple(layout for layout, _ in inputs), input_ports=tuple(port for _, port in inputs),
@@ -1925,7 +1921,7 @@ def contract_physical_region(
         ),
         region_members=tuple(members),
         floating_transpose_precision=EMPTY_SLOT,
-        workspace_bytes=max(kernel.workspace_bytes for kernel in members), declared_work=declared_work,
+        workspace_bytes=max(kernel.workspace_bytes for kernel in members),
         implicit_weight_scale_bytes=sum(member.implicit_weight_scale_bytes for member in members),
         data_deps=tuple(dict.fromkeys((dep for kernel in members for dep in kernel.data_deps if dep not in ids), True)),
         control_deps=tuple(dict.fromkeys((dep for kernel in members for dep in kernel.control_deps if dep not in ids), True)),

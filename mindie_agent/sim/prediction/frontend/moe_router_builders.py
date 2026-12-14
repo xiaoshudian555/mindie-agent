@@ -23,8 +23,9 @@ from mindie_agent.contracts.abi_signatures import lookup_abi_signature
 from mindie_agent.sim.catalog.ops import gemm_op, vector_op
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
-from mindie_agent.sim.ir.domain_types import SymbolName
+from mindie_agent.sim.ir.domain_types import OpFamilyId, SymbolName
 from mindie_agent.sim.ir.leaf_specs import MoeRoutingKernelSpec, router_topk_work
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import EMPTY_OP_PORT_CONTRACT, OpPortContract, OpQuantContract
 from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
 from mindie_agent.sim.ir.op_execution_contracts import (
@@ -35,6 +36,7 @@ from mindie_agent.sim.ir.op_execution_contracts import (
 )
 from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder, SsaBridgePhase
 from mindie_agent.sim.prediction.structure_groups import declare_group
 from mindie_agent.sim.prediction.values.rewrite import add_input_ports
 from mindie_agent.sim.schema.abi import (
@@ -45,6 +47,7 @@ from mindie_agent.sim.schema.abi import (
 )
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
+from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.json_wire import project_json
 from mindie_agent.sim.schema.model_types import QuantSpec
 
@@ -245,6 +248,7 @@ def sandwich_router_selection(
         name: str, family: str, kernel: str, shape: tuple[int, ...], deps: tuple[str, ...],
         *, dtype: str = "fp32", read: float, work: float = 1, reduction_extent: int = 0,
         ports: OpPortContract = EMPTY_OP_PORT_CONTRACT, write: float | None = None,
+        router_topk_mode: Slot[op_enums.RouterTopkMode] = EMPTY_SLOT,
     ) -> OpSpec:
         symbol = Slot.of(SymbolName(kernel))
         op = vector_op(
@@ -256,6 +260,7 @@ def sandwich_router_selection(
             ),
             execution=OpExecutionContract(
                 lowering=OpLoweringContract(native_kind=symbol, kernel=symbol),
+                moe=OpMoeContract(router_topk_mode=router_topk_mode) if router_topk_mode.present else OpMoeContract(),
                 pointwise=OpPointwiseContract(
                     reduction_width=Slot.of(reduction_extent) if reduction_extent else EMPTY_SLOT,
                 ),
@@ -274,6 +279,7 @@ def sandwich_router_selection(
         "select_expert_logits", "topk", "TopKV2", ids_shape, (logits_input,),
         read=logits_bytes, write=weights_bytes + ids_bytes,
         work=router_topk_work(tokens, experts, selected, "expert_topk") / math.prod(ids_shape) if tokens else 0,
+        router_topk_mode=Slot.of("expert_topk"),
         ports=OpPortContract(tensor_outputs=(
             TensorGeometry(PortName("values"), dtype=Slot.of(DTypeCode.FP32), shape=Slot.of(ids_shape)),
             TensorGeometry(PortName("ids"), dtype=Slot.of(DTypeCode("int64")), shape=Slot.of(ids_shape)),
@@ -334,6 +340,21 @@ def sandwich_router_selection(
     return ops, ops[-2], cast_ids.op_id, weights.op_id
 
 
+def resolve_router_dtypes(plan: LayerPlan, model: ModelSpec) -> tuple[str, str]:
+    """Resolve effective ``(router_input_dtype, router_output_dtype)`` from structural traits."""
+    if plan.router_dtype and plan.router_dtype not in {"fp32", "bf16", "fp16"}:
+        raise ModelingError(f"unsupported_router_compute_dtype:{plan.router_dtype}")
+    fp32_gate = declared_field(model.catalog_facts, "need_fp32_gate")
+    if fp32_gate.present and fp32_gate.value is False:
+        return plan.router_dtype, plan.router_output_dtype
+    if (fp32_gate.present and fp32_gate.value is True) or (plan.attention == "gqa" and plan.router_noaux_tc):
+        return "fp32", "fp32"
+    eff_in = plan.router_dtype if plan.router_dtype in {"bf16", "fp16"} else ""
+    if plan.router_output_dtype:
+        return eff_in, plan.router_output_dtype
+    return eff_in, "fp32"
+
+
 def router_gemm(
     *, prefix: str, plan: LayerPlan, deps: str, stage: int, requests: tuple[str, ...],
     tokens: int, model: ModelSpec, hidden: int, mode: str,
@@ -348,30 +369,32 @@ def router_gemm(
     """
     cast = None
     router_input, router_quant, router_category = deps, model.quant.value, "router"
-    output_dtype = plan.router_output_dtype or None
-    if plan.router_dtype:
-        if plan.router_dtype not in {"fp32", "bf16", "fp16"}:
-            raise ModelingError(f"unsupported_router_compute_dtype:{plan.router_dtype}")
+    eff_router_dtype, eff_out = resolve_router_dtypes(plan, model)
+    output_dtype = eff_out or None
+    if eff_router_dtype:
         router_quant = QuantSpec(
-            name="declared_router", weight_format=plan.router_dtype,
-            activation_format=plan.router_dtype)
+            name="declared_router", weight_format=eff_router_dtype,
+            activation_format=eff_router_dtype)
         router_category = "router_runtime"
         width = plan.router_input_size or hidden
-        if tokens and plan.router_dtype != model.activation_dtype:
+        if tokens and eff_router_dtype != model.activation_dtype:
             cast = replace(vector_op(
                 op_id=prefix + ".router_cast", deps=(deps,), stage=stage,
                 layer=plan.index, requests=requests, elements=tokens * width,
-                ops_per_element=1, dtype=plan.router_dtype, family="cast",
+                ops_per_element=1, dtype=eff_router_dtype, family="cast",
                 phase=mode, recipe="router_input_cast", shape=Slot.of((tokens, width)),
                 read_bytes_override=Slot.of(tokens * width * dtype_bytes(model.activation_dtype)),
-                write_bytes_override=Slot.of(tokens * width * dtype_bytes(plan.router_dtype)),
+                write_bytes_override=Slot.of(tokens * width * dtype_bytes(eff_router_dtype)),
             ),
-                       quant=OpQuantContract(input_format=Slot.of(op_enums.parse_numeric_format(model.activation_dtype)), output_format=Slot.of(op_enums.parse_numeric_format(plan.router_dtype))),
+                       quant=OpQuantContract(input_format=Slot.of(op_enums.parse_numeric_format(model.activation_dtype)), output_format=Slot.of(op_enums.parse_numeric_format(eff_router_dtype))),
                    )
             router_input = cast.op_id
     elif output_dtype == "fp32":
-        router_quant = QuantSpec(name="declared_router_bf16", weight_format="bf16",
-                                 activation_format="bf16")
+        gate_dtype = model.activation_dtype
+        if gate_dtype not in {"bf16", "fp16", "fp32"}:
+            raise ModelingError(f"unsupported_router_activation_dtype:{gate_dtype}")
+        router_quant = QuantSpec(name=f"declared_router_{gate_dtype}", weight_format=gate_dtype,
+                                 activation_format=gate_dtype)
         router_category = "router_runtime"
     router = gemm_op(
         op_id=prefix + ".router", deps=(router_input,), stage=stage,
@@ -387,6 +410,21 @@ def router_gemm(
         compute_format=Slot.of(op_enums.parse_numeric_format(abi.compute_dtype)), weight_format=Slot.of(op_enums.parse_numeric_format(abi.weight_dtype)),
     ))
     return ([] if cast is None else [cast]), router, weight_dtype, dtype_bytes(weight_dtype)
+
+
+def _router_ssa_phase(mode: str) -> tuple[LogicalRole, SsaBridgePhase]:
+    match mode:
+        case (
+            "prefill" | "decode" | "mixed" | "denoise"
+            | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify"
+        ):
+            return mode, mode
+        case "draft_prefill":
+            return "draft", "draft_prefill"
+        case "denoise_step":
+            return "denoise", "denoise_step"
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{mode}")
 
 
 def _noaux_tc_chain(
@@ -440,45 +478,80 @@ def _noaux_tc_chain(
             )
         ),
     )
-    group_scores = vector_op(
-        op_id=prefix + ".router_group_score", deps=(biased.op_id,), stage=stage,
-        layer=layer, requests=requests, elements=tokens * experts,
-        ops_per_element=NOAUX_GROUP_TOP2_SCAN_OPS, dtype="fp32",
-        family="topk", phase=mode, recipe="router_group_score_top2",
-        shape=Slot.of((tokens, groups)),
-        vector_ops_override=Slot.of(router_topk_work(tokens, experts, groups, "group_score")),
-        write_bytes_override=Slot.of(tokens * groups * NOAUX_BIAS_BYTES),
-        ports=OpPortContract(input_shape=Slot.of((tokens, groups, experts // groups))),
+    role, bridge_phase = _router_ssa_phase(mode)
+    builder = LogicalGraphBuilder(
+        prefix=prefix, layer_idx=layer, role=role, stage=stage, requests=requests,
     )
-    group_select = replace(vector_op(
-        op_id=prefix + ".router_group_topk", deps=(group_scores.op_id,),
-        stage=stage, layer=layer, requests=requests, elements=tokens * groups,
-        ops_per_element=NOAUX_GROUP_TOPK_OPS_PER_GROUP, dtype="fp32",
-        family="topk", phase=mode, recipe="router_group_topk",
-        shape=Slot.of((tokens, group_topk)),
-        ports=OpPortContract(input_shape=Slot.of((tokens, groups))),
-    ),
-                       execution=OpExecutionContract(moe=OpMoeContract(group_topk=Slot.of(group_topk), groups=Slot.of(groups))),
-                   )
+    biased_val = builder.input("x", (tokens, experts), DTypeCode.FP32, producer=NodeId(biased.op_id))
+    grouped_val = builder.reshape(biased_val, (tokens, groups, experts // groups))
+    (group_scores_val,) = builder.native_vector(
+        {PortName("x"): grouped_val}, family=OpFamilyId("topk"),
+        output_dtype=Slot.of(DTypeCode.FP32), reduce_axes=(-1,),
+        name="router_group_score", recipe="router_group_score_top2", accepts_strided=True,
+    )
+    (group_select_val,) = builder.moe_routing(
+        group_scores_val, kind="topk", output_dtype=Slot.of(DTypeCode.FP32),
+        output_width=Slot.of(group_topk), name="router_group_topk", recipe="router_group_topk",
+    )
+    bridged_scores, bridged_select = builder.emit_op_spec_bridge(phase=bridge_phase)
+    fp32_quant = OpQuantContract(input_format=Slot.of("fp32"), output_format=Slot.of("fp32"))
+    topk_lowering = OpLoweringContract(semantic_family=Slot.of(OpFamilyId("topk")))
+    group_scores = replace(
+        bridged_scores,
+        vector_ops=float(router_topk_work(tokens, experts, groups, "group_score")),
+        quant=fp32_quant,
+        execution=OpExecutionContract(
+            lowering=topk_lowering, moe=OpMoeContract(router_topk_mode=Slot.of("group_score")),
+        ),
+        ports=replace(bridged_scores.ports, input_bindings=EMPTY_SLOT),
+    )
+    group_select = replace(
+        bridged_select,
+        vector_ops=float(tokens * groups * NOAUX_GROUP_TOPK_OPS_PER_GROUP),
+        mte3_bytes=float(tokens * groups * NOAUX_BIAS_BYTES),
+        hbm_bytes=float(2 * tokens * groups * NOAUX_BIAS_BYTES),
+        quant=fp32_quant,
+        execution=OpExecutionContract(
+            lowering=topk_lowering,
+            moe=OpMoeContract(
+                group_topk=Slot.of(group_topk), groups=Slot.of(groups), router_topk_mode=Slot.of("group_topk"),
+            ),
+        ),
+        ports=replace(bridged_select.ports, input_bindings=EMPTY_SLOT),
+    )
     mask = vector_op(
         op_id=prefix + ".router_group_mask", deps=(group_select.op_id, biased.op_id),
         stage=stage, layer=layer, requests=requests, elements=tokens * experts,
         ops_per_element=NOAUX_GROUP_MASK_OPS_PER_ELEMENT, dtype="fp32",
         family="elementwise", phase=mode, recipe="router_group_mask",
         shape=Slot.of((tokens, experts)),
+        execution=OpExecutionContract(
+            lowering=OpLoweringContract(native_kind=Slot.of(SymbolName(cann_symbols.InplaceMaskedFillScalar))),
+        ),
     )
-    expert_topk = replace(vector_op(
-        op_id=prefix + ".router_expert_topk", deps=(mask.op_id,), stage=stage,
-        layer=layer, requests=requests, elements=tokens * experts,
-        ops_per_element=max(1.0, math.log2(max(1, selected))), dtype="fp32",
-        family="topk", phase=mode, recipe="router_expert_topk",
-        shape=Slot.of((tokens, selected)),
-        ports=OpPortContract(input_shape=Slot.of((tokens, experts))),
-        write_bytes_override=Slot.of(tokens * selected * NOAUX_BIAS_BYTES),
-    ),
-                      quant=OpQuantContract(topk_ids_dtype=Slot.of(DTypeCode('int32'))),
-                      execution=OpExecutionContract(moe=OpMoeContract(top_k=Slot.of(selected))),
-                  )
+    exp_builder = LogicalGraphBuilder(
+        prefix=prefix, layer_idx=layer, role=role, stage=stage, requests=requests,
+    )
+    mask_val = exp_builder.input("x", (tokens, experts), DTypeCode.FP32, producer=NodeId(mask.op_id))
+    exp_builder.moe_routing(
+        mask_val, kind="topk", output_dtype=Slot.of(DTypeCode.INT32),
+        output_width=Slot.of(selected), name="router_expert_topk", recipe="router_expert_topk",
+    )
+    (bridged_expert,) = exp_builder.emit_op_spec_bridge(phase=bridge_phase)
+    expert_topk = replace(
+        bridged_expert,
+        dtype="fp32",
+        vector_ops=float(tokens * experts) * max(1.0, math.log2(max(1, selected))),
+        quant=OpQuantContract(
+            input_format=Slot.of("fp32"), output_format=Slot.of("int32"),
+            compute_format=Slot.of("fp32"), topk_ids_dtype=Slot.of(DTypeCode("int32")),
+        ),
+        execution=OpExecutionContract(
+            lowering=topk_lowering,
+            moe=OpMoeContract(top_k=Slot.of(selected), router_topk_mode=Slot.of("expert_topk")),
+        ),
+        ports=replace(bridged_expert.ports, input_bindings=EMPTY_SLOT),
+    )
     weights = replace(
         vector_op(
             op_id=prefix + ".router_weight_gather",
@@ -501,6 +574,9 @@ def _noaux_tc_chain(
             input_format=Slot.of("fp32"),
             output_format=Slot.of("fp32"),
             router_weight_dtype=Slot.of(DTypeCode(weight_dtype)),
+        ),
+        execution=OpExecutionContract(
+            lowering=OpLoweringContract(native_kind=Slot.of(SymbolName("GatherElements"))),
         ),
         ports=OpPortContract(topk_ids_producer=Slot.of(NodeId(expert_topk.op_id))),
     )
@@ -585,7 +661,8 @@ def raw_selection(
             layer=plan.index, requests=requests,
             elements=tokens * plan.num_experts, ops_per_element=2,
             dtype="fp32", family="topk", phase=mode, recipe="router_group_topk",
-            shape=Slot.of((tokens, plan.router_groups, plan.router_group_topk)))
+            shape=Slot.of((tokens, plan.router_groups, plan.router_group_topk)),
+            execution=OpExecutionContract(moe=OpMoeContract(router_topk_mode=Slot.of("group_topk"))))
         select = replace(select, deps=(group_select.op_id,))
         ops = [group_select, select]
         ids_producer = select.op_id
@@ -598,6 +675,7 @@ def raw_selection(
             shape=Slot.of((tokens, plan.top_k)),
             read_bytes_override=Slot.of(tokens * plan.top_k * weight_bytes),
             write_bytes_override=Slot.of(tokens * plan.top_k * weight_bytes),
+            execution=OpExecutionContract(moe=OpMoeContract(ffn_role=Slot.of("route_normalize"))),
             ),
                          quant=OpQuantContract(input_format=Slot.of(op_enums.parse_numeric_format(weight_dtype)), output_format=Slot.of(op_enums.parse_numeric_format(weight_dtype))),
                      )

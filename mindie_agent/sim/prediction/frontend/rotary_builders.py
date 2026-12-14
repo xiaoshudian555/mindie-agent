@@ -34,6 +34,7 @@ from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
 
 IMPLEMENTATION = "v41_partial_rotary"
 
@@ -93,10 +94,11 @@ def text_rotary(op: OpSpec, rotary_width: int, *, fused: bool) -> OpSpec:
     ))
     if fused:
         return op
+    native_kind = "_triton_rope" if op.recipe == "rotary" else "_triton_rope_siso"
     return op.with_execution(replace(
         op.execution, lowering=replace(
             op.execution.lowering, kernel=Slot.of(SymbolName("_triton_rope")),
-            native_kind=Slot.of(SymbolName("_triton_rope_siso")),
+            native_kind=Slot.of(SymbolName(native_kind)),
         ),
     ))
 
@@ -129,9 +131,49 @@ def validate(plan: LayerPlan, *, fused_prolog: bool) -> None:
 class _RotaryBuilder(Protocol):
     model: ModelSpec
     ops: list[OpSpec]
+    prefix: str
 
     def work(self, name: str, deps: Iterable[str], shape: tuple[int, ...], *, family: str, dtype: str,
              vector: float, read: float, write: float) -> str: ...
+
+    def vector(self, name: str, deps: Iterable[str], elements: int, operations: float,
+               *, shape: Slot[tuple[int, ...]] = ...) -> str: ...
+
+    def tensor_view(self, name: str, value: TensorValue) -> str: ...
+
+
+def emit_unfused_mla_rotary(
+    builder: _RotaryBuilder, *, kv: str, q_ready: str, q: int, cache_q: int,
+    post_q_heads: int, rotary_width: int, rope_ops: float, split_qk: bool,
+) -> tuple[str, str]:
+    """Emit unfused MLA rotary op(s), splitting Q/K for C8KV interleaved RoPE."""
+    if split_qk:
+        dt = DTypeCode(builder.model.activation_dtype)
+        ids: list[str] = []
+        for op_name, dep, rows, heads in (("q_rotary", q_ready, q, post_q_heads), ("rotary", kv, cache_q, 1)):
+            shape_4d = (rows, heads, 1, rotary_width)
+            view_id = builder.tensor_view(f"{op_name}_pe", TensorValue(dep, dt, TensorLayout.contiguous(shape_4d)))
+            builder.vector("rotary", (view_id,), rows * heads * rotary_width, rope_ops, shape=Slot.of(shape_4d))
+            op, op_id = builder.ops[-1], f"{builder.prefix}.{op_name}"
+            t_in = TensorGeometry(PortName("input"), dtype=Slot.of(dt), shape=Slot.of(shape_4d))
+            cs = tuple(TensorGeometry(PortName(p), dtype=Slot.of(dt), shape=Slot.of((rows, 1, 1, rotary_width))) for p in ("cos", "sin"))
+            builder.ops[-1] = replace(
+                op.with_ports(replace(op.ports, tensor_inputs=(t_in, *cs), native_tensor_view=Slot.of(t_in))),
+                op_id=op_id,
+                execution=replace(op.execution, attention=replace(
+                    op.execution.attention, prefill_rotary_shape=Slot.of((rows, heads, rotary_width)), rotary_dim=Slot.of(rotary_width),
+                )),
+            )
+            ids.append(op_id)
+        return ids[0], ids[1]
+    rotary_rows = q * post_q_heads + cache_q
+    rotary_shape = (q, post_q_heads + 1, rotary_width) if q == cache_q else (rotary_rows, 1, rotary_width)
+    rotary = builder.vector("rotary", (kv, q_ready), rotary_rows * rotary_width, rope_ops)
+    op = builder.ops[-1]
+    builder.ops[-1] = replace(op, execution=replace(op.execution, attention=replace(
+        op.execution.attention, prefill_rotary_shape=Slot.of(rotary_shape), rotary_dim=Slot.of(rotary_width),
+    )))
+    return rotary, rotary
 
 
 def declare(

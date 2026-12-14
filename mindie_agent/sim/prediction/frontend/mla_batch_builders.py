@@ -15,6 +15,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from mindie_agent.sim.ir.bindings import parse_dtype_code
 from mindie_agent.sim.ir.domain_types import DTypeFlops, dtype_flop_entries
 from mindie_agent.sim.ir.leaf_specs import PagedAttentionParams, visible_sequence_pairs
 from mindie_agent.sim.ir.op_contracts import (
@@ -26,13 +27,17 @@ from mindie_agent.sim.ir.op_domain_contracts import AttentionIndexGeometry, Tens
 from mindie_agent.sim.ir.op_execution_contracts import NativeAttentionContract
 from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
-from mindie_agent.sim.prediction.frontend.mla_epilog_builders import raw_eager_requested
+from mindie_agent.sim.prediction.frontend.mla_epilog_builders import (
+    _logical_role,
+    raw_eager_requested,
+)
 from mindie_agent.sim.prediction.frontend.mla_kv_reuse import (
     _build_sequence_plans,
     _reconcile_latent_kv,
 )
 from mindie_agent.sim.prediction.frontend.mla_view_geometry import FP32_BYTES
 from mindie_agent.sim.prediction.runtime.memory_physics import DEFAULT_SECTOR_BYTES, AddressRunPlan
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 
 if TYPE_CHECKING:
@@ -56,6 +61,32 @@ _DEFAULT_QUERY_KEY_DIM = 576
 
 
 _DEFAULT_LATENT_DIM = 512
+_MLA_LEGACY_TUPLE_RANK = 5
+_SSA_ATTENTION_3D_RANK = 3
+
+
+def _mla_member_dims(op: OpSpec) -> tuple[int, int, int, int, int, int]:
+    """Extract (q_rows, semantic_kv, local_kv, heads, qk_dim, v_dim) from typed SSA or legacy MLA ops."""
+    if len(op.local_shape) == _MLA_LEGACY_TUPLE_RANK and len(op.semantic_shape) == _MLA_LEGACY_TUPLE_RANK:
+        return (
+            int(op.semantic_shape[0]), int(op.semantic_shape[1]), int(op.local_shape[1]),
+            int(op.local_shape[2]), int(op.local_shape[3]), int(op.local_shape[4]),
+        )
+    attn = op.execution.attention
+    q_rows = attn.query_rows.value_or(int(op.local_shape[0]) if op.local_shape else 0)
+    k_port = next(
+        (p for p in op.ports.tensor_inputs if p.port.value in {"k", "key"} and p.shape.present and p.shape.value),
+        None,
+    )
+    loc_kv = (
+        k_port.shape.value[0] if k_port is not None
+        else attn.context_rows.value_or(sum(seq.context for seq in attn.sequences))
+    )
+    sem_kv = max((seq.context for seq in attn.sequences), default=0) or attn.context_rows.value_or(loc_kv)
+    heads = attn.heads.value_or(int(op.local_shape[-2]) if len(op.local_shape) >= _SSA_ATTENTION_3D_RANK else 0)
+    qk_dim = attn.head_dim.value_or(k_port.shape.value[-1] if k_port is not None else _DEFAULT_QUERY_KEY_DIM)
+    v_dim = attn.v_head_dim.value_or(int(op.local_shape[-1]) if op.local_shape else _DEFAULT_LATENT_DIM)
+    return q_rows, sem_kv, loc_kv, heads, qk_dim, v_dim
 
 
 def _extend_tensor(tensor: Slot[TensorGeometry], rows: int, *, axis: int = 0) -> Slot[TensorGeometry]:
@@ -271,19 +302,79 @@ def batch_ops(
         attention_contract=native_call, local_pairs=_batch_local_pairs(attentions),
         logical_pairs=EMPTY_SLOT, attention_score_pairs=EMPTY_SLOT, kv_lens=tuple(keys for _, keys in sequences),
         latent_attention_schedule=Slot.of(schedule), attention_traffic_plan=Slot.of(schedule),
+        sequences_include_query=Slot.of(True),
     )
     non_kv_hbm = sum(
         max(0.0, op.hbm_bytes - attn.attention_traffic_plan.value_or(schedule).cache_read_bytes.value_or(0.0))
         for op, attn, schedule in zip(members, attentions, schedules, strict=True)
     )
     batched_hbm = non_kv_hbm + kv_hbm_read_bytes
-    shape = (len(sequences), heads, qk_width)
+    batched_reqs = tuple({req: None for op in members for req in op.requests})
+    batched_deps = tuple({dep: None for op in members for dep in op.deps})
+    out_dt = parse_dtype_code(first_op.dtype)
+    q_dt = first_op.quant.query_dtype.value_or(out_dt)
+    view_kv_dt = (
+        attention.attention_tensor_view.value.key.value.dtype
+        if (attention.attention_tensor_view.present
+            and attention.attention_tensor_view.value.key.present
+            and attention.attention_tensor_view.value.key.value.dtype.present)
+        else EMPTY_SLOT
+    )
+    kv_dt = first_op.quant.kv_cache_dtype.value_or(view_kv_dt.value_or(out_dt))
+    total_kv = sum(keys for _, keys in sequences)
+    unabsorbed = attention.unabsorbed_mla_prefill.value_or(False)
+    kv_heads = heads if unabsorbed else 1
+    ssa = LogicalGraphBuilder(
+        layer_idx=first_op.layer, role=_logical_role(first_op.phase),
+        stage=first_op.stage, requests=batched_reqs,
+    )
+    q_val = ssa.input("q", (query_rows, heads, qk_width), q_dt)
+    k_val = ssa.input("k", (total_kv, kv_heads, qk_width), kv_dt)
+    v_val = ssa.input("v", (total_kv, kv_heads, latent_width), kv_dt)
+    ssa.attention(
+        q_val, k_val, v_val, kind="attention", v_head_dim=latent_width,
+        output_dtype=Slot.of(out_dt), return_lse=("lse" in first_op.returns),
+        global_kv_rows=Slot.of(total_kv),
+        name=prefix + ".latent_attention_batch", recipe="latent_attention0",
+    )
+    (bridged,) = ssa.emit_op_spec_bridge()
+    view_out = (
+        (attention.attention_tensor_view.value.output.value,)
+        if (attention.attention_tensor_view.present
+            and attention.attention_tensor_view.value.output.present
+            and attention.attention_tensor_view.value.output.value.shape.present)
+        else bridged.ports.tensor_outputs
+    )
+    batched_ports = (
+        replace(
+            first_op.ports,
+            tensor_inputs=bridged.ports.tensor_inputs,
+            tensor_outputs=view_out,
+            output_layout=bridged.ports.output_layout,
+        )
+        if unabsorbed
+        else replace(
+            first_op.ports,
+            tensor_outputs=view_out,
+            output_layout=bridged.ports.output_layout,
+        )
+    )
     batched = replace(
-        members[0], op_id=prefix + ".latent_attention_batch",
-        recipe="latent_attention0",
-        requests=tuple({req: None for op in members for req in op.requests}),
-        deps=tuple({dep: None for op in members for dep in op.deps}),
-        semantic_shape=shape, local_shape=shape, padded_shape=shape, launch_shape=shape,
+        bridged,
+        phase=first_op.phase,
+        deps=batched_deps,
+        dtype=first_op.dtype,
+        layout=first_op.layout,
+        returns=first_op.returns,
+        stream=first_op.stream,
+        source_boundary=first_op.source_boundary,
+        precision_abi=first_op.precision_abi,
+        semantics=first_op.semantics,
+        capture=first_op.capture,
+        notes=first_op.notes,
+        quant=first_op.quant,
+        sharding=first_op.sharding,
+        ports=batched_ports,
         flops=sum(op.flops for op in members), vector_ops=sum(op.vector_ops for op in members),
         matrix_flops_typed=_batch_matrix_terms(members),
         hbm_bytes=batched_hbm,
@@ -340,8 +431,8 @@ def batch_general_mla_ops(
     if any(attention.attention_contract.present for attention in attentions) and not native_call.present:
         return outputs
     sequences = tuple(seq for attention in attentions for seq in attention.sequences)
-    first_shape = members[0].semantic_shape
-    total_q = sum(int(op.semantic_shape[0]) for op in members)
+    member_dims = tuple(_mla_member_dims(op) for op in members)
+    total_q = sum(item[0] for item in member_dims)
     geometries = tuple(attn.indexed_attention_geometry for attn in attentions)
     geometry: Slot[AttentionIndexGeometry] = EMPTY_SLOT
     if geometries[0].present and all(item.present for item in geometries):
@@ -365,13 +456,13 @@ def batch_general_mla_ops(
             cache_read_bytes=Slot.of(sum(item.value.cache_read_bytes.value_or(0.0) for item in plans)),
             score_flops=Slot.of(sum(item.value.score_flops.value_or(0.0) for item in plans)),
         ))
-    max_kv = max(int(op.semantic_shape[1]) for op in members)
-    sem_shape = (total_q, max_kv, *first_shape[2:])
-    loc_kv = sum(int(op.local_shape[1]) for op in members)
-    loc_shape = (total_q, loc_kv, *members[0].local_shape[2:])
+    max_kv = max(item[1] for item in member_dims)
+    loc_kv = sum(item[2] for item in member_dims)
+    _, _, _, heads, qk_dim, v_dim = member_dims[0]
     attention = replace(
         _extend_attention_view(first_op, total_q),
         query_rows=Slot.of(total_q), physical_query_rows=Slot.of(total_q),
+        context_rows=Slot.of(loc_kv),
         attention_batch=Slot.of(len(members)), sequences=sequences, indexed_attention_geometry=geometry,
         logical_pairs=Slot.of(sum(item.logical_pairs.value for item in attentions))
         if all(item.logical_pairs.present for item in attentions) else EMPTY_SLOT,
@@ -383,21 +474,83 @@ def batch_general_mla_ops(
         kv_sweeps=Slot.of(sum(item.kv_sweeps.value_or(0) for item in attentions)),
         attention_traffic_plan=plan,
         cert_kv_hbm_read_bytes=Slot.of(sum(item.cert_kv_hbm_read_bytes.value_or(0.0) for item in attentions)),
+        sequences_include_query=Slot.of(True),
+    )
+    out_dt = parse_dtype_code(first_op.dtype)
+    q_dt = first_op.quant.query_dtype.value_or(out_dt)
+    view_kv_dt = (
+        attention.attention_tensor_view.value.key.value.dtype
+        if (attention.attention_tensor_view.present
+            and attention.attention_tensor_view.value.key.present
+            and attention.attention_tensor_view.value.key.value.dtype.present)
+        else EMPTY_SLOT
+    )
+    kv_dt = first_op.quant.kv_cache_dtype.value_or(view_kv_dt.value_or(out_dt))
+    unabsorbed = attention.unabsorbed_mla_prefill.value_or(False)
+    kv_heads = heads if unabsorbed else 1
+    ssa = LogicalGraphBuilder(
+        layer_idx=first_op.layer, role=_logical_role(first_op.phase),
+        stage=first_op.stage, requests=reqs,
+    )
+    q_val = ssa.input("q", (total_q, heads, qk_dim), q_dt)
+    k_val = ssa.input("k", (loc_kv, kv_heads, qk_dim), kv_dt)
+    v_val = ssa.input("v", (loc_kv, kv_heads, v_dim), kv_dt)
+    ssa.attention(
+        q_val, k_val, v_val, kind="attention", v_head_dim=v_dim,
+        output_dtype=Slot.of(out_dt), return_lse=("lse" in first_op.returns),
+        global_kv_rows=Slot.of(max_kv),
+        name=prefix + ".latent_attention_batch", recipe="latent_attention0",
+    )
+    (bridged,) = ssa.emit_op_spec_bridge()
+    view_out = (
+        (attention.attention_tensor_view.value.output.value,)
+        if (attention.attention_tensor_view.present
+            and attention.attention_tensor_view.value.output.present
+            and attention.attention_tensor_view.value.output.value.shape.present)
+        else bridged.ports.tensor_outputs
+    )
+    req_shapes = tuple(
+        RequestShapeRecord(view.request_id, (view.q_len, view.context)) for view in views if view.request_id in reqs
+    )
+    batched_ports = (
+        replace(
+            first_op.ports,
+            tensor_inputs=bridged.ports.tensor_inputs,
+            tensor_outputs=view_out,
+            output_layout=bridged.ports.output_layout,
+            request_shapes=req_shapes,
+        )
+        if unabsorbed
+        else replace(
+            first_op.ports,
+            tensor_outputs=view_out,
+            output_layout=bridged.ports.output_layout,
+            request_shapes=req_shapes,
+        )
     )
     batched = replace(
-        first_op, op_id=prefix + ".latent_attention_batch",
-        recipe="latent_attention0", requests=reqs, deps=deps,
-        semantic_shape=sem_shape, local_shape=loc_shape,
-        padded_shape=sem_shape, launch_shape=sem_shape,
+        bridged,
+        phase=first_op.phase,
+        deps=deps,
+        dtype=first_op.dtype,
+        layout=first_op.layout,
+        returns=first_op.returns,
+        stream=first_op.stream,
+        source_boundary=first_op.source_boundary,
+        precision_abi=first_op.precision_abi,
+        semantics=first_op.semantics,
+        capture=first_op.capture,
+        provenance=first_op.provenance,
+        notes=first_op.notes,
+        quant=first_op.quant,
+        sharding=first_op.sharding,
         flops=sum(op.flops for op in members), matrix_flops_typed=_batch_matrix_terms(members),
         vector_ops=sum(op.vector_ops for op in members),
         hbm_bytes=sum(op.hbm_bytes for op in members),
         mte2_bytes=sum(op.mte2_bytes for op in members),
         mte3_bytes=sum(op.mte3_bytes for op in members),
         execution=replace(first_op.execution, attention=attention, kernels=_batch_kernel_spans(members)),
-        ports=replace(first_op.ports, request_shapes=tuple(
-            RequestShapeRecord(view.request_id, (view.q_len, view.context)) for view in views if view.request_id in reqs
-        )),
+        ports=batched_ports,
     )
     first_idx = next(i for i, op in enumerate(ops) if op.op_id in ids)
     ops[:] = [op for op in ops if op.op_id not in ids]

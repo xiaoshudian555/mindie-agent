@@ -48,8 +48,8 @@ CANN_ENTRY_SYMBOL = re.compile(r"aclnn[A-Z][A-Za-z0-9_]*\Z")
 CANN_COMPAT_EXPORT = "simulate_aclnn_call"
 CANN_COMPAT_EXPORT_FILES = {SIM / name for name in ("__init__.py", "public/__init__.py", "public/api.py")}
 ABI_DECLARATION_FILES = {SIM / path for path in (
-    "backends/abi_registry.py", "hub/abi_resolver.py", "export/matrix_projection.py",
-    "prediction/call_builders.py", "public/formula_sdk.py",
+    "backends/abi_registry.py", "hub/abi_resolver.py", "hub/abi/descriptors.py",
+    "export/matrix_projection.py", "prediction/call_builders.py", "public/formula_sdk.py",
     "optimization/abi_attribution.py", "prediction/results.py",
 )}
 EVIDENCE_CATALOG = SIM / "catalog/implementation_evidence.py"

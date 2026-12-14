@@ -68,22 +68,14 @@ def test_real_repo_ratchet_gates_zero_violations_and_exact_baselines() -> None:
     assert measured["AG022"]["by_file"] == dict(AG022_MAX_BY_FILE) == {}
     assert measured["AG023"]["total"] == AG023_MAX_TOTAL == 0
     assert measured["AG023"]["by_file"] == dict(AG023_MAX_BY_FILE) == {}
-    assert measured["AG024"]["total"] == AG024_MAX_TOTAL == 59
-    assert measured["AG024"]["by_file"] == dict(AG024_MAX_BY_FILE)
-    assert measured["AG025"]["parallel_shape_total"] == AG025_MAX_PARALLEL_SHAPE_TOTAL == 228
-    assert measured["AG025"]["opspec_calls_total"] == AG025_MAX_OPSPEC_CALLS_TOTAL == 33
-    assert measured["AG025"]["by_file"] == dict(AG025_MAX_BY_FILE)
+    assert measured["AG024"]["total"] == AG024_MAX_TOTAL == 0
+    assert measured["AG024"]["by_file"] == dict(AG024_MAX_BY_FILE) == {}
+    assert measured["AG025"]["parallel_shape_total"] == AG025_MAX_PARALLEL_SHAPE_TOTAL == 0
+    assert measured["AG025"]["opspec_calls_total"] == AG025_MAX_OPSPEC_CALLS_TOTAL == 0
+    assert measured["AG025"]["by_file"] == dict(AG025_MAX_BY_FILE) == {}
 
     zero_violations = check_ratchet_gates(REPO_ROOT, ceilings=RatchetCeilings.zero())
-    expected_total = (
-        AG021_MAX_TOTAL
-        + AG022_MAX_TOTAL
-        + AG023_MAX_TOTAL
-        + AG024_MAX_TOTAL
-        + AG025_MAX_PARALLEL_SHAPE_TOTAL
-        + AG025_MAX_OPSPEC_CALLS_TOTAL
-    )
-    assert len(zero_violations) == expected_total
+    assert zero_violations == []
 
 
 @pytest.mark.tier1
@@ -112,6 +104,9 @@ def test_ratchet_cli_default_and_measure_json() -> None:
     assert payload["AG021-INH"]["total"] == AG021_MAX_TOTAL == 0
     assert payload["AG022"]["total"] == AG022_MAX_TOTAL == 0
     assert payload["AG023"]["total"] == AG023_MAX_TOTAL == 0
+    assert payload["AG024"]["total"] == AG024_MAX_TOTAL == 0
+    assert payload["AG025"]["parallel_shape_total"] == AG025_MAX_PARALLEL_SHAPE_TOTAL == 0
+    assert payload["AG025"]["opspec_calls_total"] == AG025_MAX_OPSPEC_CALLS_TOTAL == 0
 
 
 @pytest.mark.tier0
@@ -359,7 +354,7 @@ def test_ag024_opspec_and_declared_work_reads_with_work_terms_exclusion(tmp_path
 
     _write_module(
         tmp_path,
-        "mindie_agent/sim/hub/lowering.py",
+        "mindie_agent/sim/hub/lowering/compile.py",
         """def lower(op, dense, left, right, kernel):
     x = op.flops + op.mte2_bytes + op.mte3_bytes + op.vector_ops
     y = dense.hbm_bytes + left.flops + right.mte3_bytes
@@ -398,11 +393,60 @@ def plan_leaf(op, cond):
     violations = check_ratchet_gates(
         tmp_path, ceilings=RatchetCeilings.zero(), rules=frozenset({RULE_AG024})
     )
-    lowering_hits = [v for v in violations if v.path.as_posix() == "mindie_agent/sim/hub/lowering.py"]
+    lowering_hits = [v for v in violations if v.path.as_posix() == "mindie_agent/sim/hub/lowering/compile.py"]
     bad_leaf_hits = [v for v in violations if v.path.as_posix() == "mindie_agent/sim/prediction/operators/bad/leaf.py"]
     assert len(lowering_hits) == 9
     assert len(bad_leaf_hits) == 8
     assert [v.line for v in bad_leaf_hits] == [4, 6, 9, 12, 14, 19, 21, 22]
+
+
+@pytest.mark.tier0
+def test_ag024_expanded_hub_and_operator_shape_and_cost_firewall(tmp_path: Path) -> None:
+    """Expanded AG024 bans legacy cost scalars in all hub/+operators/ and legacy shapes in non-lowering hub/+operators/."""
+    _write_module(
+        tmp_path,
+        "mindie_agent/sim/hub/spine.py",
+        """def rewrite(op, mix, candidate):
+    cost = op.hbm_bytes + mix.mte3_bytes
+    shapes = (op.local_shape, candidate.padded_shape, op.launch_shape, op.semantic_shape)
+    flat = (op.rows, op.hidden_size, op.heads, op.kv_heads, op.head_dim)
+    return cost, shapes, flat
+""",
+    )
+    _write_module(
+        tmp_path,
+        "mindie_agent/sim/prediction/operators/demo/leaf.py",
+        """def plan_leaf(op, up):
+    return (op.local_shape, up.semantic_shape, op.batch_size, op.seq_len, op.cols, op.k_dim, op.flops)
+""",
+    )
+    _write_module(
+        tmp_path,
+        "mindie_agent/sim/hub/lowering/geometry.py",
+        """def lower(op):
+    # Legacy shape transition under hub/lowering/ stays exempt, while cost scalars stay banned.
+    return op.local_shape, op.mte2_bytes
+""",
+    )
+    _write_module(
+        tmp_path,
+        "mindie_agent/sim/hub/abi/resolver.py",
+        """def resolve(op):
+    # Non-lowering hub/abi/ must reject both legacy shapes and cost scalars.
+    return op.local_shape, op.mte3_bytes
+""",
+    )
+    violations = check_ratchet_gates(
+        tmp_path, ceilings=RatchetCeilings.zero(), rules=frozenset({RULE_AG024})
+    )
+    by_file: dict[str, list[str]] = {}
+    for item in violations:
+        by_file.setdefault(item.path.as_posix(), []).append(item.message)
+    assert len(by_file["mindie_agent/sim/hub/spine.py"]) == 11
+    assert len(by_file["mindie_agent/sim/prediction/operators/demo/leaf.py"]) == 7
+    assert len(by_file["mindie_agent/sim/hub/lowering/geometry.py"]) == 1
+    assert "op.mte2_bytes" in by_file["mindie_agent/sim/hub/lowering/geometry.py"][0]
+    assert len(by_file["mindie_agent/sim/hub/abi/resolver.py"]) == 2
 
 
 @pytest.mark.tier0

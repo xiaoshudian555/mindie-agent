@@ -19,7 +19,12 @@ from typing import Literal, TypeAlias
 
 from mindie_agent.contracts.abi_invocation import AbiInvocationSpec
 from mindie_agent.sim.ir import ResolvedHardwareEnv
-from mindie_agent.sim.ir.bindings import FabricPortKey, FabricTier, OccurrenceKey
+from mindie_agent.sim.ir.bindings import (
+    FabricPortKey,
+    FabricTier,
+    OccurrenceKey,
+    ResolvedAbiCapability,
+)
 from mindie_agent.sim.ir.feature_plan import CaptureSegmentKey
 from mindie_agent.sim.ir.leaf_linkage import CoreType, TheoreticalLowerBound
 from mindie_agent.sim.ir.leaf_program import (
@@ -554,7 +559,7 @@ def kernel_roofline(kernel: PhysicalKernelOp, hw: ResolvedHardwareEnv, start_us:
                     native_disabled_reason: str = "no_engine_replay") -> tuple[EvaluatedKernelReceipt, KernelResourceWork]:
     """INV-ROOFLINE-UPPER-SUPPLY: bound compulsory work using physical supply."""
     leaf = program.value if program.present else None
-    work = leaf.total_work if leaf is not None else kernel.declared_work
+    work = leaf.total_work if leaf is not None else ResourceWorkTerms()
     useful = leaf.useful_flops.value if leaf and leaf.useful_flops.status == "present" else work.aic_flops
     issued_cube = _cube_time_cached(hw, work.aic_flops, cube_times)
     useful_cube = issued_cube if useful is work.aic_flops else _cube_time_cached(hw, useful, cube_times)
@@ -690,9 +695,11 @@ def kernel_roofline(kernel: PhysicalKernelOp, hw: ResolvedHardwareEnv, start_us:
         compute_floor, memory_floor, link, l_star_us=floor,
     )) if leaf else None
     timing = replay_timing.value if replay_timing.present else None
+    abi_core = (kernel.abi_binding.declared_core_type.value if isinstance(kernel.abi_binding, ResolvedAbiCapability)
+                and kernel.abi_binding.declared_core_type.present else None)
     receipt = EvaluatedKernelReceipt(
         kernel.occurrence_key, kernel.abi_binding.aclnn_symbol, kernel.family, kernel.stream_id,
-        leaf.core_type if leaf else "LAUNCH" if bound == "launch" and not floor else core,
+        abi_core or (leaf.core_type if leaf else "LAUNCH" if bound == "launch" and not floor else core),
         start_us, duration_us, floor, max(0.0, duration_us - floor), work.total_aic_flops,
         service.read_bytes, service.write_bytes, service.read_bytes + service.write_bytes,
         0 if is_host else link_bytes, ratio(cube, duration_us), ratio(hbm, duration_us),

@@ -23,7 +23,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from typing import Literal, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -48,7 +48,10 @@ from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
 from scripts.dev.audit_stage_e_launch_parity import (
     Launch,
     LaunchComparison,
+    StructuralMetricsV2,
+    aggregate_metrics_v2,
     compare_launches,
+    compare_launches_v2,
     observed_launch,
     plan_launches,
     reject_prediction_overrides,
@@ -79,6 +82,15 @@ class SiliconRow(TypedDict):
     in_dtypes: str
     out_shapes: str
     out_dtypes: str
+    acc: NotRequired[str]
+    in_formats: NotRequired[str]
+    out_formats: NotRequired[str]
+    model_id: NotRequired[str]
+    op_state: NotRequired[str]
+    block_num: NotRequired[int | None]
+    mix_block_num: NotRequired[int | None]
+    concurrent_other_stream: NotRequired[bool | None]
+    overlap_ord_span: NotRequired[list[int] | None]
 
 
 class Trace(TypedDict, total=False):
@@ -170,7 +182,9 @@ class Record(TypedDict, total=False):
     missing_symbols: dict[str, int]
     unexpected_symbols: dict[str, int]
     comparison: LaunchComparison
+    structural_v2: StructuralMetricsV2
     target_comparison: LaunchComparison
+    target_structural_v2: StructuralMetricsV2
     target_symbol_lcs: int
     target_matched_symbols: int
 
@@ -497,6 +511,15 @@ def _silicon_launches(trace: Trace, *, target_only: bool = False) -> tuple[Launc
     return tuple(observed_launch(
         row["type"], row["stream"], row["in_shapes"], row["in_dtypes"],
         row["out_shapes"], row["out_dtypes"], row["dur_us"],
+        in_formats=row.get("in_formats"),
+        out_formats=row.get("out_formats"),
+        core_type=row.get("acc"),
+        model_id=row.get("model_id"),
+        op_state=row.get("op_state"),
+        block_num=row.get("block_num"),
+        mix_block_num=row.get("mix_block_num"),
+        concurrent_other_stream=row.get("concurrent_other_stream"),
+        overlap_ord_span=row.get("overlap_ord_span"),
     ) for row in rows)
 
 
@@ -670,6 +693,7 @@ def evaluate_entry(entry: Entry) -> Record:
             _fill_timing(record["timing"], ev, rank, is_spec)
         simulated = plan_launches(ev.physical_plan, ev.evaluated_origin, rank)
         comparison = compare_launches(simulated, silicon)
+        structural_v2 = compare_launches_v2(simulated, silicon)
         sim_symbols = tuple(launch.symbol for launch in simulated)
         sil_symbols = tuple(launch.symbol for launch in silicon)
         predicted_counts, observed_counts = Counter(sim_symbols), Counter(sil_symbols)
@@ -678,6 +702,7 @@ def evaluate_entry(entry: Entry) -> Record:
         record.update({
             "status": "PASS",
             "comparison": comparison,
+            "structural_v2": structural_v2,
             "passed": comparison["passed"],
             "matched_symbols": symbol_overlap,
             "symbol_lcs": symbol_lcs,
@@ -688,10 +713,12 @@ def evaluate_entry(entry: Entry) -> Record:
             sil_target = _silicon_launches(entry["trace"], target_only=True)
             sim_target = _target_plan_launches(ev, rank)
             t_cmp = compare_launches(sim_target, sil_target)
+            t_v2 = compare_launches_v2(sim_target, sil_target)
             t_sim_s = tuple(launch.symbol for launch in sim_target)
             t_sil_s = tuple(launch.symbol for launch in sil_target)
             record.update({
                 "target_comparison": t_cmp,
+                "target_structural_v2": t_v2,
                 "target_symbol_lcs": compare_launches(t_sim_s, t_sil_s)["lcs_length"],
                 "target_matched_symbols": (Counter(t_sim_s) & Counter(t_sil_s)).total(),
             })
@@ -758,6 +785,7 @@ def _parity_slice(records: list[Record]) -> dict[str, object]:
     obs = sum(r["comparison"]["observed_launches"] for r in compared)
     sim = sum(r["comparison"]["predicted_launches"] for r in compared)
     denom = max(obs, sim)
+    v2_items = [r["structural_v2"] for r in compared if "structural_v2" in r]
     return {
         "count": len(compared),
         "exact_ordered_matches": sum(r["comparison"]["exact_ordered_match"] for r in compared),
@@ -765,6 +793,7 @@ def _parity_slice(records: list[Record]) -> dict[str, object]:
         "signature_lcs_ratio": round(sig_lcs / denom, 5) if denom else None,
         "observed_launches": obs,
         "simulated_launches": sim,
+        "structural_v2": aggregate_metrics_v2(v2_items) if v2_items else None,
     }
 
 
@@ -844,12 +873,14 @@ def summarize(records: list[Record]) -> dict[str, object]:
         t_obs = sum(r["target_comparison"]["observed_launches"] for r in mtp_target_rows)
         t_sim = sum(r["target_comparison"]["predicted_launches"] for r in mtp_target_rows)
         t_den = max(t_obs, t_sim)
+        t_v2_items = [r["target_structural_v2"] for r in mtp_target_rows if "target_structural_v2" in r]
         parity_by_slice["MTP_target_only"] = {
             "count": len(mtp_target_rows),
             "symbol_ordered_lcs_ratio": round(t_sym / t_den, 5) if t_den else None,
             "signature_lcs_ratio": round(t_sig / t_den, 5) if t_den else None,
             "observed_launches": t_obs,
             "simulated_launches": t_sim,
+            "structural_v2": aggregate_metrics_v2(t_v2_items) if t_v2_items else None,
         }
 
     ts_timing = [r["timing"] for r in positive if r["tier"] == "TS" and "timing" in r and r["status"] == "PASS"]
@@ -887,6 +918,7 @@ def summarize(records: list[Record]) -> dict[str, object]:
         "NGP_rejected": sum(r["status"] in {"NGP_REJECTED", "NGP_WRONG_REJECTION"} for r in negatives),
         "NGP_expected_rejection": sum(r["passed"] for r in negatives),
         "ordered_parity": parity_by_slice,
+        "structural_v2": aggregate_metrics_v2([r["structural_v2"] for r in compared if "structural_v2" in r]),
         "top_missing_symbols": missing_symbols.most_common(15),
         "top_unexpected_symbols": unexpected_symbols.most_common(15),
         "top_first_divergences": [

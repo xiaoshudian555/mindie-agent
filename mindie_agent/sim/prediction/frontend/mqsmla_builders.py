@@ -23,6 +23,7 @@ from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
 from mindie_agent.sim.ir.domain_types import DTypeFlops, SymbolName, dtype_flop_entries
 from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, MlaParams, PagedAttentionParams
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import (
     AttentionTensorView,
     AttentionTrafficPlan,
@@ -67,6 +68,7 @@ from mindie_agent.sim.prediction.frontend.mqsmla_abi_declaration import (
     supported_heads,
     verify_mqsmla_abi,
 )
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.abi import OperandPortSig
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import JsonValue, project_json
@@ -282,6 +284,18 @@ def _aggregate_member_kernels(members: Sequence[OpSpec]) -> Slot[KernelExecution
     )
     q_lens = Slot.of(tuple(query for kernels in all_kernels for query in kernels.q_lens.value)) if paired else EMPTY_SLOT
     return Slot.of(replace(all_kernels[0], q_lens=q_lens))
+
+
+def _logical_role(phase: str) -> LogicalRole:
+    match phase:
+        case "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify":
+            return phase
+        case "draft_prefill":
+            return "draft"
+        case "denoise_step":
+            return "denoise"
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
 
 
 def _aggregate_member_attention(
@@ -635,10 +649,35 @@ def lower_attention(
         native_call=Slot.of(native), native_source=Slot.of(source), execution_core=Slot.of("mix"),
         abi_id=Slot.of(matched_abi) if matched_abi else EMPTY_SLOT,
     )
+    mqs_op_id = prefix + (".sparse_flash_mla" if bf16_sparse else ".mqsmla")
+    mqs_recipe = "sparse_flash_mla" if bf16_sparse else RECIPE
+    ssa = LogicalGraphBuilder(
+        layer_idx=anchor.layer, role=_logical_role(anchor.phase),
+        stage=anchor.stage, requests=reqs,
+    )
+    q_val = ssa.input("q", query, DTypeCode.BF16, producer=NodeId(anchor.deps[0]))
+    ssa.attention(
+        q_val, kind="attention", v_head_dim=MQSMLA_HEAD_WIDTH,
+        output_dtype=Slot.of(DTypeCode.BF16), kv_layout=op_enums.parse_tensor_layout(kv_layout),
+        attention_contract=attention.attention_contract,
+        name=mqs_op_id, recipe=mqs_recipe,
+    )
+    (bridged,) = ssa.emit_op_spec_bridge()
     result = replace(
-        anchor, op_id=prefix + (".sparse_flash_mla" if bf16_sparse else ".mqsmla"),
-        recipe="sparse_flash_mla" if bf16_sparse else RECIPE, requests=reqs, deps=dependencies,
-        semantic_shape=query, local_shape=query, padded_shape=query, launch_shape=query,
+        bridged,
+        phase=anchor.phase,
+        deps=dependencies,
+        dtype=anchor.dtype,
+        layout=anchor.layout,
+        returns=anchor.returns,
+        stream=anchor.stream,
+        precision_abi=anchor.precision_abi,
+        semantics=anchor.semantics,
+        capture=anchor.capture,
+        provenance=anchor.provenance,
+        notes=anchor.notes,
+        quant=anchor.quant,
+        sharding=anchor.sharding,
         flops=sum(op.flops for op in members), matrix_flops_typed=_aggregate_member_matrix_flops(members),
         vector_ops=sum(op.vector_ops for op in members),
         hbm_bytes=sum(op.hbm_bytes for op in members), mte2_bytes=sum(op.mte2_bytes for op in members),
@@ -646,9 +685,14 @@ def lower_attention(
         execution=replace(
             anchor.execution, attention=attention, lowering=lowering, kernels=_aggregate_member_kernels(members),
         ),
-        ports=replace(anchor.ports, request_shapes=tuple(
-            RequestShapeRecord(view.request_id, (view.q_len, view.context)) for view in views if view.request_id in reqs
-        )),
+        ports=replace(
+            anchor.ports,
+            tensor_outputs=bridged.ports.tensor_outputs,
+            output_layout=bridged.ports.output_layout,
+            request_shapes=tuple(
+                RequestShapeRecord(view.request_id, (view.q_len, view.context)) for view in views if view.request_id in reqs
+            ),
+        ),
     )
     ops[:] = [op for op in ops if op.op_id not in ids]
     ops.append(result)

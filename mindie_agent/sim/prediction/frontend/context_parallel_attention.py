@@ -34,14 +34,15 @@ from mindie_agent.sim.ir.affine_legalize import (
     AffinePortReference,
     is_contiguous_slice,
 )
-from mindie_agent.sim.ir.bindings import DTypeCode, PortName, parse_dtype_code
-from mindie_agent.sim.ir.domain_types import SymbolName
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
+from mindie_agent.sim.ir.domain_types import OpFamilyId, SymbolName
 from mindie_agent.sim.ir.leaf_specs import (
     AttentionKernelSpec,
     ContextParallelParams,
     MlaParams,
     PagedAttentionParams,
 )
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import (
     AttentionTensorView,
     RequestShapeRecord,
@@ -51,6 +52,7 @@ from mindie_agent.sim.ir.op_domain_contracts import (
     AttentionIndexGeometry,
     DeclarationSource,
     TensorGeometry,
+    TensorLayoutDeclaration,
 )
 from mindie_agent.sim.ir.op_execution_contracts import (
     NativeAttentionContract,
@@ -72,6 +74,7 @@ from mindie_agent.sim.prediction.frontend.sparse_mla_builders import (
     bind_nope_c8_attention_op,
 )
 from mindie_agent.sim.prediction.runtime.l2_residency import AdmissionMemoryView
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder, SsaBridgePhase
 from mindie_agent.sim.prediction.tensors import affine_index
 from mindie_agent.sim.prediction.values.typed import produced_values
 from mindie_agent.sim.schema.case import Software
@@ -424,6 +427,18 @@ def _float_sfa_ports(
     return tuple(ports[0].value for ports in candidates.values() if len(ports) == 1 and ports[0].present)
 
 
+def _cp_attn_ssa_phase(phase: str) -> tuple[LogicalRole, SsaBridgePhase]:
+    if phase == "draft_prefill":
+        return "draft", "draft_prefill"
+    if phase == "denoise_step":
+        return "denoise", "denoise_step"
+    match phase:
+        case "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify":
+            return phase, phase
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
+
+
 def bind_float_sparse_attention(
     ops: list[OpSpec], outputs: Sequence[str], *, model: ModelSpec, plan: LayerPlan,
     views: Sequence[RequestView], runtime: Software | None,
@@ -484,13 +499,27 @@ def bind_float_sparse_attention(
             insertions.append((index, meta_op))
             ops[index] = bound_op
             continue
-        float_caller = cann_symbols.SparseFlashAttentionVllm if nope_sparse else cann_symbols.SparseFlashAttention
+        float_caller = cann_symbols.SparseFlashAttentionVllm
+        query_tokens = sum(seq.query for seq in sequences) or rows
+        out_shape = (query_tokens, heads, plan.kv_lora_rank)
+        out_layout = TensorLayoutDeclaration(
+            shape=Slot.of(out_shape),
+            storage_shape=Slot.of((max(rows, query_tokens), heads, plan.kv_lora_rank)),
+        )
+        out_geom = TensorGeometry(
+            PortName("output"),
+            Slot.of(parse_dtype_code(op.dtype or model.activation_dtype)),
+            Slot.of(out_shape),
+            layout=Slot.of(out_layout),
+        )
         ops[index] = replace(
             op, recipe=PAIRED_SFA_FLOAT_RECIPE,
-            launch_shape=(rows, heads, plan.kv_lora_rank),
-            ports=replace(op.ports, request_shapes=request_shapes, affine_realizations=_float_sfa_ports(
-                op, ops, runtime, caller=float_caller,
-            )),
+            ports=replace(
+                op.ports, request_shapes=request_shapes,
+                tensor_outputs=op.ports.tensor_outputs or (out_geom,),
+                output_layout=op.ports.output_layout if op.ports.output_layout.present else Slot.of(out_layout),
+                affine_realizations=_float_sfa_ports(op, ops, runtime, caller=float_caller),
+            ),
             execution=replace(
                 op.execution,
                 lowering=replace(op.execution.lowering, native_kind=Slot.of(SymbolName(float_caller))),
@@ -597,12 +626,40 @@ def paired_sfa_attention_batch(
         plan, sequences=sequences, local_pairs=Slot.of(local_pairs), score_flops=Slot.of(flops),
         physical_query_rows=Slot.of(phys_rows), physical_heads=Slot.of(launch_heads),
     ))
+    role, bridge_phase = _cp_attn_ssa_phase(anchor.phase)
+    batch_builder = LogicalGraphBuilder(
+        prefix=b.prefix, layer_idx=anchor.layer, role=role, stage=anchor.stage, requests=anchor.requests,
+    )
+    act_code = parse_dtype_code(b.model.activation_dtype)
+    q_val = batch_builder.input("q", (shape[0], heads, plan.kv_lora_rank + plan.qk_rope_head_dim), act_code)
+    batch_builder.attention(
+        q_val, kind="mla", v_head_dim=plan.kv_lora_rank, output_dtype=Slot.of(act_code),
+        kv_layout="PA_BSND", attention_contract=native_contract,
+        physical_query_rows=Slot.of(phys_rows), physical_heads=Slot.of(launch_heads),
+        name="latent_attention_batch", recipe=recipe, stream=anchor.stream, capture=anchor.capture,
+    )
+    (bridged_batch,) = batch_builder.emit_op_spec_bridge(phase=bridge_phase)
+    extra_anchor_inputs = tuple(p for p in anchor.ports.tensor_inputs if p.port.value not in {"q", "query"})
+    use_tnd = attention_view.kind.text_or("") in {"", "paged_gqa"}
+    batch_outputs = (
+        tuple(replace(p, layout=p.layout.map(lambda lay: replace(lay, format=lay.format or "TND"))) for p in bridged_batch.ports.tensor_outputs)
+        if use_tnd else bridged_batch.ports.tensor_outputs
+    )
+    batch_out_layout = (
+        bridged_batch.ports.output_layout.map(lambda lay: replace(lay, format=lay.format or "TND"))
+        if use_tnd else bridged_batch.ports.output_layout
+    )
     batch = replace(
-        anchor, op_id=b.prefix + ".latent_attention_batch",
-        recipe=recipe,
+        bridged_batch, family=anchor.family, dtype=anchor.dtype, layout=anchor.layout,
+        returns=anchor.returns, notes=anchor.notes, precision_abi=anchor.precision_abi,
+        quant=anchor.quant, semantics=anchor.semantics, provenance=anchor.provenance,
+        ports=replace(
+            anchor.ports,
+            tensor_inputs=(*bridged_batch.ports.tensor_inputs, *extra_anchor_inputs),
+            tensor_outputs=batch_outputs,
+            output_layout=batch_out_layout,
+        ),
         source_boundary="kernel" if native_packed else "",
-        semantic_shape=shape, local_shape=shape, padded_shape=physical_shape,
-        launch_shape=physical_shape,
         deps=tuple(dict.fromkeys((dep for op in members for dep in op.deps), False)),
         flops=flops, vector_ops=SOFTMAX_VECTOR_OPS_PER_PAIR * local_pairs * launch_heads,
         hbm_bytes=sum(op.hbm_bytes for op in members) + extra_output,
@@ -790,7 +847,11 @@ def expand_dcp_lse_eager_kernels(
          ("res_fp32",), ""),
     ))
     l2_view = AdmissionMemoryView({0: max(0, int(l2_bytes))})
-    emitted: list[OpSpec] = []
+    role, bridge_phase = _cp_attn_ssa_phase(op.phase)
+    eager_builder = LogicalGraphBuilder(
+        layer_idx=op.layer, role=role, stage=op.stage, requests=op.requests,
+    )
+    eager_meta: list[tuple[tuple[str, ...], str, float, float, float, float, str]] = []
     for suffix, deps, dt, numel, vops, reads, write_spec, retire_bufs, vsub in specs:
         rd_total = sum(nb for _, nb in reads)
         wr_buf, wr_total, priv_ws, live_out = write_spec
@@ -806,12 +867,21 @@ def expand_dcp_lse_eager_kernels(
         )
         for dead_buf in retire_bufs:
             l2_view.retire_workspace(ReuseKey(0, dead_buf, 0, "dcp_lse_eager"))
-        emitted.append(OpSpec(
-            _cid(suffix), "vector", op.phase, op.stage, op.layer, op.requests,
-            (numel,), (numel,), (numel,), (numel,),
-            deps=deps, dtype=dt, stream=op.stream,
-            vector_ops=float(vops), mte2_bytes=float(rd_total), mte3_bytes=float(wr_total),
-            hbm_bytes=hbm_total,
+        dt_code = parse_dtype_code(dt)
+        in_val = eager_builder.input("x", (numel,), dt_code)
+        eager_builder.native_vector(
+            ((PortName("x"), in_val),), family=OpFamilyId("vector"),
+            output_dtype=Slot.of(dt_code), extra_deps=tuple(NodeId(d) for d in deps),
+            name=_cid(suffix), recipe="", stream=op.stream,
+        )
+        eager_meta.append((deps, dt, float(vops), float(rd_total), float(wr_total), hbm_total, vsub))
+    emitted: list[OpSpec] = []
+    for bridged, (deps, dt, vops_f, rd_f, wr_f, hbm_f, vsub) in zip(
+        eager_builder.emit_op_spec_bridge(phase=bridge_phase), eager_meta, strict=True,
+    ):
+        emitted.append(replace(
+            bridged, recipe="", deps=deps, dtype=dt,
+            vector_ops=vops_f, mte2_bytes=rd_f, mte3_bytes=wr_f, hbm_bytes=hbm_f,
             sharding=replace(op.sharding, cp=Slot.of(cp)),
             execution=replace(
                 op.execution, lowering=OpLoweringContract(

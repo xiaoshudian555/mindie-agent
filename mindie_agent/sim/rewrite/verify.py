@@ -8,9 +8,10 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Mechanical verification of rewrite plans and replay evidence.
+"""Mechanical verification of rewrite plans and replay evidence over SSA LogicalOpNodes.
 
-[Role] Report structural legality, capacity, overlap, conservation and bounds.
+[Role] Report structural legality, capacity, overlap, conservation and bounds over
+  one pure SSA ``LogicalOpNode`` core backed by ``ir/graph_rewriter.py``.
 [Invariants] Virtual intervals and memory peaks are measured per placement.
   A certified lower bound above replay wall time is a soundness failure.
 [Timeouts & Locks] Bounded by the graph and supplied evidence, with no locks.
@@ -23,7 +24,6 @@ from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, S
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from fractions import Fraction
-from functools import partial
 from graphlib import CycleError, TopologicalSorter
 from itertools import combinations, pairwise
 from math import fsum, isclose, isfinite, ulp
@@ -45,6 +45,7 @@ from typing import (
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import domain_id_text
 from mindie_agent.sim.ir.ceiling_ir import DualBoundCertificate, EventDagSpec
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_contracts import OpShardingContract
 from mindie_agent.sim.ir.op_extended_contracts import RewriteExecutionDeclaration
 from mindie_agent.sim.ir.op_semantics import (
@@ -79,7 +80,7 @@ from mindie_agent.sim.prediction.runtime.accel_tables import (
     MAX_U as ACCEL_MAX_U,
 )
 from mindie_agent.sim.prediction.runtime.engine import ACTIVE_DEADLINE_MONO
-from mindie_agent.sim.prediction.runtime.tile_solver import TileCandidate, TilePipelineSpec
+from mindie_agent.sim.prediction.runtime.tile_solver import TilePipelineSpec
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import DatapathCapabilitySpec
 from mindie_agent.sim.schema.hardware import Device
@@ -107,43 +108,64 @@ from .apply import (
     PrefetchLease,
     ResolvedScenario,
     TemplateBinding,
-    _check_stream,
-    _convex,
-    _dependencies,
+    _check_stream_logical,
     _die,
     _lane_pool_unit_ids,
+    _node_dependencies,
+    _node_successors,
+    _nodes_convex,
     _path,
-    _solve_tiles,
-    _successors,
-    _topological,
-    replay_ops,
+    _solve_tiles_logical,
+    _topological_nodes,
+    replay_nodes_logical,
 )
 from .catalog_replay import (
     _CatalogMemo as CatalogReplayMemo,
 )
 from .catalog_replay import (
-    _memoized_catalog_lowering,
+    _memoized_catalog_lowering_logical,
     bind_memoized_catalog_recipe,
+    bind_memoized_catalog_recipe_logical,
 )
 from .dual_cert import (
     ResourceChoiceProgram,
-    build_dual_inputs_from_scenario,
+    build_dual_inputs_logical,
     check_optimality_certificate,
     summary_matches_canonical,
 )
 from .reload_bounds import compute_compulsory_hbm_cut, measure_logical_bytes
 from .schema import FuseRegion, HoistOrDeduplicate, QuantizeContract, SelectTemplate
-from .step_compiler import PreparedStep, _PrimitiveTrainingStore
+from .step_compiler import (
+    LogicalRankNodes,
+    PreparedStep,
+    _BridgeWork,
+    _extract_logical_ranks,
+    _node_family_label,
+    _PrimitiveTrainingStore,
+    ensure_logical_node,
+    logical_node_to_opspec,
+    node_deps,
+    node_dtype,
+    node_flops,
+    node_hbm_bytes,
+    node_implementation_id,
+    node_link_bytes,
+    node_link_scope,
+    node_matrix_flops,
+    node_mte2_bytes,
+    node_mte3_bytes,
+    node_precision_abi,
+    node_shape,
+    node_vector_ops,
+    opspecs_to_logical_nodes,
+)
 
 if TYPE_CHECKING:
     from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
     from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
     from mindie_agent.sim.prediction.runtime.state import _TaskTraceRecord
-    from mindie_agent.sim.prediction.runtime.tile_solver import TileSolution
     from mindie_agent.sim.primitives.schema import PrimitiveTable
-    from mindie_agent.sim.templates.contracts import (
-        FusedRegionSummary,
-    )
+    from mindie_agent.sim.templates.contracts import FusedRegionSummary
 
 occurrence_transport_bound_ms = CanonicalOriginSpine.occurrence_transport_bound_ms
 step_transport_bound_ms = CanonicalOriginSpine.step_transport_bound_ms
@@ -155,8 +177,6 @@ pack_step_transport_obligations = CanonicalOriginSpine.pack_step_transport_oblig
 resolve_step_transport_obligations = CanonicalOriginSpine.resolve_step_transport_obligations
 bind_stream_owners = CanonicalOriginSpine.bind_stream_owners
 proportional_coupled_placement = CanonicalOriginSpine.proportional_coupled_placement
-operator_costs = CanonicalOriginSpine.replay_operator_costs
-_ReplayPrograms = CanonicalOriginSpine.ReplayPrograms
 _ReplayContext: TypeAlias = CanonicalOriginSpine.ReplayContext
 
 _EMPTY_REWRITE = RewriteExecutionDeclaration()
@@ -172,14 +192,15 @@ _NON_MATRIX_IMPLEMENTATIONS = frozenset({
 })
 _MATRIX_SERVICE_PREFIXES = ("matrix@", "cube@", "simt@")
 _TRANSFER_SERVICE = MappingProxyType({"mte2": ("mte2@", "mte2_aic@", "mte2_aiv@"), "hbm": ("memory@",)})
-_TEMPLATE_SERVICE = MappingProxyType({**_TRANSFER_SERVICE, "cube": _MATRIX_SERVICE_PREFIXES,
-                     "vector": ("vector@",), "mte3": ("mte3@",), "link": ("link:", "port:")})
+_TEMPLATE_SERVICE = MappingProxyType({
+    **_TRANSFER_SERVICE, "cube": _MATRIX_SERVICE_PREFIXES,
+    "vector": ("vector@",), "mte3": ("mte3@",), "link": ("link:", "port:"),
+})
 _COHORT_PREFIX = "rewrite_cohort"
 
 
 _Site = tuple[int, str]
 _Interval = tuple[float, float]
-_Graphs = Mapping[int, tuple[OpSpec, ...]]
 _WorkTotals = dict[tuple[str, str], float]
 _Service = dict[str, float]
 _StagePhysicalKey = tuple[int, tuple[Hashable, ...]]
@@ -222,25 +243,57 @@ class _ReplayStageProfile(Protocol):
     def datapath(self) -> DatapathCapabilitySpec | None: ...
 
 
-_ServiceReplay = tuple[Mapping[int, Sequence[OpSpec]], _ReplayPrograms, _ReplayPrograms, _ReplayContext, float | None]
+_SiteServicePricer: TypeAlias = Callable[
+    [Mapping[str, Mapping[int, Sequence[OpSpec]]], Sequence[StreamPlan] | None],
+    dict[_Site, _Service],
+]
+_ServiceReplay = tuple[
+    Mapping[int, Sequence[OpSpec]], _SiteServicePricer, _SiteServicePricer, _ReplayContext, float | None,
+]
 _Scope = Literal["archetype", "full"]
 _EvaluationInput = TypeVar("_EvaluationInput")
 
 _scenario_die: Callable[[ResolvedScenario, int, int], Device] = _die
 _scenario_path: Callable[[ResolvedScenario, int, int], DatapathCapabilitySpec] = _path
-_order_ops: Callable[[Mapping[str, OpSpec]], tuple[OpSpec, ...]] = _topological
-_op_dependencies: Callable[[Sequence[OpSpec], StreamPlan | None], dict[str, set[str]]] = _dependencies
-_op_successors: Callable[[Sequence[OpSpec]], dict[str, list[str]]] = _successors
-_solve_op_tiles: Callable[
-    [ResolvedScenario, int, OpSpec, TilePipelineSpec, StreamPlan | None], tuple[TileSolution, TileCandidate]
-] = _solve_tiles
+
+
+def _scenario_ssa_ranks(
+    scenario: ResolvedScenario,
+) -> tuple[tuple[LogicalRankNodes, ...], dict[_Site, _BridgeWork], dict[_Site, OpSpec]]:
+    return _extract_logical_ranks(scenario.logical_nodes, scenario.atomic_ops)
+
+
+def _applied_ssa_ranks(
+    applied: AppliedPlan,
+) -> tuple[tuple[LogicalRankNodes, ...], dict[_Site, _BridgeWork], dict[_Site, OpSpec]]:
+    return _extract_logical_ranks(applied.logical_nodes, applied.executable)
+
+
+def resolve_catalog_recipe_logical(
+    scenario: ResolvedScenario,
+    replica: int,
+    atomic_nodes: Sequence[LogicalOpNode],
+    node: LogicalOpNode,
+    template: TemplateBinding | None,
+    applied: AppliedPlan,
+    stream: StreamPlan | None,
+    memo: CatalogReplayMemo,
+    *,
+    atomic_work_map: Mapping[str, _BridgeWork] = MappingProxyType({}),
+    node_work: _BridgeWork | None = None,
+) -> tuple[CanonicalOriginSpine.ReplayRecipe, FusedRegionSummary] | None:
+    """Bind the SSA replay recipe and canonical region summary used by verification."""
+    return bind_memoized_catalog_recipe_logical(
+        scenario, replica, atomic_nodes, node, template, applied, stream, memo,
+        atomic_work_map=atomic_work_map, node_work=node_work,
+    )
 
 
 def resolve_catalog_recipe(
     scenario: ResolvedScenario, atomic_entry: RankOps, op: OpSpec, template: TemplateBinding | None,
     applied: AppliedPlan, stream: StreamPlan | None, memo: CatalogReplayMemo,
 ) -> tuple[CanonicalOriginSpine.ReplayRecipe, FusedRegionSummary] | None:
-    """Bind the replay recipe and the canonical region summary used by verification."""
+    """# TEMP_B2_TO_B4_BRIDGE: bind replay recipe and summary via pure SSA catalog replay."""
     return bind_memoized_catalog_recipe(scenario, atomic_entry, op, template, applied, stream, memo)
 
 
@@ -262,35 +315,36 @@ def _verify_region_summary_bindings(
         for binding in applied.template_bindings
         if binding.target_op not in members
     )
+    applied_ranks, applied_work, _ = _applied_ssa_ranks(applied)
+    atomic_ranks, atomic_work, _ = _scenario_ssa_ranks(scenario)
     bound: dict[tuple[str, tuple[str, ...]], set[tuple[int, int, int]]] = defaultdict(set)
-    for rank in applied.executable:
-        for op in rank.ops:
-            if op.op_id in members and (op.op_id not in fusions or op.family == "rewrite_fused"):
-                die = _scenario_die(scenario, rank.replica, op.stage).rank
-                bound[op.op_id, members[op.op_id]].add((rank.replica, op.stage, die))
+    for replica, nodes in applied_ranks:
+        for node in nodes:
+            if node.op_id in members and (node.op_id not in fusions or node.semantic_kind == "rewrite_fused"):
+                die = _scenario_die(scenario, replica, node.stage).rank
+                bound[node.op_id, members[node.op_id]].add((replica, node.stage, die))
     memo = {} if catalog_memo is None else catalog_memo
-    templates = {
-        (binding.replica, binding.target_op): binding
-        for binding in applied.template_bindings
-    }
-    atomic = {entry.replica: entry for entry in scenario.atomic_ops}
+    templates = {(binding.replica, binding.target_op): binding for binding in applied.template_bindings}
+    atomic_by_rank = dict(atomic_ranks)
     streams = {stream.rank: stream for stream in applied.streams}
     needed_ids = {s.region_id for s in summaries}
     canonical: dict[tuple[int, int, str], FusedRegionSummary] = {}
-    for entry in applied.executable:
-        rank_atomic = atomic.get(entry.replica)
+    for replica, nodes in applied_ranks:
+        rank_atomic = atomic_by_rank.get(replica)
         if rank_atomic is None:
             continue
-        stream = streams.get(entry.replica)
-        for op in entry.ops:
-            if op.op_id not in needed_ids:
+        stream = streams.get(replica)
+        rank_atomic_work = {oid: w for (rep, oid), w in atomic_work.items() if rep == replica}
+        for node in nodes:
+            if node.op_id not in needed_ids:
                 continue
-            resolved = _memoized_catalog_lowering(
-                scenario, rank_atomic, op, templates.get((entry.replica, op.op_id)), applied, stream, memo,
-                need_program=False,
+            resolved = _memoized_catalog_lowering_logical(
+                scenario, replica, rank_atomic, node, templates.get((replica, node.op_id)),
+                applied, stream, memo, need_program=False,
+                atomic_work_map=rank_atomic_work, node_work=applied_work.get((replica, node.op_id)),
             )
             if resolved is not None:
-                canonical[entry.replica, op.stage, op.op_id] = resolved[2]
+                canonical[replica, node.stage, node.op_id] = resolved[2]
     for summary in summaries:
         work_sites = {(item.replica, item.pp_stage, item.die) for item in summary.semantic_work}
         dies = {item.die for group in (summary.read_obligations, summary.write_obligations) for item in group}
@@ -423,8 +477,7 @@ def _interval_union(intervals: Iterable[_Interval]) -> list[_Interval]:
 def compute_overlap_pct(intervals_x: Iterable[_Interval], intervals_y: Iterable[_Interval]) -> float | None:
     """Compute intersection length divided by the smaller busy-union length."""
     x, y = _interval_union(intervals_x), _interval_union(intervals_y)
-    denominator = min(fsum(end - start for start, end in x),
-                      fsum(end - start for start, end in y))
+    denominator = min(fsum(end - start for start, end in x), fsum(end - start for start, end in y))
     if not denominator:
         return None
     i = j = 0
@@ -440,22 +493,22 @@ def compute_overlap_pct(intervals_x: Iterable[_Interval], intervals_y: Iterable[
     return 100 * fsum(intersections) / denominator
 
 
-def _ancestor_graph(
-    ops: Sequence[OpSpec], stream: StreamPlan | None = None,
-) -> tuple[tuple[OpSpec, ...], dict[str, set[str]], dict[str, int], dict[str, int]]:
-    """Compute topological order, deps, and transitive ancestor bitmasks in O(V + E)."""
-    by_id = {op.op_id: op for op in ops}
-    ordered = _order_ops(by_id)
-    deps_map = _op_dependencies(ordered, stream)
-    bit = {op.op_id: 1 << idx for idx, op in enumerate(ordered)}
-    anc: dict[str, int] = {}
-    for op in ordered:
+def _ancestor_graph_logical(
+    nodes: Sequence[LogicalOpNode], stream: StreamPlan | None = None,
+) -> tuple[tuple[LogicalOpNode, ...], dict[str, set[str]], dict[str, int], dict[str, int]]:
+    """Compute topological order, deps, and transitive ancestor bitmasks over SSA nodes."""
+    by_id = {node.op_id: node for node in nodes}
+    ordered = _topological_nodes(by_id)
+    dependencies = _node_dependencies(ordered, stream)
+    bit = {node.op_id: 1 << idx for idx, node in enumerate(ordered)}
+    anc: defaultdict[str, int] = defaultdict(int)
+    for node in ordered:
         mask = 0
-        for dep in deps_map.get(op.op_id, ()):
+        for dep in dependencies.get(node.op_id, ()):
             if dep in bit:
-                mask |= bit[dep] | anc.get(dep, 0)
-        anc[op.op_id] = mask
-    return ordered, deps_map, bit, anc
+                mask |= bit[dep] | anc[dep]
+        anc[node.op_id] = mask
+    return ordered, dependencies, bit, dict(anc)
 
 
 def _boundary_order_by_region(applied: AppliedPlan) -> dict[str, dict[str, int]]:
@@ -497,7 +550,7 @@ class AlgebraicTrait(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class OpTraitInfo:
-    """Minimal structural commutativity traits derived purely from typed ``OpSpec`` fields."""
+    """Minimal structural commutativity traits derived purely from typed SSA fields."""
 
     trait: AlgebraicTrait
     collective_op: Literal["", "SUM", "CONCAT", "PERMUTE"] = ""
@@ -512,22 +565,27 @@ _COLLECTIVE_ALGEBRA: Mapping[str, Literal["SUM", "CONCAT", "PERMUTE"]] = Mapping
 })
 
 
-def classify_op_traits(op: OpSpec) -> OpTraitInfo:
-    """Classify the declared algebra and keep opaque operators behind a barrier."""
-    declaration = op.execution.rewrite.value_or(_EMPTY_REWRITE)
-    precision = op.precision_abi
+def classify_node_traits_logical(
+    node: LogicalOpNode, *, work: _BridgeWork | None = None,
+) -> OpTraitInfo:
+    """Classify declared algebra of one SSA ``LogicalOpNode``; keep opaque nodes behind a barrier."""
+    declaration = node.execution.rewrite.value_or(_EMPTY_REWRITE)
+    precision = node_precision_abi(node, work)
     is_prec_sens = precision.present and bool(
-        precision.value.explicit_cast_on_entry or precision.value.explicit_cast_on_exit)
-    semantics = op.semantics.value if op.semantics.present else None
-    if declaration.state_effect.value_or(False) or op.execution.attention.cache_visible.value_or(False):
+        precision.value.explicit_cast_on_entry or precision.value.explicit_cast_on_exit
+    )
+    semantics = node.semantics.value if node.semantics.present else None
+    if declaration.state_effect.value_or(False) or node.execution.attention.cache_visible.value_or(False):
         return OpTraitInfo(AlgebraicTrait.STATEFUL_RECURRENT, is_precision_sensitive=is_prec_sens)
     match semantics:
         case RecurrentSemantics():
             return OpTraitInfo(AlgebraicTrait.STATEFUL_RECURRENT, is_precision_sensitive=is_prec_sens)
         case CollectiveSemantics():
-            return OpTraitInfo(AlgebraicTrait.ASSOCIATIVE_COLLECTIVE,
-                               collective_op=_COLLECTIVE_ALGEBRA[semantics.collective_kind],
-                               is_precision_sensitive=is_prec_sens or semantics.reduction.present)
+            return OpTraitInfo(
+                AlgebraicTrait.ASSOCIATIVE_COLLECTIVE,
+                collective_op=_COLLECTIVE_ALGEBRA[semantics.collective_kind],
+                is_precision_sensitive=is_prec_sens or semantics.reduction.present,
+            )
         case AttentionSemantics() | SparseIndexerSemantics():
             return OpTraitInfo(AlgebraicTrait.ATTENTION_CORE, is_nonlinear=True, is_precision_sensitive=is_prec_sens)
         case LinearSemantics():
@@ -541,8 +599,11 @@ def classify_op_traits(op: OpSpec) -> OpTraitInfo:
                 term.kind in {"compare", "select"} or term.operation not in {"add", "sub", "neg", "expand", "constant"}
                 for term in semantics.terms
             )
-            return OpTraitInfo(AlgebraicTrait.POINTWISE, is_nonlinear=nonlinear,
-                               is_precision_sensitive=is_prec_sens or any(term.conversion.present for term in semantics.terms))
+            return OpTraitInfo(
+                AlgebraicTrait.POINTWISE,
+                is_nonlinear=nonlinear,
+                is_precision_sensitive=is_prec_sens or any(term.conversion.present for term in semantics.terms),
+            )
         case NormPointwiseSemantics():
             trait = AlgebraicTrait.ROW_REDUCTION if semantics.variance_reduction.present else AlgebraicTrait.POINTWISE
             return OpTraitInfo(trait, is_nonlinear=True, is_precision_sensitive=is_prec_sens or semantics.cast_spec.present)
@@ -550,6 +611,12 @@ def classify_op_traits(op: OpSpec) -> OpTraitInfo:
             return OpTraitInfo(AlgebraicTrait.POINTWISE, is_precision_sensitive=True)
         case _:
             return OpTraitInfo(AlgebraicTrait.CONTROL_BARRIER, is_precision_sensitive=is_prec_sens)
+
+
+def classify_op_traits(op: LogicalOpNode | OpSpec) -> OpTraitInfo:
+    """# TEMP_B2_TO_B4_BRIDGE: delegate trait classification to ``classify_node_traits_logical``."""
+    node, work = ensure_logical_node(op)
+    return classify_node_traits_logical(node, work=work)
 
 
 def _is_non_commuting_pair(tr_a: OpTraitInfo, tr_b: OpTraitInfo) -> bool:
@@ -564,21 +631,21 @@ def _is_non_commuting_pair(tr_a: OpTraitInfo, tr_b: OpTraitInfo) -> bool:
     return (strict_red_a and cube_b) or (cube_a and strict_red_b) or (cube_a and cube_b)
 
 
-def _propagate_curr_trait_masks(
-    orig_ordered: Sequence[OpSpec], orig_deps: Mapping[str, set[str]],
+def _propagate_curr_trait_masks_logical(
+    orig_ordered: Sequence[LogicalOpNode], dependencies: Mapping[str, set[str]],
     traits: Mapping[str, OpTraitInfo], replacements: Mapping[str, str],
     curr_bit: Mapping[str, int],
 ) -> tuple[dict[str, int], dict[str, int], dict[str, int], dict[str, int]]:
-    """Propagate surviving current-graph trait masks along original DAG edges in O(V + E)."""
+    """Propagate surviving current-graph trait masks along original SSA DAG edges in O(V + E)."""
     own_r: dict[str, int] = {}
     own_s: dict[str, int] = {}
     own_c: dict[str, int] = {}
     own_sum: dict[str, int] = {}
-    for op in orig_ordered:
-        oid = op.op_id
+    for node in orig_ordered:
+        oid = node.op_id
         tr = traits[oid]
-        r_oid = replacements.get(oid, oid)
-        c_bit = curr_bit.get(r_oid, 0)
+        r_oid = replacements.get(oid) or oid
+        c_bit = curr_bit.get(r_oid) or 0
         own_r[oid] = c_bit if (
             tr.trait in {AlgebraicTrait.ROW_REDUCTION, AlgebraicTrait.ATTENTION_CORE} or tr.is_nonlinear
         ) else 0
@@ -590,122 +657,141 @@ def _propagate_curr_trait_masks(
             tr.trait == AlgebraicTrait.ASSOCIATIVE_COLLECTIVE and tr.collective_op == "SUM"
         ) else 0
 
-    anc_r: dict[str, int] = {}
-    anc_s: dict[str, int] = {}
-    anc_c: dict[str, int] = {}
-    anc_sum: dict[str, int] = {}
-    for op in orig_ordered:
-        oid = op.op_id
+    anc_r: defaultdict[str, int] = defaultdict(int)
+    anc_s: defaultdict[str, int] = defaultdict(int)
+    anc_c: defaultdict[str, int] = defaultdict(int)
+    anc_sum: defaultdict[str, int] = defaultdict(int)
+    for node in orig_ordered:
+        oid = node.op_id
         mr = ms = mc = msum = 0
-        for dep in orig_deps.get(oid, ()):
+        for dep in dependencies.get(oid, ()):
             if dep in own_r:
-                mr |= own_r[dep] | anc_r.get(dep, 0)
-                ms |= own_s[dep] | anc_s.get(dep, 0)
-                mc |= own_c[dep] | anc_c.get(dep, 0)
-                msum |= own_sum[dep] | anc_sum.get(dep, 0)
+                mr |= own_r[dep] | anc_r[dep]
+                ms |= own_s[dep] | anc_s[dep]
+                mc |= own_c[dep] | anc_c[dep]
+                msum |= own_sum[dep] | anc_sum[dep]
         anc_r[oid] = mr
         anc_s[oid] = ms
         anc_c[oid] = mc
         anc_sum[oid] = msum
-    return anc_r, anc_s, anc_c, anc_sum
+    return dict(anc_r), dict(anc_s), dict(anc_c), dict(anc_sum)
 
 
-def _check_algebraic_commutativity(
-    originals: Sequence[OpSpec], current_ops: Sequence[OpSpec],
-    regions: Mapping[str, tuple[str, ...]], applied: AppliedPlan, *,
-    orig_stream: StreamPlan | None = None, curr_stream: StreamPlan | None = None,
+def _check_algebraic_commutativity_logical(
+    originals: Sequence[LogicalOpNode],
+    current_nodes: Sequence[LogicalOpNode],
+    regions: Mapping[str, tuple[str, ...]],
+    applied: AppliedPlan,
+    *,
+    orig_stream: StreamPlan | None = None,
+    curr_stream: StreamPlan | None = None,
+    orig_work: Mapping[str, _BridgeWork] = MappingProxyType({}),
+    curr_work: Mapping[str, _BridgeWork] = MappingProxyType({}),
 ) -> None:
-    """[Cohesive-Pipeline] Preserve typed operand and ordering contracts through rewrite."""
+    """[Cohesive-Pipeline] Preserve typed SSA operand and ordering contracts through rewrite."""
     if not originals:
         return
-    if not regions and orig_stream == curr_stream and len(originals) == len(current_ops) and all(
-        a.op_id == b.op_id and a.deps == b.deps and a.family == b.family
+    if not regions and orig_stream == curr_stream and len(originals) == len(current_nodes) and all(
+        a.op_id == b.op_id and node_deps(a) == node_deps(b)
+        and _node_family_label(a, orig_work.get(a.op_id)) == _node_family_label(b, curr_work.get(b.op_id))
         and a.ports == b.ports and a.execution.operands == b.execution.operands
         and a.execution.matrix == b.execution.matrix and a.semantics == b.semantics
-        and a.precision_abi == b.precision_abi
-        for a, b in zip(originals, current_ops, strict=True)
+        and node_precision_abi(a, orig_work.get(a.op_id)) == node_precision_abi(b, curr_work.get(b.op_id))
+        for a, b in zip(originals, current_nodes, strict=True)
     ):
         return
-    by_id = {op.op_id: op for op in current_ops}
+    by_id = {node.op_id: node for node in current_nodes}
     replacements = {
         atom: region for region, atoms in regions.items()
         if region in by_id for atom in atoms
     }
-    traits = {op.op_id: classify_op_traits(op) for op in originals}
-    orig_ordered, orig_deps, orig_bit, orig_anc = _ancestor_graph(originals, orig_stream)
-    _, _, curr_bit, curr_anc = _ancestor_graph(current_ops, curr_stream)
+    traits = {node.op_id: classify_node_traits_logical(node, work=orig_work.get(node.op_id)) for node in originals}
+    orig_ordered, orig_deps, orig_bit, orig_anc = _ancestor_graph_logical(originals, orig_stream)
+    _, _, curr_bit, curr_anc = _ancestor_graph_logical(current_nodes, curr_stream)
     for original in originals:
         surviving = by_id.get(original.op_id)
         if surviving is not None and original.op_id not in regions:
-            if original.semantics != surviving.semantics or original.precision_abi != surviving.precision_abi:
+            if (
+                original.semantics != surviving.semantics
+                or node_precision_abi(original, orig_work.get(original.op_id))
+                != node_precision_abi(surviving, curr_work.get(surviving.op_id))
+            ):
                 raise ModelingError(f"NON_COMMUTATIVE_REWRITE:semantic_contract_changed:{original.op_id}")
-            if (original.ports.input_port_versions != surviving.ports.input_port_versions
-                    or original.ports.output_port_aliases != surviving.ports.output_port_aliases):
+            if (
+                original.ports.input_port_versions != surviving.ports.input_port_versions
+                or original.ports.output_port_aliases != surviving.ports.output_port_aliases
+            ):
                 raise ModelingError(f"NON_COMMUTATIVE_REWRITE:port_version_changed:{original.op_id}")
-        if (original.op_id not in replacements
-                or traits[original.op_id].trait not in {AlgebraicTrait.CONTROL_BARRIER, AlgebraicTrait.STATEFUL_RECURRENT}):
+        if (
+            original.op_id not in replacements
+            or traits[original.op_id].trait not in {AlgebraicTrait.CONTROL_BARRIER, AlgebraicTrait.STATEFUL_RECURRENT}
+        ):
             continue
         if not original.semantics.present:
             raise ModelingError(f"NON_COMMUTATIVE_REWRITE:opaque_region_member:{original.op_id}")
     ordered_sites = {AlgebraicTrait.CONTROL_BARRIER, AlgebraicTrait.STATEFUL_RECURRENT}
-    realized_ids = {op.op_id: op.op_id for op in originals} | replacements
+    realized_ids = {node.op_id: node.op_id for node in originals} | replacements
     for original in originals:
         destination = realized_ids[original.op_id]
         if destination not in curr_anc:
             continue
-        for dep in original.deps:
+        for dep in node_deps(original):
             if dep not in realized_ids:
                 continue
             source = realized_ids[dep]
-            if (source in curr_bit and source != destination
-                    and (traits[dep].trait in ordered_sites or traits[original.op_id].trait in ordered_sites)
-                    and not (curr_anc[destination] & curr_bit[source])):
+            if (
+                source in curr_bit and source != destination
+                and (traits[dep].trait in ordered_sites or traits[original.op_id].trait in ordered_sites)
+                and not (curr_anc[destination] & curr_bit[source])
+            ):
                 raise ModelingError(f"NON_COMMUTATIVE_REWRITE:opaque_or_stateful_dependency:{dep}:{original.op_id}")
     boundary_pos = _boundary_order_by_region(applied)
-    anc_r, anc_s, anc_c, anc_sum = _propagate_curr_trait_masks(
+    anc_r, anc_s, anc_c, anc_sum = _propagate_curr_trait_masks_logical(
         orig_ordered, orig_deps, traits, replacements, curr_bit,
     )
 
     sum_collectives = [
-        op.op_id for op in originals
-        if traits[op.op_id].trait == AlgebraicTrait.ASSOCIATIVE_COLLECTIVE
-        and traits[op.op_id].collective_op == "SUM"
+        node.op_id for node in originals
+        if traits[node.op_id].trait == AlgebraicTrait.ASSOCIATIVE_COLLECTIVE
+        and traits[node.op_id].collective_op == "SUM"
     ]
     nonlinear_or_red = [
-        op.op_id for op in originals
-        if traits[op.op_id].trait in {AlgebraicTrait.ROW_REDUCTION, AlgebraicTrait.ATTENTION_CORE}
-        or traits[op.op_id].is_nonlinear
+        node.op_id for node in originals
+        if traits[node.op_id].trait in {AlgebraicTrait.ROW_REDUCTION, AlgebraicTrait.ATTENTION_CORE}
+        or traits[node.op_id].is_nonlinear
     ]
     nonlinear_or_red_set = set(nonlinear_or_red)
 
-    # Guard 1: Never fuse or push NONLINEAR_NORM / ROW_REDUCTION across ASSOCIATIVE_COLLECTIVE(SUM).
     for n_id in nonlinear_or_red:
-        rn = replacements.get(n_id, n_id)
+        rn = replacements.get(n_id) or n_id
         if rn not in curr_bit:
             continue
         rn_bit = curr_bit[rn]
         if anc_sum[n_id] & rn_bit:
             for c_id in sum_collectives:
-                if c_id != n_id and replacements.get(c_id, c_id) == rn and (orig_anc[n_id] & orig_bit[c_id]):
+                rc_same = replacements.get(c_id) or c_id
+                if c_id != n_id and rc_same == rn and (orig_anc[n_id] & orig_bit[c_id]):
                     raise ModelingError(f"NON_COMMUTATIVE_REWRITE:collective_sum_fusion:{c_id}:{n_id}")
         if (anc_sum[n_id] & ~rn_bit) & ~curr_anc[rn]:
             for c_id in sum_collectives:
-                rc = replacements.get(c_id, c_id)
+                rc = replacements.get(c_id) or c_id
+                rn_anc = curr_anc.get(rn) or 0
                 if (
                     c_id != n_id and rc != rn and rc in curr_bit
                     and (orig_anc[n_id] & orig_bit[c_id])
-                    and not (curr_anc.get(rn, 0) & curr_bit[rc])
+                    and not (rn_anc & curr_bit[rc])
                 ):
                     raise ModelingError(f"NON_COMMUTATIVE_REWRITE:collective_sum_reorder:{n_id}_before_{c_id}")
 
     for c_id in sum_collectives:
-        rc = replacements.get(c_id, c_id)
+        rc = replacements.get(c_id) or c_id
         if rc not in curr_bit:
             continue
         rc_bit = curr_bit[rc]
         if rc in boundary_pos and (anc_r[c_id] & rc_bit):
             pos = boundary_pos[rc]
-            for n_id in regions.get(rc, ()):
+            rc_members = regions.get(rc) or ()
+            for n_id in rc_members:
                 if (
                     n_id != c_id and n_id in nonlinear_or_red_set
                     and (orig_anc[c_id] & orig_bit[n_id])
@@ -714,28 +800,28 @@ def _check_algebraic_commutativity(
                     raise ModelingError(f"NON_COMMUTATIVE_REWRITE:collective_sum_reorder:{c_id}_before_{n_id}")
         if (anc_r[c_id] & ~rc_bit) & ~curr_anc[rc]:
             for n_id in nonlinear_or_red:
-                rn = replacements.get(n_id, n_id)
+                rn = replacements.get(n_id) or n_id
+                rc_anc = curr_anc.get(rc) or 0
                 if (
                     c_id != n_id and rc != rn and rn in curr_bit
                     and (orig_anc[c_id] & orig_bit[n_id])
-                    and not (curr_anc.get(rc, 0) & curr_bit[rn])
+                    and not (rc_anc & curr_bit[rn])
                 ):
                     raise ModelingError(f"NON_COMMUTATIVE_REWRITE:collective_sum_reorder:{c_id}_before_{n_id}")
 
-    # Guard 2: Never reverse causal order across non-commuting reductions or Cube boundaries.
     guarded = [
-        op.op_id for op in originals
-        if traits[op.op_id].trait in {
+        node.op_id for node in originals
+        if traits[node.op_id].trait in {
             AlgebraicTrait.ROW_REDUCTION,
             AlgebraicTrait.ATTENTION_CORE,
             AlgebraicTrait.BILINEAR_MATMUL,
         }
-        or traits[op.op_id].is_nonlinear
-        or traits[op.op_id].is_precision_sensitive
+        or traits[node.op_id].is_nonlinear
+        or traits[node.op_id].is_precision_sensitive
     ]
     guarded_set = set(guarded)
     for b_id in guarded:
-        rb = replacements.get(b_id, b_id)
+        rb = replacements.get(b_id) or b_id
         if rb not in curr_bit:
             continue
         tr_b = traits[b_id]
@@ -748,19 +834,20 @@ def _check_algebraic_commutativity(
             req |= anc_s[b_id] | anc_c[b_id]
         if (req & ~curr_bit[rb]) & ~curr_anc[rb]:
             for a_id in guarded:
-                ra = replacements.get(a_id, a_id)
+                ra = replacements.get(a_id) or a_id
+                rb_anc = curr_anc.get(rb) or 0
                 if (
                     a_id != b_id and ra != rb and ra in curr_bit
                     and (orig_anc[b_id] & orig_bit[a_id])
                     and _is_non_commuting_pair(traits[a_id], tr_b)
-                    and not (curr_anc.get(rb, 0) & curr_bit[ra])
+                    and not (rb_anc & curr_bit[ra])
                 ):
                     raise ModelingError(f"NON_COMMUTATIVE_REWRITE:non_commuting_reorder:{b_id}_before_{a_id}")
 
     for rid, pos in boundary_pos.items():
         if rid not in by_id:
             continue
-        r_atoms = [aid for aid in regions.get(rid, ()) if aid in guarded_set and aid in pos]
+        r_atoms = [aid for aid in (regions.get(rid) or ()) if aid in guarded_set and aid in pos]
         for a_id in r_atoms:
             tr_a = traits[a_id]
             for b_id in r_atoms:
@@ -787,50 +874,59 @@ def _structure(scenario: ResolvedScenario, applied: AppliedPlan) -> None:
     except CycleError as error:
         raise ModelingError("CREDIT_CYCLE:zero_credit_wait") from error
 
-    original = {rank.replica: rank.ops for rank in scenario.atomic_ops}
+    atomic_ranks, atomic_work, _ = _scenario_ssa_ranks(scenario)
+    applied_ranks, applied_work, applied_orig = _applied_ssa_ranks(applied)
+    original = dict(atomic_ranks)
     orig_streams = {stream.rank: stream for stream in scenario.stream_plans}
     streams = {stream.rank: stream for stream in applied.streams}
     regions = applied.absorbed_by_region()
     seen: set[str] = set()
-    for rank in applied.executable:
-        by_id = {op.op_id: op for op in rank.ops}
-        if len(by_id) != len(rank.ops):
+    for replica, nodes in applied_ranks:
+        by_id = {node.op_id: node for node in nodes}
+        if len(by_id) != len(nodes):
             raise ModelingError("rewrite_duplicate_operator")
-        _order_ops(by_id)
-        originals = original.get(rank.replica, ())
-        atom_ids = {op.op_id for op in originals}
+        _topological_nodes(by_id)
+        originals = original.get(replica) or ()
+        atom_ids = {node.op_id for node in originals}
         claimed: set[str] = set()
         for region in regions.keys() & by_id.keys():
             atoms = set(regions[region])
-            if not atoms or atoms - atom_ids or claimed & atoms or not _convex(originals, atoms):
+            if not atoms or atoms - atom_ids or claimed & atoms or not _nodes_convex(originals, atoms):
                 raise ModelingError(f"NON_CONVEX_REGION:{region}")
             claimed.update(atoms)
             seen.add(region)
-        _check_algebraic_commutativity(
-            originals, rank.ops, regions, applied,
-            orig_stream=orig_streams.get(rank.replica),
-            curr_stream=streams.get(rank.replica),
+        rank_orig_work = {oid: w for (rep, oid), w in atomic_work.items() if rep == replica}
+        rank_curr_work = {oid: w for (rep, oid), w in applied_work.items() if rep == replica}
+        _check_algebraic_commutativity_logical(
+            originals, nodes, regions, applied,
+            orig_stream=orig_streams.get(replica),
+            curr_stream=streams.get(replica),
+            orig_work=rank_orig_work,
+            curr_work=rank_curr_work,
         )
-        original_users = _op_successors(originals) if applied.in_place_aliases else {}
-        replacements = {atom: region for region, atoms in regions.items()
-                        if region in by_id for atom in atoms}
+        original_users = _node_successors(originals) if applied.in_place_aliases else {}
+        replacements = {
+            atom: region for region, atoms in regions.items()
+            if region in by_id for atom in atoms
+        }
         for alias in applied.in_place_aliases:
             source, writer = alias.source_id, alias.writer_id
             if writer not in by_id:
                 continue
-            pending = list(by_id[writer].deps)
-            predecessors = set()
+            pending = list(node_deps(by_id[writer]))
+            predecessors: set[str] = set()
             while pending:
                 key = pending.pop()
                 if key in by_id and key not in predecessors:
                     predecessors.add(key)
-                    pending.extend(by_id[key].deps)
+                    pending.extend(node_deps(by_id[key]))
             for reader in original_users.get(source, ()):
                 surviving = replacements.get(reader, reader)
                 if surviving in by_id and surviving != writer and surviving not in predecessors:
                     raise ModelingError(f"ALIAS_CONFLICT:{source}:{writer}:{reader}")
-        if rank.replica in streams:
-            _check_stream(rank.ops, streams[rank.replica])
+        if replica in streams:
+            rank_orig_ops = {oid: op for (rep, oid), op in applied_orig.items() if rep == replica}
+            _check_stream_logical(nodes, streams[replica], work_map=rank_curr_work, orig_map=rank_orig_ops)
     if seen != regions.keys():
         raise ModelingError("NON_CONVEX_REGION:missing_executable_region")
     if len(streams) != len(applied.streams) or streams.keys() - original.keys():
@@ -914,7 +1010,6 @@ def _is_execution_evidence(value: _ExecutionSummary) -> TypeGuard[_ExecutionEvid
 _CohortSpans = dict[int, tuple[_Interval, ...]]
 
 
-# Replay evidence can be attached independently by step evaluation producers.
 @runtime_checkable
 class _ExecutionEvidenceSource(Protocol):
     @property
@@ -965,18 +1060,39 @@ def _representative_cohorts(cohorts: Mapping[_Site, _CohortSpans]) -> dict[str, 
     return {op_id: cohorts[replica, op_id] for replica, op_id in sorted(cohorts, reverse=True)}
 
 
-def _replay_evaluation(
-    scenario: ResolvedScenario, graphs: Mapping[int, Sequence[OpSpec]], report: _ReplayReport, graph_id: str,
-    tier: Tier, prepared: PreparedStep | None = None, *, scenario_sha256: str = "",
-    plan_sha256: str = "", extra_pipelines: tuple[FusedPipelineDescriptor, ...] = (),
+def _replay_evaluation_logical(
+    scenario: ResolvedScenario,
+    graphs: Mapping[int, Sequence[LogicalOpNode]],
+    report: _ReplayReport,
+    graph_id: str,
+    tier: Tier,
+    prepared: PreparedStep | None = None,
+    *,
+    scenario_sha256: str = "",
+    plan_sha256: str = "",
+    extra_pipelines: tuple[FusedPipelineDescriptor, ...] = (),
+    work_by_site: Mapping[_Site, _BridgeWork] = MappingProxyType({}),
+    orig_by_site: Mapping[_Site, OpSpec] = MappingProxyType({}),
 ) -> _ReplayEvaluation:
-    index = {(replica, op.op_id): op for replica, ops in graphs.items() for op in ops}
-    rows = []
+    """[Cohesive-Pipeline] Assemble typed ``_ReplayEvaluation`` over SSA ``LogicalOpNode`` graphs."""
+    del prepared
+    node_index: dict[_Site, LogicalOpNode] = {
+        (replica, node.op_id): node for replica, nodes in graphs.items() for node in nodes
+    }
+    work_index: dict[_Site, _BridgeWork] = dict(work_by_site)
+    op_index: dict[_Site, OpSpec] = {
+        site: logical_node_to_opspec(node, original=orig_by_site.get(site), work=work_index.get(site))
+        for site, node in node_index.items()
+    }
     prepared_ops: Mapping[_Site, OpSpec] = report.get("prepared_ops") or {}
     for site, op in prepared_ops.items():
-        if site in index and isinstance(op, OpSpec):
-            index[site] = op
-    timeline = tuple(row for row in report["timeline"] if (row["replica"], row["op_id"]) in index)
+        if site in node_index and isinstance(op, OpSpec):
+            p_node, p_work = ensure_logical_node(op)
+            node_index[site] = p_node
+            if p_work is not None:
+                work_index[site] = p_work
+            op_index[site] = op
+    timeline = tuple(row for row in report["timeline"] if (row["replica"], row["op_id"]) in node_index)
     occurrences = {}
     for row in timeline:
         replica, op_id, stage = row["replica"], row["op_id"], row["stage"]
@@ -994,14 +1110,14 @@ def _replay_evaluation(
         _, _, tail = tail.partition(":")
         keys = tail.split(":")
         for count in range(len(keys), 0, -1):
-            node = (int(replica_tag[1:]), ":".join(keys[:count]))
-            if node in index:
-                service[node].extend(spans)
+            site_key = (int(replica_tag[1:]), ":".join(keys[:count]))
+            if site_key in node_index:
+                service[site_key].extend(spans)
                 break
-    for event in report.get("events", ()):
+    for event in report.get("events") or ():
         if not event.get("serviced"):
             continue
-        event_name = str(event.get("task", ""))
+        event_name = str(event.get("task") or "")
         replica_tag, _, tail = event_name.partition(":")
         if not replica_tag.startswith("r"):
             continue
@@ -1009,7 +1125,7 @@ def _replay_evaluation(
         keys = tail.split(":")
         for count in range(len(keys), 0, -1):
             candidate = (int(replica_tag[1:]), ":".join(keys[:count])) if replica_tag[1:].isdigit() else None
-            if candidate is not None and candidate in index:
+            if candidate is not None and candidate in node_index:
                 start_ms, end_ms = event["start_ms"], event["end_ms"]
                 if not isinstance(start_ms, (int, float)) or not isinstance(end_ms, (int, float)):
                     raise ModelingError("rewrite_replay_service_interval_invalid")
@@ -1023,19 +1139,29 @@ def _replay_evaluation(
                     cohorts[candidate][int(cohort)].append(span)
                 break
     arch_tag = resolve_arch_family_tag(scenario.case)
+    op_graphs = {
+        rep: tuple(op_index[rep, node.op_id] for node in nodes)
+        for rep, nodes in graphs.items()
+    }
     obs_by_occ, reshard_by_occ = resolve_step_transport_obligations(
-        scenario.case, {rank: tuple(ops) for rank, ops in graphs.items()}, {"execution": report.get("execution", {})},
+        scenario.case, op_graphs, {"execution": report.get("execution") or {}},
     )
+    rows = []
     for ordinal, row in enumerate(timeline):
         occ = occurrences[row["id"]]
-        op = index[occ.replica, occ.op_id]
+        site = (occ.replica, occ.op_id)
+        node = node_index[site]
+        nw = work_index.get(site)
+        op = op_index[site]
         preds = tuple(occurrences[dep] for dep in row["predecessors"] if dep in occurrences)
-        spans = service.get((occ.replica, occ.op_id), ())
+        spans = service[site]
         ready = row["ready_ms"]
         start = min((span_start for span_start, _ in spans), default=ready)
         end = row["complete_ms"]
         isolated = row.get("isolated_ms")
-        impl_val = str(row.get("program") or row["recipe"])
+        row_tag = str(row.get("recipe") or "")
+        impl_tag = row_tag or node_implementation_id(node)
+        impl_val = str(row.get("program") or impl_tag)
         kb = resolve_operator_kernel_binding(
             op, family=str(row["family"]), implementation=impl_val, arch_family=arch_tag,
         )
@@ -1044,30 +1170,42 @@ def _replay_evaluation(
         frozen_obligation = freeze_json(project_json(raw_ob)) if raw_ob is not None else None
         rows.append(OperatorSequenceRow(
             occ, ordinal, row["family"], impl_val, preds,
-            row["stream"], op.local_shape, op.dtype, _work_items(op),
+            row["stream"], node_shape(node, nw), node_dtype(node, nw), _work_items(op),
             Metric.unobserved() if ready is None else Metric.present(ready),
             Metric.unobserved() if start is None else Metric.present(start),
             Metric.unobserved() if end is None else Metric.present(end),
             Metric.unobserved() if isolated is None else Metric.present(isolated),
-            kernel_binding=EMPTY_SLOT if kb is None else Slot.of(kb),
-            precision_abi=op.precision_abi,
-            recipe=op.recipe,
-            op_spec=EMPTY_SLOT if op is None else Slot.of(op),
-            transport_obligations=Slot.of(frozen_obligation) if isinstance(frozen_obligation, FrozenJsonMapping) else EMPTY_SLOT,
-            reshard_action=EMPTY_SLOT if (raw_reshard_action := reshard_by_occ.get(occ)) is None else Slot.of(raw_reshard_action),
-            transport_bound_ms=((Metric.unobserved() if (raw_transport_bound_ms := ob_bound[0]) is None else Metric.present(raw_transport_bound_ms)) if ob_bound is not None else (Metric.unobserved())),
+            EMPTY_SLOT,
+            EMPTY_SLOT if kb is None else Slot.of(kb),
+            node_precision_abi(node, nw),
+            impl_tag,
+            op_spec=Slot.of(op),
+            transport_obligations=(
+                Slot.of(frozen_obligation) if isinstance(frozen_obligation, FrozenJsonMapping) else EMPTY_SLOT
+            ),
+            reshard_action=(
+                EMPTY_SLOT if (raw_reshard_action := reshard_by_occ.get(occ)) is None else Slot.of(raw_reshard_action)
+            ),
+            transport_bound_ms=(
+                (Metric.unobserved() if (raw_b := ob_bound[0]) is None else Metric.present(raw_b))
+                if ob_bound is not None else Metric.unobserved()
+            ),
         ))
-    pipelines = extra_pipelines
-    evidence = report.get("execution", {})
+    evidence = report.get("execution") or {}
     if not _is_execution_evidence(evidence):
         raise ModelingError("rewrite_replay_execution_evidence_invalid")
-    cohort_replicas = {node: {cohort: tuple(spans) for cohort, spans in groups.items()}
-                       for node, groups in cohorts.items()}
+    cohort_replicas = {
+        site_key: {cohort: tuple(spans) for cohort, spans in groups.items()}
+        for site_key, groups in cohorts.items()
+    }
     step_transport_obs = pack_step_transport_obligations(obs_by_occ)
+    raw_wave = _wave_breakdown_from_report({"wave_breakdown": report.get("wave_breakdown")})
+    native_steps = evidence.get("native_steps")
     return _ReplayEvaluation(
-        graph_id, scenario.step, tier, report["duration_ms"], tuple(rows), pipelines,
-        EMPTY_SLOT if (raw_wave_breakdown := _wave_breakdown_from_report({"wave_breakdown": report.get("wave_breakdown")})) is None else Slot.of(raw_wave_breakdown), report.get("engine_backend") or "",
-        int(evidence.get("native_steps", 0)),
+        graph_id, scenario.step, tier, report["duration_ms"], tuple(rows), extra_pipelines,
+        EMPTY_SLOT if raw_wave is None else Slot.of(raw_wave),
+        report.get("engine_backend") or "",
+        int(0 if native_steps is None else native_steps),
         effective_case=EMPTY_SLOT if scenario.case is None else Slot.of(scenario.case),
         transport_obligations=step_transport_obs,
         execution_evidence=evidence,
@@ -1076,6 +1214,29 @@ def _replay_evaluation(
         cohort_replicas=cohort_replicas,
         scenario_sha256=scenario_sha256 or scenario.scenario_sha256,
         plan_sha256=plan_sha256,
+    )
+
+
+def _replay_evaluation(
+    scenario: ResolvedScenario, graphs: Mapping[int, Sequence[OpSpec]], report: _ReplayReport, graph_id: str,
+    tier: Tier, prepared: PreparedStep | None = None, *, scenario_sha256: str = "",
+    plan_sha256: str = "", extra_pipelines: tuple[FusedPipelineDescriptor, ...] = (),
+) -> _ReplayEvaluation:
+    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec rank map onto pure SSA ``_replay_evaluation_logical``."""
+    logical_graphs: dict[int, tuple[LogicalOpNode, ...]] = {}
+    work_by_site: dict[_Site, _BridgeWork] = {}
+    orig_by_site: dict[_Site, OpSpec] = {}
+    for rep, ops in graphs.items():
+        nodes, works, origs = opspecs_to_logical_nodes(ops)
+        logical_graphs[rep] = nodes
+        for oid, w in works.items():
+            work_by_site[rep, oid] = w
+        for oid, op in origs.items():
+            orig_by_site[rep, oid] = op
+    return _replay_evaluation_logical(
+        scenario, logical_graphs, report, graph_id, tier, prepared,
+        scenario_sha256=scenario_sha256, plan_sha256=plan_sha256, extra_pipelines=extra_pipelines,
+        work_by_site=work_by_site, orig_by_site=orig_by_site,
     )
 
 
@@ -1098,11 +1259,15 @@ def _combine_replays(rows: Sequence[_ReplayEvaluation]) -> _ReplayEvaluation | N
             )
             for op in row.operators
         )
-        service.update({key: tuple((start + offset, end + offset) for start, end in intervals)
-                        for key, intervals in row.service_intervals.items()})
-        cohorts.update({node: {cohort: tuple((start + offset, end + offset) for start, end in spans)
-                               for cohort, spans in groups.items()}
-                        for node, groups in row.cohort_replicas.items()})
+        service.update({
+            key: tuple((start + offset, end + offset) for start, end in intervals)
+            for key, intervals in row.service_intervals.items()
+        })
+        cohorts.update({
+            site_key: {cohort: tuple((start + offset, end + offset) for start, end in spans)
+                       for cohort, spans in groups.items()}
+            for site_key, groups in row.cohort_replicas.items()
+        })
         for key, amount in row.execution_evidence.get("serviced", {}).items():
             serviced[key] += amount
         for key, amount in row.execution_evidence.get("peak_allocated_per_unit", {}).items():
@@ -1111,11 +1276,16 @@ def _combine_replays(rows: Sequence[_ReplayEvaluation]) -> _ReplayEvaluation | N
         if isinstance(row_obs, Mapping):
             merged_obs.update(row_obs)
         offset += row.span_ms
-    evidence: _ExecutionEvidence = {**rows[0].execution_evidence, "serviced": dict(serviced), "peak_allocated_per_unit": dict(peaks)}
-    return replace(rows[0], operators=tuple(operators), span_ms=offset, service_intervals=service,
-                   cohort_intervals=_representative_cohorts(cohorts), cohort_replicas=cohorts,
-                   execution_evidence=evidence,
-                   transport_obligations=(FrozenJsonMapping(merged_obs) if merged_obs else FrozenJsonMapping()))
+    evidence: _ExecutionEvidence = {
+        **rows[0].execution_evidence, "serviced": dict(serviced), "peak_allocated_per_unit": dict(peaks),
+    }
+    return replace(
+        rows[0], operators=tuple(operators), span_ms=offset, service_intervals=service,
+        cohort_intervals=_representative_cohorts(cohorts), cohort_replicas=cohorts,
+        execution_evidence=evidence,
+        transport_obligations=(FrozenJsonMapping(merged_obs) if merged_obs else FrozenJsonMapping()),
+    )
+
 
 def _execution_evidence(step_eval: StepEvaluation | PreparedStep | None) -> _ExecutionEvidence:
     return (step_eval.execution_evidence or {}) if isinstance(step_eval, (_ReplayEvaluation, _ExecutionEvidenceSource)) else {}
@@ -1133,58 +1303,56 @@ def _capacity_checks(scenario: ResolvedScenario, applied: AppliedPlan, step_eval
     leases: dict[_Site, list[PrefetchLease]] = defaultdict(list)
     for lease in applied.prefetch_leases:
         leases[(lease.replica, lease.target_op)].append(lease)
+    applied_ranks, applied_work, applied_orig = _applied_ssa_ranks(applied)
     scope: dict[tuple[int, int], tuple[Device, DatapathCapabilitySpec, bool]] = {}
     liveness: dict[tuple[tuple[int, int], str, str | tuple[str, str]], list[tuple[float, float, int]]] = defaultdict(list)
-    for rank in applied.executable:
-        all_ops = {op.op_id: op for op in rank.ops}
-        stages = {op.stage for op in rank.ops}
+    for replica, nodes in applied_ranks:
+        all_nodes = {node.op_id: node for node in nodes}
+        stages = {node.stage for node in nodes}
         for stage in stages:
-            die = _scenario_die(scenario, rank.replica, stage)
-            path = _scenario_path(scenario, rank.replica, stage)
+            die = _scenario_die(scenario, replica, stage)
+            path = _scenario_path(scenario, replica, stage)
             simt = any(
                 declaration.uses_simt.value_or(False)
                 or declaration.tile_uses_simt.value_or(False)
                 or declaration.template_param_uses_simt.value_or(False)
                 or "simt" in domain_id_text(declaration.template_id).lower()
-                for op in rank.ops if op.stage == stage
-                for declaration in (op.execution.rewrite.value_or(_EMPTY_REWRITE),)
+                for node in nodes if node.stage == stage
+                for declaration in (node.execution.rewrite.value_or(_EMPTY_REWRITE),)
             )
-            if "l2" in dict(die.buffers):
-                buffer_units = dict(die.buffer_units)
-                if buffer_units.get("l2", 1) != 1:
-                    raise ModelingError("MULTI_POOL_CAPACITY:shared_l2_buffer_requires_one_die_owner")
-            scope[rank.replica, stage] = die, path, simt
-        for ordinal, op in enumerate(rank.ops):
-            ident = rank.replica, op.stage
+            l2_units = next((units for name, units in die.buffer_units if name == "l2"), None)
+            if any(name == "l2" for name, _ in die.buffers) and l2_units is not None and l2_units != 1:
+                raise ModelingError("MULTI_POOL_CAPACITY:shared_l2_buffer_requires_one_die_owner")
+            scope[replica, stage] = die, path, simt
+        for ordinal, node in enumerate(nodes):
+            ident = replica, node.stage
             die, path, simt = scope[ident]
-            row = rows.get((rank.replica, op.op_id))
-            # Without replay, derive a conservative interval among declared lanes.
-            lane = op.stream or MAIN_STREAM
-            fallback = (ordinal, ordinal + 1) if rank.replica not in streams else (0, 1)
+            row = rows.get((replica, node.op_id))
+            lane = node.stream or MAIN_STREAM
+            fallback = (ordinal, ordinal + 1) if replica not in streams else (0, 1)
             start, end = _span(row, default=fallback)
-            site = (rank.replica, op.op_id)
+            site = (replica, node.op_id)
             owner: str | tuple[str, str]
             if site in candidates:
-                solved, _ = _solve_op_tiles(scenario, rank.replica, op, candidates[site],
-                                         streams.get(rank.replica))
-                owners_by_lane = (bind_stream_owners(streams[rank.replica], path)
-                                  if rank.replica in streams else {})
+                solved, _ = _solve_tiles_logical(
+                    scenario, replica, node, candidates[site], streams.get(replica),
+                    work=applied_work.get(site), original=applied_orig.get(site),
+                )
+                owners_by_lane = bind_stream_owners(streams[replica], path) if replica in streams else {}
                 lane_owners = owners_by_lane.get(lane)
                 for pool_peak in solved.pool_peaks:
                     if pool_peak.owner_kind == "die" or lane_owners is None or lane_owners.isolation == "shared_cap":
                         owner = pool_peak.owner_kind
                     else:
                         owner = (pool_peak.owner_kind, lane)
-                    # Include aliases of the same physical owner in the same sweep.
                     liveness[ident, pool_peak.pool, owner].append((start, end, pool_peak.peak_bytes))
             for lease in leases.get(site, ()):
-                if lease.window_anchor_op not in all_ops:
-                    raise ModelingError(f"MULTI_POOL_CAPACITY:missing_prefetch_anchor:{op.op_id}")
-                anchor = rows.get((rank.replica, lease.window_anchor_op))
+                if lease.window_anchor_op not in all_nodes:
+                    raise ModelingError(f"MULTI_POOL_CAPACITY:missing_prefetch_anchor:{node.op_id}")
+                anchor = rows.get((replica, lease.window_anchor_op))
                 anchor_end = 0 if anchor is None else _span(anchor, default=(0, 0))[1]
                 lane_owners = (
-                    bind_stream_owners(streams[rank.replica], path).get(lane)
-                    if rank.replica in streams else None
+                    bind_stream_owners(streams[replica], path).get(lane) if replica in streams else None
                 )
                 lease_pool: str = lease.pool
                 owner_kind = "aiv" if lease_pool == "ub" else "aic"
@@ -1226,16 +1394,24 @@ def _capacity_checks(scenario: ResolvedScenario, applied: AppliedPlan, step_eval
                 raise ModelingError(f"MULTI_POOL_CAPACITY:{key}:{measured_peak}")
 
 
-def _native_preflight(scenario: ResolvedScenario, applied: AppliedPlan, step_eval: StepEvaluation | None) -> tuple[float, tuple[str, ...]]:
+def _native_preflight(
+    scenario: ResolvedScenario, applied: AppliedPlan, step_eval: StepEvaluation | None,
+) -> tuple[float, tuple[str, ...]]:
     reasons: set[str] = set()
     tasks = terms = 0
-    stages = set()
-    for rank in applied.executable:
-        for op in rank.ops:
+    stages: set[tuple[int, int]] = set()
+    applied_ranks, applied_work, _ = _applied_ssa_ranks(applied)
+    for replica, nodes in applied_ranks:
+        for node in nodes:
             tasks += 1
-            stages.add((rank.replica, op.stage))
-            terms += sum(work > 0 for work in (op.flops, op.vector_ops, op.hbm_bytes,
-                                                op.mte2_bytes, op.mte3_bytes, op.link_bytes))
+            stages.add((replica, node.stage))
+            nw = applied_work.get((replica, node.op_id))
+            terms += sum(
+                work > 0 for work in (
+                    node_flops(node, nw), node_vector_ops(node, nw), node_hbm_bytes(node, nw),
+                    node_mte2_bytes(node, nw), node_mte3_bytes(node, nw), node_link_bytes(node, nw),
+                )
+            )
     evidence = _execution_evidence(step_eval)
     resources = evidence.get("resource_units", ())
     if not resources:
@@ -1293,53 +1469,57 @@ def _active_overlap(groups: Mapping[str, Sequence[_Interval]], names: Sequence[s
 def _measured_service_intervals(
     step_eval: _EvaluationInput,
 ) -> Mapping[_Site, Sequence[_Interval]] | None:
-    if isinstance(step_eval, _ServiceIntervalSource):
-        return step_eval.service_intervals
-    return None
+    return step_eval.service_intervals if isinstance(step_eval, _ServiceIntervalSource) else None
 
 
 def _core_and_overlap(
     scenario: ResolvedScenario, applied: AppliedPlan, step_eval: StepEvaluation | None,
 ) -> tuple[float | None, str]:
-    by_rank = {entry.replica: entry.ops for entry in applied.executable}
+    applied_ranks, applied_work, _ = _applied_ssa_ranks(applied)
+    by_rank = dict(applied_ranks)
     intervals: dict[tuple[int, int], dict[str, list[_Interval]]] = defaultdict(lambda: defaultdict(list))
     measured = _measured_service_intervals(step_eval)
     for row in step_eval.operators if step_eval is not None else ():
         occurrence = row.occurrence
         span = _span(row)
         busy = ((span,) if span is not None else ()) if measured is None else measured.get(
-            (occurrence.replica, occurrence.op_id), ())
+            (occurrence.replica, occurrence.op_id), ()
+        )
         intervals[occurrence.replica, occurrence.stage][row.stream].extend(busy)
     percentages: list[float | None] = []
     for stream in applied.streams:
         assignments = dict(stream.assignments)
-        by_stage: dict[int, list[OpSpec]] = defaultdict(list)
-        for op in by_rank[stream.rank]:
-            by_stage[op.stage].append(op)
+        by_stage: dict[int, list[LogicalOpNode]] = defaultdict(list)
+        for node in by_rank[stream.rank]:
+            by_stage[node.stage].append(node)
         stage_results = []
-        for stage, ops in by_stage.items():
+        for stage, nodes in by_stage.items():
             path = _scenario_path(scenario, stream.rank, stage)
             bound = bind_stream_owners(stream, path)
-            for op in ops:
-                lane = assignments.get(op.op_id, MAIN_STREAM)
+            for node in nodes:
+                lane = assignments.get(node.op_id) or MAIN_STREAM
                 owners = bound[lane]
-                declaration = op.execution.rewrite.value_or(_EMPTY_REWRITE)
+                nw = applied_work.get((stream.rank, node.op_id))
+                declaration = node.execution.rewrite.value_or(_EMPTY_REWRITE)
                 simt = declaration.tile_uses_simt.value_or(False) or declaration.template_param_uses_simt.value_or(False)
-                aic = bool((op.flops or op.matrix_flops_typed or op.matrix_flops or declaration.requires_aic.value_or(False)) and not simt)
-                aiv = bool(op.vector_ops or declaration.requires_aiv.value_or(False) or simt)
+                aic = bool((node_flops(node, nw) or node_matrix_flops(node, nw) or declaration.requires_aic.value_or(False)) and not simt)
+                aiv = bool(node_vector_ops(node, nw) or declaration.requires_aiv.value_or(False) or simt)
                 if aic and owners.aic_limit <= 0:
-                    raise ModelingError(f"stream_zero_aic_budget:{lane}:{op.op_id}")
+                    raise ModelingError(f"stream_zero_aic_budget:{lane}:{node.op_id}")
                 if aiv and owners.aiv_limit <= 0:
-                    raise ModelingError(f"stream_zero_aiv_budget:{lane}:{op.op_id}")
+                    raise ModelingError(f"stream_zero_aiv_budget:{lane}:{node.op_id}")
                 if aic and aiv:
                     if owners.isolation == "shared_cap":
                         base_aic = owners.pool_aic or tuple(range(path.aic_count))
                         base_aiv = owners.pool_aiv or tuple(range(path.aiv_count))
-                        owners = replace(owners, pool_aic=base_aic[:owners.aic_limit],
-                                         pool_aiv=base_aiv[:owners.aiv_limit])
+                        owners = replace(
+                            owners, pool_aic=base_aic[:owners.aic_limit], pool_aiv=base_aiv[:owners.aiv_limit],
+                        )
                     aic_owners, aiv_owners = proportional_coupled_placement(owners, path, stream_id=lane)
-                    if (len(aic_owners) * path.aiv_count != len(aiv_owners) * path.aic_count
-                            or min(owners.aic_limit, owners.aiv_limit) <= 0):
+                    if (
+                        len(aic_owners) * path.aiv_count != len(aiv_owners) * path.aic_count
+                        or min(owners.aic_limit, owners.aiv_limit) <= 0
+                    ):
                         raise ModelingError(f"stream_coupled_placement_invalid:{lane}")
             if len(stream.lanes) > 1:
                 result = _active_overlap(intervals[stream.rank, stage], stream.lane_ids())
@@ -1362,13 +1542,15 @@ def _core_and_overlap(
             if cohort_replicas is not None:
                 cohort_groups = (
                     [cohort_replicas.get((tile_rep, tile.target_op), {})]
-                    if tile_rep in by_rank and any(op.op_id == tile.target_op for op in by_rank[tile_rep])
+                    if tile_rep in by_rank and any(node.op_id == tile.target_op for node in by_rank[tile_rep])
                     else []
                 )
             else:
                 cohort_groups = [cohort_intervals.get(tile.target_op, {})]
-            percentages.extend(compute_overlap_pct(groups.get(0, ()), groups.get(1, ()))
-                               for groups in cohort_groups or ({},))
+            percentages.extend(
+                compute_overlap_pct(groups.get(0, ()), groups.get(1, ()))
+                for groups in cohort_groups or ({},)
+            )
     if any(value is None for value in percentages):
         raise ModelingError("UNPROVED_OVERLAP")
     overlap = min(value for value in percentages if value is not None) if percentages else None
@@ -1377,15 +1559,28 @@ def _core_and_overlap(
     return overlap, ""
 
 
-def _work_totals(ops: Iterable[OpSpec]) -> _WorkTotals:
+def _work_totals_logical(
+    nodes: Iterable[LogicalOpNode],
+    *,
+    work_map: Mapping[str, _BridgeWork] = MappingProxyType({}),
+) -> _WorkTotals:
     work: dict[tuple[str, str], list[float]] = defaultdict(list)
-    for op in ops:
-        work["flops", ""].append(op.flops)
-        work["vector", ""].append(op.vector_ops)
-        work["link", op.link_scope].append(op.link_bytes)
-        for dtype, amount in op.matrix_flops or (((op.dtype, op.flops),) if op.flops else ()):
+    for node in nodes:
+        nw = work_map.get(node.op_id)
+        flops = node_flops(node, nw)
+        work["flops", ""].append(flops)
+        work["vector", ""].append(node_vector_ops(node, nw))
+        work["link", node_link_scope(node, nw)].append(node_link_bytes(node, nw))
+        mat = node_matrix_flops(node, nw)
+        for dtype, amount in mat or (((node_dtype(node, nw), flops),) if flops else ()):
             work["matrix", dtype].append(amount)
     return {key: fsum(values) for key, values in work.items() if any(values)}
+
+
+def _work_totals(ops: Iterable[OpSpec]) -> _WorkTotals:
+    """# TEMP_B2_TO_B4_BRIDGE: delegate work total aggregation to pure SSA core."""
+    nodes, works, _ = opspecs_to_logical_nodes(tuple(ops))
+    return _work_totals_logical(nodes, work_map=works)
 
 
 def _dropped(actual: float, expected: float, allowance: float = 0) -> bool:
@@ -1410,7 +1605,6 @@ def _hbm_service_bytes(service: Mapping[str, float], profile: _ReplayStageProfil
     read_rate = path.hbm_read_bytes_per_s.value_or(fallback * 1000) / 1000
     write_rate = path.hbm_write_bytes_per_s.value_or(fallback * 1000) / 1000
     if alpha == 1 or read_rate == write_rate:
-        # Fully coupled rows only identify total time. Use the maximum possible bytes.
         return (read + write) / (1 + alpha) * max(read_rate, write_rate)
     return ((read - alpha * write) * read_rate + (write - alpha * read) * write_rate) / (1 - alpha**2)
 
@@ -1418,15 +1612,14 @@ def _hbm_service_bytes(service: Mapping[str, float], profile: _ReplayStageProfil
 def _template_service(
     scenario: ResolvedScenario, applied: AppliedPlan, edited: set[_Site], replay: _ServiceReplay,
 ) -> list[dict[_Site, _Service]]:
-    graphs, book, baseline_book, context, deadline = replay
-    atomic: PreparedStep = scenario.atomic_step
+    graphs, price_after, price_before, _context, deadline = replay
     targets = {op_id for _, op_id in edited}
     profiles = []
     token = ACTIVE_DEADLINE_MONO.set(Slot.of(deadline) if deadline is not None else EMPTY_SLOT)
     try:
-        for ranks, recipes, streams in (
-            ({rank.replica: rank.ops for rank in scenario.atomic_ops}, baseline_book, scenario.stream_plans),
-            (graphs, book, applied.streams),
+        for ranks, price_sites, streams in (
+            ({rank.replica: rank.ops for rank in scenario.atomic_ops}, price_before, scenario.stream_plans),
+            (graphs, price_after, applied.streams),
         ):
             site_graphs: dict[str, dict[int, tuple[OpSpec, ...]]] = {
                 op_id: dict.fromkeys(ranks, ()) for op_id in targets
@@ -1434,75 +1627,92 @@ def _template_service(
             for rank, ops in ranks.items():
                 for op in ops:
                     if op.op_id in targets:
-                        site_graphs[op.op_id][rank] = replay_ops((op,))
-            price_site = partial(
-                operator_costs, atomic.case,
-                recipes=recipes, evaluation=context, stream_plans=streams or None,
-            )
-            profiles.append({(row["replica"], op_id): row["serviced"]
-                             for op_id, site in site_graphs.items()
-                             for row in price_site(site)["operators"]})
+                        node, nw = ensure_logical_node(op)
+                        cleaned = replay_nodes_logical((node,))[0]
+                        site_graphs[op.op_id][rank] = (logical_node_to_opspec(cleaned, original=op, work=nw),)
+            profiles.append(price_sites(site_graphs, streams or None))
     finally:
         ACTIVE_DEADLINE_MONO.reset(token)
     return profiles
 
 
-def _displaced_weight_mte2(op: OpSpec, amount: int) -> tuple[float, int | None]:
+def _displaced_weight_mte2_logical(
+    node: LogicalOpNode,
+    amount: int,
+    *,
+    work: _BridgeWork | None = None,
+    original: OpSpec | None = None,
+) -> tuple[float, int | None]:
     """Compute MTE2 bytes moved to prefetch DMA and remaining ``packed_weight_bytes``."""
-    mte2 = float(op.mte2_bytes)
+    mte2 = float(node_mte2_bytes(node, work))
     if mte2 <= 0.0 or amount <= 0:
         return 0.0, None
-    packed = op.quant.packed_weight_bytes.value_or(0)
+    packed = node.quant.packed_weight_bytes.value_or(0)
     if packed > 0:
-        ep = MatrixEpilogue.from_op(op)
+        # TEMP_B2_TO_B4_BRIDGE: MatrixEpilogue.from_op lives in prediction/operators (Wave B4).
+        ep = MatrixEpilogue.from_op(logical_node_to_opspec(node, original=original, work=work))
         movable = min(packed - ep.column_scale_bytes, mte2 - ep.row_scale_bytes)
         moved = min(float(amount), max(0.0, movable))
         remainder = packed - moved
         if not remainder.is_integer():
-            raise ModelingError(f"rewrite_prefetch_fractional_weight_bytes:{op.op_id}")
+            raise ModelingError(f"rewrite_prefetch_fractional_weight_bytes:{node.op_id}")
         return moved, int(remainder)
     return min(mte2, float(amount)), None
 
 
-def _verify_summary_lineage_work(
-    summary: FusedRegionSummary, atomic_by_site: Mapping[_Site, OpSpec],
+def _displaced_weight_mte2(op: LogicalOpNode | OpSpec, amount: int) -> tuple[float, int | None]:
+    """# TEMP_B2_TO_B4_BRIDGE: accept LogicalOpNode or legacy OpSpec."""
+    node, work = ensure_logical_node(op)
+    original = op if isinstance(op, OpSpec) else None
+    return _displaced_weight_mte2_logical(node, amount, work=work, original=original)
+
+
+def _verify_summary_lineage_work_logical(
+    summary: FusedRegionSummary,
+    atomic_by_site: Mapping[_Site, LogicalOpNode],
+    atomic_work: Mapping[_Site, _BridgeWork],
 ) -> None:
-    """Enforce per-``(lineage, multiplicity, dtype, unit)`` useful-work conservation."""
+    """Enforce per-``(lineage, multiplicity, dtype, unit)`` useful-work conservation over SSA nodes."""
     replicas = {item.replica for item in summary.semantic_work}
     if len(replicas) != 1:
         raise ModelingError(f"WORK_CONSERVATION_MISMATCH:{summary.region_id}:mixed_replicas")
     replica = next(iter(replicas))
-    covered = [op for oid in summary.op_ids if (op := atomic_by_site.get((replica, oid))) is not None]
+    covered = [node for oid in summary.op_ids if (node := atomic_by_site.get((replica, oid))) is not None]
     if not covered:
         return
     exp_by_unit_dtype: dict[tuple[str, str], float] = defaultdict(float)
     exp_by_unit: dict[str, float] = defaultdict(float)
     exp_by_lineage: dict[tuple[str, str, str], float] = defaultdict(float)
-    for op in covered:
-        if op.matrix_flops:
-            for dt, amount in op.matrix_flops:
+    for node in covered:
+        nw = atomic_work.get((replica, node.op_id))
+        base_dt = node_dtype(node, nw)
+        mat = node_matrix_flops(node, nw)
+        flops = node_flops(node, nw)
+        if mat:
+            for dt, amount in mat:
                 val = float(amount)
-                key_dt = str(dt or op.dtype).strip().lower()
+                key_dt = str(dt or base_dt).strip().lower()
                 exp_by_unit_dtype["matrix_mac", key_dt] += val
                 exp_by_unit["matrix_mac"] += val
-                exp_by_lineage[op.op_id, "matrix_mac", key_dt] += val
-        elif op.flops:
-            val = float(op.flops)
-            key_dt = str(op.dtype).strip().lower()
+                exp_by_lineage[node.op_id, "matrix_mac", key_dt] += val
+        elif flops:
+            val = float(flops)
+            key_dt = str(base_dt).strip().lower()
             exp_by_unit_dtype["matrix_mac", key_dt] += val
             exp_by_unit["matrix_mac"] += val
-            exp_by_lineage[op.op_id, "matrix_mac", key_dt] += val
-        if op.vector_ops:
-            val = float(op.vector_ops)
-            key_dt = str(op.dtype).strip().lower()
+            exp_by_lineage[node.op_id, "matrix_mac", key_dt] += val
+        vops = node_vector_ops(node, nw)
+        if vops:
+            val = float(vops)
+            key_dt = str(base_dt).strip().lower()
             exp_by_unit_dtype["vector", key_dt] += val
             exp_by_unit["vector"] += val
-            exp_by_lineage[op.op_id, "vector", key_dt] += val
+            exp_by_lineage[node.op_id, "vector", key_dt] += val
 
     got_by_unit_dtype: dict[tuple[str, str], float] = defaultdict(float)
     got_by_unit: dict[str, float] = defaultdict(float)
     got_by_lineage: dict[tuple[str, str, str], float] = defaultdict(float)
-    covered_ids = {op.op_id for op in covered}
+    covered_ids = {node.op_id for node in covered}
     all_lineage_exact = True
     for item in summary.semantic_work:
         val = float(item.logical_ops)
@@ -1518,16 +1728,16 @@ def _verify_summary_lineage_work(
             all_lineage_exact = False
 
     for unit in ("matrix_mac", "vector"):
-        if not isclose(exp_by_unit.get(unit, 0.0), got_by_unit.get(unit, 0.0), rel_tol=1e-12, abs_tol=1e-9):
+        if not isclose(exp_by_unit[unit], got_by_unit[unit], rel_tol=1e-12, abs_tol=1e-9):
             raise ModelingError(f"WORK_CONSERVATION_MISMATCH:{summary.region_id}:semantic_work")
     if all_lineage_exact and exp_by_lineage:
         for key in exp_by_lineage.keys() | got_by_lineage.keys():
-            if not isclose(exp_by_lineage.get(key, 0.0), got_by_lineage.get(key, 0.0), rel_tol=1e-12, abs_tol=1e-9):
+            if not isclose(exp_by_lineage[key], got_by_lineage[key], rel_tol=1e-12, abs_tol=1e-9):
                 raise ModelingError(f"WORK_CONSERVATION_MISMATCH:{summary.region_id}:lineage:{key[0]}:{key[1]}:{key[2]}")
     else:
         for unit_dtype in exp_by_unit_dtype.keys() | got_by_unit_dtype.keys():
             if unit_dtype[0] == "matrix_mac" and not isclose(
-                exp_by_unit_dtype.get(unit_dtype, 0.0), got_by_unit_dtype.get(unit_dtype, 0.0), rel_tol=1e-12, abs_tol=1e-9,
+                exp_by_unit_dtype[unit_dtype], got_by_unit_dtype[unit_dtype], rel_tol=1e-12, abs_tol=1e-9,
             ):
                 raise ModelingError(f"WORK_CONSERVATION_MISMATCH:{summary.region_id}:dtype:{unit_dtype[0]}:{unit_dtype[1]}")
 
@@ -1536,26 +1746,21 @@ _PREFETCH_BYTES_TOL = 1e-6
 
 
 def _row_resource_amount(row: OperatorSequenceRow, resources: frozenset[str]) -> float:
-    return fsum(
-        float(item.amount) for item in row.work
-        if item.resource in resources
-    )
+    return fsum(float(item.amount) for item in row.work if item.resource in resources)
 
 
 def _verify_applied_prefetch_dmas(
     applied: AppliedPlan, step_eval: StepEvaluation, baseline_eval: StepEvaluation | None = None,
-) -> tuple[dict[tuple[int, str], float], float, float]:
+) -> tuple[dict[_Site, float], float, float]:
     """Reconcile every applied ``PrefetchLease`` with its executed DMA, release, and consumer rows."""
-    rows_by_site = {
-        (row.occurrence.replica, row.occurrence.op_id): row
-        for row in step_eval.operators
-    }
-    base_by_site = {
-        (row.occurrence.replica, row.occurrence.op_id): row
-        for row in baseline_eval.operators
-    } if baseline_eval is not None else {}
-    exec_by_site = {(entry.replica, op.op_id): op for entry in applied.executable for op in entry.ops}
-    displaced: dict[tuple[int, str], float] = defaultdict(float)
+    rows_by_site = {(row.occurrence.replica, row.occurrence.op_id): row for row in step_eval.operators}
+    base_by_site = (
+        {(row.occurrence.replica, row.occurrence.op_id): row for row in baseline_eval.operators}
+        if baseline_eval is not None else {}
+    )
+    applied_ranks, applied_work, applied_orig = _applied_ssa_ranks(applied)
+    exec_by_site = {(replica, node.op_id): node for replica, nodes in applied_ranks for node in nodes}
+    displaced: dict[_Site, float] = defaultdict(float)
     total_dma_hbm = 0.0
     total_dma_mte2 = 0.0
     mte2_res = frozenset({"mte2", "mte2_aic", "mte2_aiv"})
@@ -1567,42 +1772,33 @@ def _verify_applied_prefetch_dmas(
         prefetch_row = rows_by_site.get((replica, f"prefetch_W_{lease.target_op}"))
         release_row = rows_by_site.get((replica, f"release_W_{lease.target_op}"))
         if prefetch_row is None or prefetch_row.family != "prefetch":
-            raise ModelingError(
-                f"WORK_CONSERVATION_MISMATCH:missing_prefetch_dma:{replica}:{lease.target_op}"
-            )
+            raise ModelingError(f"WORK_CONSERVATION_MISMATCH:missing_prefetch_dma:{replica}:{lease.target_op}")
         if release_row is None or release_row.family != "release":
-            raise ModelingError(
-                f"WORK_CONSERVATION_MISMATCH:missing_prefetch_release:{replica}:{lease.target_op}"
-            )
+            raise ModelingError(f"WORK_CONSERVATION_MISMATCH:missing_prefetch_release:{replica}:{lease.target_op}")
         executed_bytes = _row_resource_amount(prefetch_row, hbm_res)
         if executed_bytes + _PREFETCH_BYTES_TOL < float(lease.max_bytes):
-            raise ModelingError(
-                f"WORK_CONSERVATION_MISMATCH:prefetch_dma_underexecuted:{replica}:{lease.target_op}"
-            )
-        target_op = exec_by_site.get((replica, lease.target_op))
+            raise ModelingError(f"WORK_CONSERVATION_MISMATCH:prefetch_dma_underexecuted:{replica}:{lease.target_op}")
+        site = (replica, lease.target_op)
+        target_node = exec_by_site.get(site)
         expected_mte2 = (
-            _displaced_weight_mte2(target_op, lease.max_bytes)[0]
-            if target_op is not None else 0.0
+            _displaced_weight_mte2_logical(
+                target_node, lease.max_bytes, work=applied_work.get(site), original=applied_orig.get(site),
+            )[0]
+            if target_node is not None else 0.0
         )
         executed_mte2 = _row_resource_amount(prefetch_row, mte2_res)
         if expected_mte2 > 0.0 and executed_mte2 + _PREFETCH_BYTES_TOL < expected_mte2:
-            raise ModelingError(
-                f"WORK_CONSERVATION_MISMATCH:prefetch_dma_mte2_underexecuted:{replica}:{lease.target_op}"
-            )
-        target_row = rows_by_site.get((replica, lease.target_op))
-        base_row = base_by_site.get((replica, lease.target_op))
+            raise ModelingError(f"WORK_CONSERVATION_MISMATCH:prefetch_dma_mte2_underexecuted:{replica}:{lease.target_op}")
+        target_row = rows_by_site.get(site)
+        base_row = base_by_site.get(site)
         if target_row is not None and base_row is not None:
             if _dropped(executed_bytes + _row_resource_amount(target_row, hbm_res), _row_resource_amount(base_row, hbm_res)):
-                raise ModelingError(
-                    f"WORK_CONSERVATION_MISMATCH:prefetch_hbm_conservation_dropped:{replica}:{lease.target_op}"
-                )
+                raise ModelingError(f"WORK_CONSERVATION_MISMATCH:prefetch_hbm_conservation_dropped:{replica}:{lease.target_op}")
             if _dropped(executed_mte2 + _row_resource_amount(target_row, mte2_res), _row_resource_amount(base_row, mte2_res)):
-                raise ModelingError(
-                    f"WORK_CONSERVATION_MISMATCH:prefetch_mte2_conservation_dropped:{replica}:{lease.target_op}"
-                )
+                raise ModelingError(f"WORK_CONSERVATION_MISMATCH:prefetch_mte2_conservation_dropped:{replica}:{lease.target_op}")
         total_dma_hbm += float(lease.max_bytes)
         total_dma_mte2 += expected_mte2
-        displaced[replica, lease.target_op] += min(float(lease.max_bytes), executed_bytes)
+        displaced[site] += min(float(lease.max_bytes), executed_bytes)
     return displaced, total_dma_hbm, total_dma_mte2
 
 
@@ -1618,13 +1814,11 @@ def _executed_service_conservation(
         if scope == "full" and (has_rebind or has_prefetch):
             raise ModelingError("WORK_CONSERVATION_MISMATCH:missing_step_eval")
         return
-    leases: dict[tuple[int, str], float] = defaultdict(float)
+    leases: dict[_Site, float] = defaultdict(float)
     total_dma_hbm = 0.0
     total_dma_mte2 = 0.0
     if has_prefetch and (scope == "full" or has_rebind):
-        leases, total_dma_hbm, total_dma_mte2 = _verify_applied_prefetch_dmas(
-            applied, step_eval, baseline_eval,
-        )
+        leases, total_dma_hbm, total_dma_mte2 = _verify_applied_prefetch_dmas(applied, step_eval, baseline_eval)
     if not has_rebind:
         if has_prefetch and scope == "full":
             got_srv = _execution_evidence(step_eval).get("serviced")
@@ -1647,23 +1841,27 @@ def _executed_service_conservation(
                 if _dropped(got_op_mte2, base_op_mte2):
                     raise ModelingError("WORK_CONSERVATION_MISMATCH:executed_mte2_service_dropped")
         return
-    exec_by_site = {(entry.replica, op.op_id): op for entry in applied.executable for op in entry.ops}
+    applied_ranks, applied_work, _ = _applied_ssa_ranks(applied)
+    exec_by_site = {(replica, node.op_id): node for replica, nodes in applied_ranks for node in nodes}
     for row in step_eval.operators:
-        op = exec_by_site.get((row.occurrence.replica, row.occurrence.op_id))
-        if op is None:
+        site = (row.occurrence.replica, row.occurrence.op_id)
+        node = exec_by_site.get(site)
+        if node is None:
             continue
-        if (op.flops > 0 or op.matrix_flops) and row.implementation in _NON_MATRIX_IMPLEMENTATIONS:
-            raise ModelingError(f"WORK_CONSERVATION_MISMATCH:recipe_drops_matrix:{op.op_id}:{row.implementation}")
-        if op.link_bytes > 0 and row.implementation == "TiledPointwise":
-            raise ModelingError(f"WORK_CONSERVATION_MISMATCH:recipe_drops_link:{op.op_id}:{row.implementation}")
+        nw = applied_work.get(site)
+        if (node_flops(node, nw) > 0 or node_matrix_flops(node, nw)) and row.implementation in _NON_MATRIX_IMPLEMENTATIONS:
+            raise ModelingError(f"WORK_CONSERVATION_MISMATCH:recipe_drops_matrix:{node.op_id}:{row.implementation}")
+        if node_link_bytes(node, nw) > 0 and row.implementation == "TiledPointwise":
+            raise ModelingError(f"WORK_CONSERVATION_MISMATCH:recipe_drops_link:{node.op_id}:{row.implementation}")
     got_serviced = _execution_evidence(step_eval).get("serviced")
     base_serviced = _execution_evidence(baseline_eval or scenario.atomic_step).get("serviced")
     if not isinstance(got_serviced, dict) or not isinstance(base_serviced, dict):
         raise ModelingError("WORK_CONSERVATION_MISMATCH:missing_executed_service")
-    catalog_sites = {(summary.semantic_work[0].replica, summary.region_id) for summary in summaries
-                     if summary.semantic_work}
-    catalog = {(summary.semantic_work[0].replica, summary.region_id): summary for summary in summaries
-               if summary.semantic_work} if service_replay else {}
+    catalog_sites = {(summary.semantic_work[0].replica, summary.region_id) for summary in summaries if summary.semantic_work}
+    catalog = (
+        {(summary.semantic_work[0].replica, summary.region_id): summary for summary in summaries if summary.semantic_work}
+        if service_replay else {}
+    )
     kinds = {type(edit.operation) for edit in edits}
     checks: dict[str, tuple[str, ...]] = {"link": ("link:", "port:")}
     if not kinds & {QuantizeContract, HoistOrDeduplicate}:
@@ -1672,18 +1870,24 @@ def _executed_service_conservation(
         checks.update(_TRANSFER_SERVICE)
         if FuseRegion not in kinds:
             checks["vector"] = ("vector@",)
-    quantized = {op_id for receipt in applied.edit_receipts
-                 if receipt.opcode == QuantizeContract.__name__ and receipt.status == "applied"
-                 for op_id in receipt.affected_ops}
+    quantized = {
+        op_id for receipt in applied.edit_receipts
+        if receipt.opcode == QuantizeContract.__name__ and receipt.status == "applied"
+        for op_id in receipt.affected_ops
+    }
     rebound = {(binding.replica, binding.target_op) for binding in applied.template_bindings}
-    base_rows = {(row.occurrence.replica, row.occurrence.op_id): row
-                 for row in (baseline_eval or scenario.atomic_step).operators
-                 if isinstance(row, OperatorSequenceRow)
-                 and (row.occurrence.replica, row.occurrence.op_id) in rebound
-                 and (row.occurrence.replica, row.occurrence.op_id) in exec_by_site}
-    actual_rows = {(row.occurrence.replica, row.occurrence.op_id): row
-                   for row in step_eval.operators
-                   if (row.occurrence.replica, row.occurrence.op_id) in rebound}
+    base_rows = {
+        (row.occurrence.replica, row.occurrence.op_id): row
+        for row in (baseline_eval or scenario.atomic_step).operators
+        if isinstance(row, OperatorSequenceRow)
+        and (row.occurrence.replica, row.occurrence.op_id) in rebound
+        and (row.occurrence.replica, row.occurrence.op_id) in exec_by_site
+    }
+    actual_rows = {
+        (row.occurrence.replica, row.occurrence.op_id): row
+        for row in step_eval.operators
+        if (row.occurrence.replica, row.occurrence.op_id) in rebound
+    }
     if base_rows.keys() - actual_rows.keys():
         raise ModelingError("WORK_CONSERVATION_MISMATCH:missing_template_work")
     targets = base_rows.keys() | catalog.keys()
@@ -1696,16 +1900,17 @@ def _executed_service_conservation(
     for occurrence, summary in catalog.items():
         replica, op_id = occurrence
         service = audited[1].get(occurrence, {})
-        op = exec_by_site[occurrence]
+        node = exec_by_site[occurrence]
+        nw = applied_work.get(occurrence)
         read, write = measure_logical_bytes(summary.read_obligations), measure_logical_bytes(summary.write_obligations)
-        if len(summary.op_ids) == 1 and (read < op.mte2_bytes or write < op.mte3_bytes):
+        if len(summary.op_ids) == 1 and (read < node_mte2_bytes(node, nw) or write < node_mte3_bytes(node, nw)):
             raise ModelingError(f"WORK_CONSERVATION_MISMATCH:{op_id}:template_operand_bytes")
         vector_ops = dict(summary.vector_ops_by_pipe)
         simt = vector_ops.get("aiv_simt", 0)
         if simt and not summary.issued_cube_flops_by_dtype:
             displaced_matrix += _service_amount(audited[0].get(occurrence, {}), _MATRIX_SERVICE_PREFIXES)
         for role, actual, required in (
-            ("hbm", _hbm_service_bytes(service, profiles[replica, op.stage]), float(summary.turnaround_service_bytes)),
+            ("hbm", _hbm_service_bytes(service, profiles[replica, node.stage]), float(summary.turnaround_service_bytes)),
             ("mte2", _service_amount(service, _TRANSFER_SERVICE["mte2"]), read),
             ("output", _service_amount(service, ("fixpipe@", "mte3@")), write),
             ("aiv_simt", _service_amount(service, ("aiv_simt@", "simt@", "vector@")), simt),
@@ -1740,13 +1945,14 @@ def _executed_service_conservation(
                     raise ModelingError(f"WORK_CONSERVATION_MISMATCH:{op_id}:executed_{role}")
 
 
-def _hoisted_sites(scenario: ResolvedScenario, applied: AppliedPlan) -> set[tuple[int, str]]:
+def _hoisted_sites(scenario: ResolvedScenario, applied: AppliedPlan) -> set[_Site]:
     scoped = applied.hoisted_load_time_sites
     if scoped:
         return {(int(rep), str(oid)) for rep, oid in scoped}
     if not applied.hoisted_load_time:
         return set()
-    return {(entry.replica, oid) for entry in scenario.atomic_ops for oid in applied.hoisted_load_time}
+    atomic_ranks, _, _ = _scenario_ssa_ranks(scenario)
+    return {(rep, oid) for rep, _ in atomic_ranks for oid in applied.hoisted_load_time}
 
 
 def _conservation(
@@ -1759,40 +1965,51 @@ def _conservation(
     _verify_region_summary_bindings(scenario, applied, summaries, catalog_memo=catalog_memo)
     hoist_sites = _hoisted_sites(scenario, applied)
     cse_ids: set[str] = set()
-    cse = {edit.edit_id for edit in applied.plan.edits
-           if isinstance(edit.operation, HoistOrDeduplicate) and edit.operation.scope == "intra_step"}
+    cse = {
+        edit.edit_id for edit in applied.plan.edits
+        if isinstance(edit.operation, HoistOrDeduplicate) and edit.operation.scope == "intra_step"
+    }
     for receipt in applied.edit_receipts:
         if receipt.edit_id in cse and receipt.status == "applied":
             cse_ids.update(receipt.affected_ops)
-    retained = {entry.replica: entry.ops for entry in applied.executable}
-    if retained.keys() != {entry.replica for entry in scenario.atomic_ops}:
+    atomic_ranks, atomic_work, _ = _scenario_ssa_ranks(scenario)
+    applied_ranks, applied_work, _ = _applied_ssa_ranks(applied)
+    retained = dict(applied_ranks)
+    if retained.keys() != {rep for rep, _ in atomic_ranks}:
         raise ModelingError("WORK_CONSERVATION_MISMATCH:replica_domain")
-    for entry in scenario.atomic_ops:
-        after = retained.get(entry.replica, ())
-        rank_hoists = {oid for rep, oid in hoist_sites if rep == entry.replica} | cse_ids
+    for replica, orig_nodes in atomic_ranks:
+        after = retained[replica]
+        rank_hoists = {oid for rep, oid in hoist_sites if rep == replica} | cse_ids
+        rank_orig_work = {oid: w for (rep, oid), w in atomic_work.items() if rep == replica}
+        rank_after_work = {oid: w for (rep, oid), w in applied_work.items() if rep == replica}
         if baseline_work is not None and not rank_hoists:
-            expected = baseline_work[entry.replica]
+            expected = baseline_work[replica]
         else:
-            retained_ids = {op.op_id for op in after}
-            expected = _work_totals(op for op in entry.ops
-                                    if op.op_id not in rank_hoists or op.op_id in retained_ids)
-        actual = _work_totals(after)
+            retained_ids = {node.op_id for node in after}
+            expected = _work_totals_logical(
+                (node for node in orig_nodes if node.op_id not in rank_hoists or node.op_id in retained_ids),
+                work_map=rank_orig_work,
+            )
+        actual = _work_totals_logical(after, work_map=rank_after_work)
         for key in expected.keys() | actual.keys():
             if not isclose(expected.get(key, 0), actual.get(key, 0), rel_tol=1e-12, abs_tol=1e-9):
-                raise ModelingError(f"WORK_CONSERVATION_MISMATCH:{entry.replica}:{key}")
-    atomic_by_site = {(entry.replica, op.op_id): op
-                      for entry in scenario.atomic_ops for op in entry.ops} if summaries else {}
+                raise ModelingError(f"WORK_CONSERVATION_MISMATCH:{replica}:{key}")
+    atomic_by_site = (
+        {(rep, node.op_id): node for rep, nodes in atomic_ranks for node in nodes} if summaries else {}
+    )
     for summary in summaries:
         logical, issued, dram, turnaround, hits = (
             summary.logical_transfer_bytes, summary.issued_copy_bytes, summary.dram_sector_bytes,
             summary.turnaround_service_bytes, summary.realized_l2_hit_bytes,
         )
-        if (any(type(value) is not int or value < 0 for value in (logical, issued, dram, hits))
-                or type(turnaround) is not Fraction or turnaround < dram
-                or hits > issued or (issued == hits and (dram or turnaround))):
+        if (
+            any(type(value) is not int or value < 0 for value in (logical, issued, dram, hits))
+            or type(turnaround) is not Fraction or turnaround < dram
+            or hits > issued or (issued == hits and (dram or turnaround))
+        ):
             raise ModelingError(f"LEDGER_RECONCILIATION_ERROR:{summary.region_id}")
         if summary.op_ids and summary.semantic_work:
-            _verify_summary_lineage_work(summary, atomic_by_site)
+            _verify_summary_lineage_work_logical(summary, atomic_by_site, atomic_work)
         cut = compute_compulsory_hbm_cut((summary,))
         if sum(item.read_bytes + item.write_bytes for item in cut.values()) > dram:
             raise ModelingError(f"LEDGER_RECONCILIATION_ERROR:{summary.region_id}:dram_sector_bytes")
@@ -1880,7 +2097,7 @@ def _bound(
             _verify_region_summary_bindings(
                 scenario, applied, summaries, require_catalog=True, catalog_memo=catalog_memo,
             )
-        canonical_program, canonical_dag, _ = build_dual_inputs_from_scenario(
+        canonical_program, canonical_dag, _ = build_dual_inputs_logical(
             scenario,
             applied=applied,
             region_summaries=summaries,
@@ -1902,7 +2119,8 @@ def _bound(
     for name, value in (("wall", wall), ("dsl", dsl), ("framework", framework)):
         if value is not None and value < l_star:
             raise SoundnessInversionError(
-                f"SOUNDNESS_BUG_LOWER_BOUND_INVERTED:{name}_ns={value}<l_star_ns={l_star}")
+                f"SOUNDNESS_BUG_LOWER_BOUND_INVERTED:{name}_ns={value}<l_star_ns={l_star}"
+            )
     if dual_track_bounds is not None:
         validate_dual_track_bound_chains(
             dual_track_bounds, require_positive_global=(dual_track_bounds.t_sim_ns > 0),
@@ -1918,13 +2136,14 @@ def _bound(
     return l_star
 
 
-def _elided_d2h_sites(scenario: ResolvedScenario, applied: AppliedPlan) -> set[tuple[int, str]]:
+def _elided_d2h_sites(scenario: ResolvedScenario, applied: AppliedPlan) -> set[_Site]:
     scoped = applied.elided_d2h_sites
     if scoped:
         return {(int(rep), str(oid)) for rep, oid in scoped}
     if not applied.elided_d2h_ops:
         return set()
-    return {(entry.replica, oid) for entry in scenario.atomic_ops for oid in applied.elided_d2h_ops}
+    atomic_ranks, _, _ = _scenario_ssa_ranks(scenario)
+    return {(rep, oid) for rep, _ in atomic_ranks for oid in applied.elided_d2h_ops}
 
 
 class _TimedOrigin(Protocol):
@@ -1943,17 +2162,17 @@ def verify_applied_origin_timing(step_eval: _TimedOrigin) -> None:
     origin, plan = step_eval.evaluated_origin, step_eval.physical_plan
     if origin.physical_plan_sha256 != plan.physical_plan_sha256:
         raise ModelingError("target_origin_plan_digest_mismatch")
-    expected = {
-        kernel.occurrence_key for _, kernels in plan.kernels_by_rank for kernel in kernels
-    }
+    expected = {kernel.occurrence_key for _, kernels in plan.kernels_by_rank for kernel in kernels}
     actual = {kernel.occurrence_key for kernel in origin.kernels}
     if actual != expected or len(actual) != len(origin.kernels):
         raise ModelingError("target_origin_occurrence_mismatch")
     end_ns = round(step_eval.span_ms * NS_PER_MS)
     for kernel in origin.kernels:
-        if (any(type(value) is not int for value in (kernel.start_ns, kernel.end_ns, kernel.duration_ns))
-                or not 0 <= kernel.start_ns <= kernel.end_ns <= end_ns
-                or kernel.duration_ns != kernel.end_ns - kernel.start_ns):
+        if (
+            any(type(value) is not int for value in (kernel.start_ns, kernel.end_ns, kernel.duration_ns))
+            or not 0 <= kernel.start_ns <= kernel.end_ns <= end_ns
+            or kernel.duration_ns != kernel.end_ns - kernel.start_ns
+        ):
             raise ModelingError(f"target_origin_timing_invalid:{kernel.occurrence_key}")
         if kernel.host_submit_ns < 0 or kernel.descriptor_issue_ns < 0:
             raise ModelingError(f"target_origin_dispatch_timing_invalid:{kernel.occurrence_key}")
@@ -1979,16 +2198,18 @@ def _verify_step_eval_binding(scenario: ResolvedScenario, applied: AppliedPlan, 
         hoist_sites = _hoisted_sites(scenario, applied)
         elided_sites = _elided_d2h_sites(scenario, applied)
         row_meta = {(row.occurrence.replica, row.occurrence.op_id): (row.shape, row.family) for row in rows}
-        for entry in applied.executable:
-            for op in entry.ops:
-                site = (entry.replica, op.op_id)
+        applied_ranks, applied_work, _ = _applied_ssa_ranks(applied)
+        for replica, nodes in applied_ranks:
+            for node in nodes:
+                site = (replica, node.op_id)
                 if site in hoist_sites or site in elided_sites:
                     continue
-                if site not in row_meta or row_meta[site] != (op.local_shape, op.family):
-                    raise ModelingError(f"LEAN_CERTIFICATE_INVALID:step_eval_occurrence_mismatch:{op.op_id}")
+                nw = applied_work.get(site)
+                if site not in row_meta or row_meta[site] != (node_shape(node, nw), _node_family_label(node, nw)):
+                    raise ModelingError(f"LEAN_CERTIFICATE_INVALID:step_eval_occurrence_mismatch:{node.op_id}")
 
 
-def verify_plan(
+def verify_plan_logical(
     scenario: ResolvedScenario, applied: AppliedPlan, *, step_eval: StepEvaluation | None = None,
     wall_ns: int | None = None, dual_certificate: DualBoundCertificate | None = None,
     dual_program: ResourceChoiceProgram | None = None, event_dag: EventDagSpec | None = None,
@@ -1999,7 +2220,7 @@ def verify_plan(
     rate_mode: str = "engine_ceiling", catalog_memo: CatalogReplayMemo | None = None,
     dual_track_bounds: DualTrackBoundSummary | None = None,
 ) -> VerificationReceipt:
-    """Run structural and replay gates for the stated occurrence coverage."""
+    """Single pure SSA ``LogicalOpNode`` verification engine across structural and replay gates."""
     if scope not in {"archetype", "full"}:
         raise ModelingError(f"rewrite_verification_scope_invalid:{scope}")
     replay_wall_ns = round(step_eval.span_ms * NS_PER_MS) if step_eval is not None else None
@@ -2014,8 +2235,10 @@ def verify_plan(
         wall_ns = replay_wall_ns
 
     region_summaries = tuple(region_summaries)
-    gates = [_capture("convexity_and_acyclicity", _structure, scenario, applied),
-             _capture("multi_pool_capacity_and_c11", _capacity_checks, scenario, applied, step_eval)]
+    gates = [
+        _capture("convexity_and_acyclicity", _structure, scenario, applied),
+        _capture("multi_pool_capacity_and_c11", _capacity_checks, scenario, applied, step_eval),
+    ]
     coverage, reasons = _native_preflight(scenario, applied, step_eval)
     name = "stream_core_budget_and_overlap"
     overlap = None
@@ -2027,9 +2250,11 @@ def verify_plan(
         reason, _, detail = str(error).partition(":")
         gates.append(GateReceipt(name, False, reason, detail))
     eff_memo = {} if catalog_memo is None else catalog_memo
-    gates.append(_capture("work_conservation_and_ledgers", _conservation,
-                          scenario, applied, region_summaries, step_eval, baseline_eval, baseline_work,
-                          service_replay, scope=scope, catalog_memo=eff_memo))
+    gates.append(_capture(
+        "work_conservation_and_ledgers", _conservation,
+        scenario, applied, region_summaries, step_eval, baseline_eval, baseline_work,
+        service_replay, scope=scope, catalog_memo=eff_memo,
+    ))
     l_star = regression = None
     if scope == "full":
         name = "lean_bound_and_monotonicity"
@@ -2042,28 +2267,59 @@ def verify_plan(
             if region_summaries and not gates[-1].passed:
                 raise ModelingError("LEAN_CERTIFICATE_INVALID:certificate_unbound_to_scenario")
             verify_occurrence_transport_bounds(step_eval)
-            l_star = _bound(scenario, applied, region_summaries, primitive_table, rate_mode,
-                            dual_certificate, dual_program, event_dag, wall_ns,
-                            baseline_u_ns, baseline_m_ns, framework_ns, dsl_ns,
-                            catalog_memo=eff_memo, dual_track_bounds=dual_track_bounds)
+            l_star = _bound(
+                scenario, applied, region_summaries, primitive_table, rate_mode,
+                dual_certificate, dual_program, event_dag, wall_ns,
+                baseline_u_ns, baseline_m_ns, framework_ns, dsl_ns,
+                catalog_memo=eff_memo, dual_track_bounds=dual_track_bounds,
+            )
             gates.append(GateReceipt(name, True))
         except SoundnessInversionError:
             raise
         except ModelingError as error:
-            text = ("LEAN_CERTIFICATE_INVALID:certificate_unbound_to_scenario"
-                    if str(error).startswith("LEDGER_RECONCILIATION_ERROR:unbound_region_summary") else str(error))
+            text = (
+                "LEAN_CERTIFICATE_INVALID:certificate_unbound_to_scenario"
+                if str(error).startswith("LEDGER_RECONCILIATION_ERROR:unbound_region_summary") else str(error)
+            )
             reason, _, detail = text.partition(":")
             gates.append(GateReceipt(name, False, reason, detail))
         if baseline_m_ns is not None and baseline_u_ns is not None and baseline_m_ns > baseline_u_ns + SHIPPING_REGRESSION_TOLERANCE_NS:
-            regression = ShippingRegression(baseline_m_ns - baseline_u_ns, baseline_u_ns=baseline_u_ns, baseline_m_ns=baseline_m_ns)
-    return VerificationReceipt(applied.plan_sha256, scenario.scenario_sha256, scope, tuple(gates), wall_ns, l_star,
-                               overlap, coverage, reasons, regression)
+            regression = ShippingRegression(
+                baseline_m_ns - baseline_u_ns, baseline_u_ns=baseline_u_ns, baseline_m_ns=baseline_m_ns,
+            )
+    return VerificationReceipt(
+        applied.plan_sha256, scenario.scenario_sha256, scope, tuple(gates), wall_ns, l_star,
+        overlap, coverage, reasons, regression,
+    )
+
+
+def verify_plan(
+    scenario: ResolvedScenario, applied: AppliedPlan, *, step_eval: StepEvaluation | None = None,
+    wall_ns: int | None = None, dual_certificate: DualBoundCertificate | None = None,
+    dual_program: ResourceChoiceProgram | None = None, event_dag: EventDagSpec | None = None,
+    baseline_u_ns: int | None = None, baseline_m_ns: int | None = None, framework_ns: int | None = None,
+    dsl_ns: int | None = None, region_summaries: Iterable[FusedRegionSummary] = (), scope: _Scope = "full",
+    baseline_eval: StepEvaluation | None = None, baseline_work: Mapping[int, _WorkTotals] | None = None,
+    service_replay: _ServiceReplay | None = None, primitive_table: PrimitiveTable | None = None,
+    rate_mode: str = "engine_ceiling", catalog_memo: CatalogReplayMemo | None = None,
+    dual_track_bounds: DualTrackBoundSummary | None = None,
+) -> VerificationReceipt:
+    """# TEMP_B2_TO_B4_BRIDGE: delegate ``verify_plan`` to single pure SSA ``verify_plan_logical``."""
+    return verify_plan_logical(
+        scenario, applied, step_eval=step_eval, wall_ns=wall_ns, dual_certificate=dual_certificate,
+        dual_program=dual_program, event_dag=event_dag, baseline_u_ns=baseline_u_ns,
+        baseline_m_ns=baseline_m_ns, framework_ns=framework_ns, dsl_ns=dsl_ns,
+        region_summaries=region_summaries, scope=scope, baseline_eval=baseline_eval,
+        baseline_work=baseline_work, service_replay=service_replay, primitive_table=primitive_table,
+        rate_mode=rate_mode, catalog_memo=catalog_memo, dual_track_bounds=dual_track_bounds,
+    )
 
 
 __all__ = (
     "FAKE_OVERLAP_THRESHOLD_PCT", "SHIPPING_REGRESSION_TOLERANCE_NS",
     "ACCEL_MAX_R", "ACCEL_MAX_U", "ACCEL_MAX_T", "ACCEL_MAX_L", "SoundnessInversionError",
-    "CatalogReplayMemo", "GateReceipt", "RegressionCulprit", "ShippingRegression",
-    "VerificationReceipt", "compute_overlap_pct",
-    "verify_occurrence_transport_bounds", "verify_plan",
+    "AlgebraicTrait", "OpTraitInfo", "CatalogReplayMemo", "GateReceipt", "RegressionCulprit",
+    "ShippingRegression", "VerificationReceipt", "classify_node_traits_logical", "classify_op_traits",
+    "compute_overlap_pct", "resolve_catalog_recipe_logical", "resolve_catalog_recipe",
+    "verify_occurrence_transport_bounds", "verify_plan_logical", "verify_plan",
 )

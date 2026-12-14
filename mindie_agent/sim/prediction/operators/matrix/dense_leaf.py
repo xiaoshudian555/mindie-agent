@@ -44,6 +44,7 @@ from mindie_agent.sim.ir.leaf_program import (
     PipePlacement,
     ResourceWorkTerms,
     ShippingTilingSpec,
+    StageRole,
     SyncEdge,
     TileWaveSpec,
     WavePhaseSpec,
@@ -127,6 +128,35 @@ def _native_scale_ports(op: OpSpec) -> tuple[TensorGeometry | None, TensorGeomet
     return ports.get("pertoken_scale") or ports.get("activation_scale"), ports.get("scale") or ports.get("weight_scale")
 
 
+def _matrix_epilogue_dims(op: OpSpec) -> tuple[int, int, int, int]:
+    """Resolve ``(batch, m, n, k)`` strictly from typed matrix contracts and ports."""
+    matrix = op.execution.matrix
+    if matrix.present and matrix.value.matrix_shape.present and len(matrix.value.matrix_shape.value) == 3:
+        m, n, k = matrix.value.matrix_shape.value
+        return 1, m, n, k
+    out_shape = (
+        op.ports.tensor_outputs[0].shape.value
+        if op.ports.tensor_outputs and op.ports.tensor_outputs[0].shape.present
+        else op.ports.output_layout.value.shape.value
+        if op.ports.output_layout.present and op.ports.output_layout.value.shape.present
+        else op.ports.output_shape.value_or(())
+    )
+    in_k = 0
+    for port in op.ports.tensor_inputs:
+        if not port.shape.present or not port.shape.value:
+            continue
+        if port.port.value == "weight":
+            dims = port.shape.value
+            trans_b = matrix.value.b_transposed.value_or(True) if matrix.present else True
+            if len(dims) >= 2:
+                in_k = dims[-1] if trans_b else dims[-2]
+        elif in_k == 0:
+            in_k = port.shape.value[-1]
+    if len(out_shape) >= 2:
+        return 1, math.prod(out_shape[:-1]), out_shape[-1], in_k
+    return 1, 0, 0, in_k
+
+
 def _typed_scale_storage(op: OpSpec) -> _TypedScaleStorage | None:
     """Resolve W8A8 scale storage from the named native operand slots."""
     if op.dtype.strip().lower() not in {"int8", "w8a8"}:
@@ -145,7 +175,7 @@ def _typed_scale_storage(op: OpSpec) -> _TypedScaleStorage | None:
         raise ModelingError(
             f"matrix_epilogue_typed_scale_dtype_unsupported:{weight_fmt},{act_fmt}"
         ) from exc
-    m, n, _ = op.local_shape[-3:]
+    _, m, n, _ = _matrix_epilogue_dims(op)
     groups = op.execution.lowering.matrix_groups.value_or(1) or 1
     row_shape = activation.shape.value_or((m,))
     col_shape = weight.shape.value_or((groups * n,))
@@ -230,7 +260,7 @@ class MatrixEpilogue:
             raise ModelingError("matrix_epilogue_work_must_be_finite_nonnegative")
         if not ops_per_out:
             raise ModelingError("row_column_scale_requires_positive_output_work")
-        m, n, _ = op.local_shape[-3:]
+        _, m, n, _ = _matrix_epilogue_dims(op)
         if m < 0 or n < 0:
             raise ModelingError("matrix_epilogue_requires_nonnegative_shape")
         groups = max(1, op.execution.lowering.matrix_groups.value_or(1))
@@ -256,8 +286,7 @@ class MatrixEpilogue:
 
     def operands(self, op: OpSpec) -> tuple[float, float]:
         weight = op.quant.packed_weight_bytes.value_or(0)
-        m, _, k = op.local_shape[-3:]
-        batch = math.prod(op.local_shape[:-3])
+        batch, m, _, k = _matrix_epilogue_dims(op)
         if self.column_scale_bytes > weight or m < 0 or k < 0 or batch < 0:
             raise ModelingError("matrix_epilogue_scales_exceed_declared_inputs")
         act_dtype = op.quant.activation_format.value.value if op.quant.activation_format.present else op.dtype
@@ -746,18 +775,18 @@ def _panel_access(access: DirectionalHbmAccess, panels: int, full_k: int, issued
 def matrix_panel_waves(stages: tuple[LeafStageSpec, ...], owner: int, panels: int, full_k: int,
                        issued_k: int, *, load_setup_ms: float = 0.0,
                        load_k: int = 0) -> tuple[TileWaveSpec, ...]:
-    cube_index = next(i for i, stage in enumerate(stages) if stage.stage_id == "mmad")
+    cube_index = next(i for i, stage in enumerate(stages) if stage.stage_role is StageRole.CUBE_COMPUTE)
     k_stages, epilogue = stages[:cube_index + 1], stages[cube_index + 1:]
     k_edges = tuple(SyncEdge(a.stage_id, b.stage_id) for a, b in pairwise(k_stages))
     done = (*k_stages[-1:], *epilogue)
     epilogue_edges = tuple(
-        SyncEdge(a.stage_id, b.stage_id, "barrier_aic" if b.stage_id == "split_k_barrier" else "data")
+        SyncEdge(a.stage_id, b.stage_id, "barrier_aic" if b.stage_role is StageRole.SYNC else "data")
         for a, b in pairwise(done)
     )
     if panels == 1:
         if load_setup_ms:
             stages = tuple(replace(stage, latency_ms=load_setup_ms * _ceil(issued_k, load_k))
-                           if stage.stage_id == "load_l0" else stage for stage in stages)
+                           if stage.stage_role is StageRole.LOAD_L0 else stage for stage in stages)
         phase = WavePhaseSpec("k_tail", stages, k_edges + epilogue_edges)
         return (TileWaveSpec(0, (owner,), (phase,)),)
 
@@ -922,7 +951,7 @@ class DenseMatrixLeaf:
         lineage = CaptureAndCalibrationLineage(
             op.occurrence_key, op.source_logical_ids, op.family, abi.implementation_id, abi.aclnn_symbol,
             "MIX" if work.total_aiv_ops else "AIC" if stages else "LAUNCH", capture,
-            _bound(op, spec, precision, hw, arch, stores=any(stage.stage_id == "store" for stage in stages)),
+            _bound(op, spec, precision, hw, arch, stores=any(stage.stage_role is StageRole.RESULT_STORE for stage in stages)),
             hw.primitive_binding.manifest_sha256, abi.upstream_source_ref,
         )
         floor = LowerBoundFloor()
@@ -1132,7 +1161,7 @@ class DenseMatrixLeaf:
                                  BufferAllocation("a_l1", "l1", tile.l1, units),
                                  BufferAllocation("a_l0", "l0a", tile.a, units),
                                  BufferAllocation("b_l0", "l0b", tile.b, units),
-                             ))
+                             ), stage_role=StageRole.LOAD_L0)
         cube_caps: tuple[PipeCapTerm, ...] = ()
         small_m = slender and splits == 1
         if auto_tile or small_m or short_strip:
@@ -1142,7 +1171,8 @@ class DenseMatrixLeaf:
         cube = LeafStageSpec("mmad", ResourceWorkTerms(aic_flops=((precision, 2 * issued_m * issued_n * issued_k),)),
                              caps=cube_caps,
                              placement=(PipePlacement("aic", units),),
-                             allocations=(BufferAllocation("partial_c", "l0c", tile.c, units),))
+                             allocations=(BufferAllocation("partial_c", "l0c", tile.c, units),),
+                             stage_role=StageRole.CUBE_COMPUTE)
         output_port = op.output_ports[0] if op.output_ports else None
         output_bytes = output_port.physical_bytes if output_port and output_port.physical_bytes else _packed(rows * spec.n, out_bits)
         output_bytes += output_port.scale_bytes if output_port else 0
@@ -1175,11 +1205,11 @@ class DenseMatrixLeaf:
                                                  granule, misses, "fixpipe")
             partial_read = _read(die, partial_bytes, partial_dram, misses, granule, vector=True)
             cap, setup = _fixpipe_terms(hw, arch, len(units), in_bytes=partial_bytes, out_bytes=partial_dram)
-            stages += (LeafStageSpec("fixpipe_setup", latency_ms=setup * setup_count, keep_empty=True, stage_role="fixpipe_setup"),
+            stages += (LeafStageSpec("fixpipe_setup", latency_ms=setup * setup_count, keep_empty=True, stage_role=StageRole.FIXPIPE_SETUP),
                        LeafStageSpec("write_partials", ResourceWorkTerms(l2_bytes=partial_dram if resident else 0),
                                      hbm_accesses=(partial_write,), caps=(cap,),
                                      placement=(PipePlacement("fixpipe", units),)),
-                       LeafStageSpec("split_k_barrier", keep_empty=True))
+                       LeafStageSpec("split_k_barrier", keep_empty=True, stage_role=StageRole.SYNC))
             reduce_ops = (splits - 1 + spec.has_bias) * rows * spec.n
             if spec.output_dtype not in {"fp32", "float32"}:
                 reduce_ops += rows * spec.n
@@ -1223,7 +1253,7 @@ class DenseMatrixLeaf:
                 cap = replace(cap, max_rate=cap.max_rate * out_fixpipe_bytes / critical_output)
             stages += (LeafStageSpec("fixpipe_setup", latency_ms=setup * setup_count + issue_ms,
                                      placement=(PipePlacement("fixpipe", units),) if short_strip else (),
-                                     keep_empty=True, stage_role="fixpipe_setup"),)
+                                     keep_empty=True, stage_role=StageRole.FIXPIPE_SETUP),)
             if direct_ub:
                 ub += output_tile_ub_bytes
                 stages += (LeafStageSpec("fixpipe_to_ub", ResourceWorkTerms(fixpipe_bytes=out_fixpipe_bytes),
@@ -1233,7 +1263,8 @@ class DenseMatrixLeaf:
                 write_caps += (cap,)
         if not (direct_ub and output_port and output_port.onchip_ub_resident):
             stages += (LeafStageSpec("store", hbm_accesses=(output,), caps=write_caps,
-                                    placement=(PipePlacement("fixpipe", units),) if pipe == "fixpipe" else ()),)
+                                    placement=(PipePlacement("fixpipe", units),) if pipe == "fixpipe" else (),
+                                    stage_role=StageRole.RESULT_STORE),)
         waves: tuple[TileWaveSpec, ...] = ()
         # The small-M controller issues independent A and B LoadData copies
         # for every resident L0 K iteration, including the last partial panel.
@@ -1252,6 +1283,7 @@ class DenseMatrixLeaf:
                 caps=read.caps + load.caps + cube.caps,
                 placement=read.placement + load.placement + cube.placement,
                 allocations=load.allocations + cube.allocations, hbm_accesses=read.hbm_accesses,
+                stage_role=StageRole.WORK,
             )
             stages = (pipeline, *stages[3:])
         elif not stage_links:

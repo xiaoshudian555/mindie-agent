@@ -83,6 +83,7 @@ from mindie_agent.sim.ir.op_execution_contracts import (
     OpMemoryContract,
     OpPointwiseContract,
     OpSpeculationContract,
+    OpTokenWorkContract,
 )
 from mindie_agent.sim.ir.op_semantics import VectorTermBinding
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
@@ -1344,6 +1345,7 @@ def _append_dspark_decode_head(
                 requests=requests, elements=step_seqs * draft.markov_rank, ops_per_element=1,
                 dtype=draft.activation_dtype, family="embedding", phase=phase,
                 recipe="markov_embedding", shape=Slot.of((step_seqs, draft.markov_rank)),
+                execution=OpExecutionContract(token_work=OpTokenWorkContract(embedding_role=Slot.of("markov"))),
             ),
                          sharding=OpShardingContract(replicated=Slot.of(True)),
                      )
@@ -1359,8 +1361,8 @@ def _append_dspark_decode_head(
                 op_id=f"{prefix}markov_bias_{m_step}", deps=(base_logits_id, markov.op_id),
                 stage=stage, layer=-1, requests=requests, elements=step_seqs * draft_vocab,
                 ops_per_element=1, dtype=draft.activation_dtype, family="elementwise", phase=phase,
-                recipe="markov_bias",
-                shape=Slot.of((step_seqs, draft_vocab)),
+                recipe="markov_bias", shape=Slot.of((step_seqs, draft_vocab)),
+                execution=OpExecutionContract(lowering=OpLoweringContract(native_kind=Slot.of(SymbolName("Add")))),
             )
             ops.extend((lookup, markov, correction))
             cur = correction.op_id
@@ -2090,6 +2092,7 @@ def _lower_dspark_draft_program(
             ports=OpPortContract(
                 control_edges=Slot.of(tuple(ControlEdgeRecord(NodeId(dep)) for dep in embed_deps)),
             ),
+            execution=OpExecutionContract(token_work=OpTokenWorkContract(embedding_role=Slot.of("vocab"))),
         )
         ops.append(embedding)
         body_ready = embedding.op_id
@@ -3020,6 +3023,7 @@ def _lower_ar_draft_steps(
                             + draft.hidden_size * dtype_bytes(draft.activation_dtype)
                         )
                     ),
+                    execution=OpExecutionContract(token_work=OpTokenWorkContract(embedding_role=Slot.of("vocab"))),
                 ),
                 ports=OpPortContract(
                     control_edges=Slot.of(

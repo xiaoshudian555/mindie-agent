@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Literal, TypeGuard, TypeVar, get_args
+from typing import Literal, TypeAlias, TypeGuard, TypeVar, get_args
 
 from mindie_agent.contracts.ir.types import DeploymentRole, Phase
 
@@ -34,8 +34,10 @@ ActivationFusionMode = Literal["declared_onchip_handoff", "unfused_situ_eager_ch
 ActivationKind = Literal["none", "gelu", "gelu_new", "gelu_tanh", "gelu_pytorch_tanh", "quick_gelu", "silu", "situ", "swiglu", "clipped_swiglu", "geglu", "relu", "relu2", "sigmoid", "tanh", "squared_relu", "silu_and_mul", "swish", "swish_glu", "identity", "swiglu_clamped", "swigluoai", "swiglustep"]
 AttentionKind = Literal["mha", "gqa", "mqa", "mla", "dsa", "gdn", "kda", "linear", "full", "sliding_window", "sparse", "indexed", "latent", "diffusion", "vision"]
 AttentionViewKind = Literal["dense_paged_latent", "mixed_quant_shared_kv", "situ", "paged_gqa", "dense_gqa", "latent_mla", "transpose_batchmatmul", "paged_mla", "indexed_attention", "sparse_mla", "prefill_mla", "dense_gqa_tensor_views", "paged_gqa_tensor_views", "indexed_latent", "input", "output", "query", "shared_kv", "indices"]
+BarrierRole = Literal["kv_cache_ready", "input_ready", "shared_cache_dependency", "sequence_parallel_view", "draft_ready"]
 CacheBasis = Literal["hadamard", "identity", "none", "quarot"]
 CacheKind = Literal["none", "gqa", "mla", "latent", "index_pool_tail", "indexer", "swa", "recurrent", "engram", "index_scale_store", "index_store", "cache"]
+CacheStoreKind = Literal["gqa_kv", "gqa_key", "gqa_value", "keypool_dual", "qsa_index_dual", "region_summary_dual", "dsa_index_carry"]
 CaptureProducerScope = Literal["", "target", "draft"]
 CachePayloadKind = Literal["block_scale", "row_scale", "payload", "offset", "scale", "key", "value", "payload_rows", "return_rows"]
 CachePolicy = Literal["normal", "persistent", "disable", "default", "none", "lru", "reuse", "isolated", "host", "device"]
@@ -102,6 +104,7 @@ CommitPolicy = Literal["commit", "commit_boundary", "commit_plan", "state_publis
 ComputeFormatOrigin = Literal["catalog_default", "explicit", "source", "typed", "calibrated", "resolved_generic_fp8", "resolved_native_fp4"]
 Dequantization = Literal["none", "static", "dynamic", "deferred", "fused", "fixpipe", "row_scale", "row_column_scale", "groupwise_fused"]
 DraftMode = Literal["none", "mtp", "eagle", "eagle3", "ngram", "draft_model", "external", "same_model", "self", "separate", "draft", "inline"]
+EmbeddingRole = Literal["vocab", "markov", "draft_query", "position"]
 ExecutionClass = Literal["aiv_only", "aic_only", "mixed", "mix", "aicpu", "vector", "cube"]
 ExecutionCore = Literal["CCU_SCHED", "aicore_simd", "aicore_simt", "aicore", "aic", "aicpu", "aiv", "mix", "mixed", "host", "simt", "vector", "cube"]
 ExecutionIsolation = Literal["isolated", "shared", "disjoint", "none", "process", "device", "stream"]
@@ -109,13 +112,26 @@ ExpertSlotWeightKind = Literal["uniform", "probability", "router", "routed", "ma
 FaQuantMode = Literal["none", "mxfp8_qfa", "qfa", "qsa", "int8", "int8_c8", "fp8", "turboquant_v4", "turboquant_sfa"]
 FeatureStatus = Literal["capacity_exceeded", "granted", "unsupported", "disabled", "enabled", "unavailable", "not_applicable", "rejected"]
 FfnCategory = Literal["dense", "dense_mlp", "shared_expert", "routed_expert", "expert", "shared", "mlp", "ffn", "mla.o", "mla.q", "mla.q_a", "mla.q_b", "mla.kv_a", "mla.kv_b", "attn.o", "attn.qkv", "other"]
-FfnRole = Literal["activation", "down", "gate_up", "gate", "up", "shared", "routing"]
-FusionRole = Literal["attention", "causal_conv1d", "gated_rmsnorm", "gdn", "kda", "mla_prolog", "short_convolution", "inplace_partial_rotary_mul", "block_sparse_attention"]
+FfnRole = Literal[
+    "activation", "down", "gate_up", "gate", "up", "shared", "routing",
+    "shared_join", "shared_gate", "route_pack", "route_unpack", "receive_reorder",
+    "combine_unorder",
+    "expert_dispatch", "expert_scale_dispatch", "expert_quantized_dispatch",
+    "expert_combine", "route_normalize",
+]
+FusionRole = Literal["attention", "causal_conv1d", "gated_rmsnorm", "gdn", "kda", "mla_prolog", "recurrent_vector", "short_convolution", "inplace_partial_rotary_mul", "block_sparse_attention"]
 FusionPhase = Literal["prefill", "decode", "draft_prefill", "draft_decode", "mixed", "denoise", "denoise_step", "text_encode", "vae_decode", "vision_encode", "verify", "draft", "warmup"]
 FusionScope = Literal["prefill", "decode", "draft_prefill", "draft_decode", "mixed", "denoise", "denoise_step", "text_encode", "vae_decode", "vision_encode", "verify", "draft", "warmup", "attention", "ffn", "embedding", "head", "vision", "diffusion", "norm", "recurrent", "linear", "moe", "body", "residual", "model", "subgraph"]
 FusionTier = Literal["K0", "K1", "K2", "K3", "K4", "K3_dsl_pipeline", "K1_recipe", "K2_native", "K0_reference"]
 GatherPosition = Literal["before_sfa_consumes_index_topk", "before_attention", "after_attention", "before_projection", "after_projection", "unified"]
 GraphReplayScope = Literal["none", "full", "piecewise", "decode_only_graph_capture", "full_and_piecewise", "eager", "aclgraph_full", "aclgraph_piecewise"]
+HyperConnOpRole = Literal[
+    "values_fp32", "inverse_rms", "affine", "sinkhorn",
+    "pre_mix", "pre_fused", "post_mix", "post_fused", "post_collapse",
+    "lowrank_down_inject", "lowrank_head_down", "lowrank_silu",
+    "lowrank_up", "lowrank_head_up", "gate_mix", "text_gated_residual",
+    "combine", "combine_norm", "final_collapse_sigmoid", "final_collapse_mix",
+]
 IndexHeadReduction = Literal["complete_local", "partial", "allreduce"]
 IndexKind = Literal["none", "c4", "full", "shared", "msa_block_score", "qsa_lightning_indexer_v2", "region_csa_score", "lightning_indexer", "lightning_indexer_v2", "linear_weighted_query"]
 InvocationClass = Literal["aicpu", "group_test", "vector", "cube", "mix", "compute", "memory", "collective", "framework", "host"]
@@ -198,6 +214,7 @@ ReductionKind = Literal["sum", "max", "min", "prod", "mean", "none", "avg", "l1"
 RepoMode = Literal["0", "1"]
 RetainedKvLayout = Literal["source_s2_tile_adjacent_generations"]
 RmsNormSourceClass = Literal["gemma", "GemmaRMSNorm", "GemmaRMSNormXPU", "Gemma3RMSNorm", "rmsnorm", "RMSNorm", "LlamaRMSNorm", "DeepseekV3RMSNorm", "gated_rmsnorm", "gemma_rms_norm"]
+RouterTopkMode = Literal["group_score", "group_topk", "expert_topk"]
 ScaleFormat = Literal["none", "bf16", "fp16", "fp32", "float32", "fp8_e8m0", "e8m0", "ue8m0", "int64", "uint64", "packed_int64_fp32", "packed_uint64_fp32"]
 ScaleGranularity = Literal["none", "per_tensor", "per_token", "per_row", "per_channel", "per_group", "per_block", "block32", "mx32", "group128"]
 ScalePack = Literal["none", "1", "2", "pack1", "pack2", "single", "pair", "paired"]
@@ -207,6 +224,9 @@ ShapeBasis = Literal["logical", "semantic", "local", "padded", "physical", "laun
 ShardStrategy = Literal["none", "row", "column", "replicated", "sharded", "partial", "tp", "ep", "sp", "gather", "reduce_scatter", "all_reduce"]
 SourceTrack = Literal["raw_eager", "shipping", "proposed", "target", "mainline", "experimental", "diagnostic"]
 SpeculativeMethod = Literal["none", "ngram", "ngram_gpu", "ngram_host", "eagle", "eagle3", "mtp", "draft_model", "external_draft", "suffix", "medusa", "lookahead", "mimo", "dflash", "dflash2", "dspark"]
+StateObligationPlane: TypeAlias = Literal[
+    "kv_k", "kv_v", "kv_latent", "dsa_index", "local_window_kv", "ssm", "conv", "offload_tier",
+]
 StorageMode = Literal["device_bf16", "device_int8", "host_bf16", "host_int8", "host_uva", "host_pinned", "host", "device", "dense", "packed", "sparse", "paged", "none"]
 StructureBlock = Literal["attention", "ffn", "embedding", "head", "vision", "diffusion", "norm", "recurrent", "linear", "moe", "body", "residual"]
 StructureKind = Literal["dense_paged_latent", "mixed_quant_shared_kv", "situ", "attn_res_prefix", "compressed_attention", "dsa", "gdn", "kda", "mhc", "mla", "moe", "norm_gate", "pooled_indexer", "qkv_preprocess"]
@@ -718,3 +738,18 @@ def parse_pcp_lane_policy(raw: str) -> PcpLanePolicy:
     if raw in _PCP_LANE_POLICY_MAP:
         return _PCP_LANE_POLICY_MAP[raw]
     raise ModelingError(f"pcp_lane_policy_unsupported:{raw}")
+
+
+def parse_barrier_role(raw: str) -> BarrierRole:
+    tokens: tuple[BarrierRole, ...] = get_args(BarrierRole)
+    return _parse(raw, tokens, "barrier_role")
+
+
+def parse_cache_store_kind(raw: str) -> CacheStoreKind:
+    tokens: tuple[CacheStoreKind, ...] = get_args(CacheStoreKind)
+    return _parse(raw, tokens, "cache_store_kind")
+
+
+def parse_state_obligation_plane(raw: str) -> StateObligationPlane:
+    tokens: tuple[StateObligationPlane, ...] = get_args(StateObligationPlane)
+    return _parse(raw, tokens, "state_obligation_plane")

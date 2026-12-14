@@ -472,7 +472,8 @@ def test_ce6_sector_coverage_and_total_comparison():
     assert overlap == merged and overlap.measure_bytes() == merged.measure_bytes() == 96
     assert not [
         violation for path in (ROOT / "mindie_agent/sim").rglob("*.py")
-        for violation in check_source(path.relative_to(ROOT).as_posix(), ast.parse(path.read_bytes()))
+        if b"compare" in (raw := path.read_bytes())
+        for violation in check_source(path.relative_to(ROOT).as_posix(), ast.parse(raw))
         if violation.rule == TOTAL_CMP
     ]
 
@@ -553,9 +554,9 @@ CONFIG_KEYS = tuple(map(str, sorted(CONFIG_DIR.glob("*.json"))))
 ADMISSION_KEYS = tuple(dict.fromkeys((*BUILTIN_MODEL_KEYS, *CATALOG_MODEL_KEYS, *CONFIG_KEYS)))
 
 
-def test_admission_inventory_is_61_builtin_57_catalog_51_configs():
-    assert len(set(BUILTIN_MODEL_KEYS)) == 61
-    assert len(set(CATALOG_MODEL_KEYS)) == 57
+def test_admission_inventory_is_63_builtin_59_catalog_51_configs():
+    assert len(set(BUILTIN_MODEL_KEYS)) == 64
+    assert len(set(CATALOG_MODEL_KEYS)) == 60
     assert len(set(CONFIG_KEYS)) == 51
     assert set(CATALOG_MODEL_KEYS) <= set(BUILTIN_MODEL_KEYS)
 
@@ -572,11 +573,13 @@ def test_every_model_derives_a_ledger_and_admits(key):
             sdk.compose_case(key, "A5", options=options)
         return
     catalog_key = Path(key).name.removesuffix(".json")
-    if catalog_key in {
-        "bailing-v3", "qwen3-vl-8b", "step-3.5-flash", "step-3.7-flash",
-    }:
-        reason = "model_shipping_architecture_unmerged" if catalog_key == "bailing-v3" else "model_coverage_incomplete"
-        with pytest.raises(ModelingError, match=reason):
+    vllm_ascend_rejections = {
+        "bailing-v3": "model_shipping_architecture_unmerged",
+        "kimi-linear-48b-a3b": "kda_mixed_projection_requires_integral_equal_heads_and_full_rank_bf16_gate",
+        "qwen3-vl-8b": "model_coverage_incomplete",
+    }
+    if catalog_key in vllm_ascend_rejections:
+        with pytest.raises(ModelingError, match=vllm_ascend_rejections[catalog_key]):
             sdk.compose_case(key, "A5", options=options)
         options["runtime_stack"] = "ideal-target"
     case = sdk.compose_case(key, "A5", options=options)

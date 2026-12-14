@@ -205,7 +205,8 @@ def test_make_bf16_lightning_op_and_strip_case_preserve_typed_contracts() -> Non
     assert op.source_boundary == "kernel"
     assert op.coverage == "bf16_li_mechanism_program"
     assert op.layout == "TND/PA_BBND"
-    assert op.local_shape == (4, 4, 128)
+    assert op.local_shape == (4, 512)
+    assert op.ports.tensor_inputs[0].shape == Slot.of((4, 4, 128))
     assert op.flops > 0 and op.vector_ops > 0
     assert op.hbm_bytes == op.mte2_bytes + op.mte3_bytes
     assert not op.ports.output_shape.present
@@ -282,7 +283,7 @@ def test_indexed_mla_batch_analytic_ops_preserves_batch_shapes_and_iteration_joi
     batched = builder.ops[0]
     assert not batched.ports.output_shape.present
     assert batched.local_shape[0] == 2
-    assert batched.local_shape == (2, 2, 2049, 32, 512, 512)
+    assert batched.local_shape == (2, 32, 512)
     assert len(batched.ports.tensor_outputs) == 1
     assert batched.ports.tensor_outputs[0].shape == Slot.of((2, 32, 512))
     assert batched.execution.attention.attention_batch == Slot.of(2)

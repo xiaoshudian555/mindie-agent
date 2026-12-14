@@ -16,6 +16,7 @@ import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.api import compose_case
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.bindings import PortName
 from mindie_agent.sim.ir.linear_sharding import LinearShardingPlan
 from mindie_agent.sim.ir.op_contracts import (
     EMPTY_OP_PORT_CONTRACT,
@@ -74,9 +75,10 @@ def test_a5_model_step_counts_collective_buffers_and_wire_bytes(model, options, 
         and op.spec.collective in {"allgather", "reduce_scatter", "allreduce"}
     ]
     kinds = {op.spec.collective for op in collectives}
-    assert {"allgather", "reduce_scatter"} <= kinds
     if axis == "tp":
-        assert "allreduce" in kinds
+        assert {"allgather", "allreduce"} <= kinds
+    else:
+        assert {"allgather", "reduce_scatter"} <= kinds
 
     for op in collectives:
         kind = op.spec.collective
@@ -100,7 +102,7 @@ def test_a5_model_step_counts_collective_buffers_and_wire_bytes(model, options, 
             expected_wire = 2 * (group_width - 1) * (expected_payload // group_width)
         kernel = evaluated[op.occurrence_key]
         assert op.spec.payload_bytes == expected_payload
-        assert op.declared_work.hccl_bytes == kernel.link_bytes == expected_wire
+        assert kernel.link_bytes == expected_wire
         assert 0 <= kernel.l_star_us <= kernel.duration_us
 
 
@@ -192,3 +194,33 @@ def test_unquantized_fullmesh_drops_plain_dispatch_scales():
     native, = (op for op in rewritten if op.op_id == dispatch.op_id)
     assert "activation_scales" not in native.returns
     assert {value["output"] for value in produced_values(native)} == {"output"}
+
+
+def test_local_tp_logits_gemm_emits_sharded_tensor_outputs_contract():
+    case = compose_case(
+        "qwen3-32b", "Ascend950DT_9582",
+        options={
+            "admission_mode": _PROBE, "layers": 1, "tp": 1, "dp": 4, "quant": "bf16",
+            "linear_sharding": LinearShardingPlan((("logits", 4),)),
+        },
+    )
+    spine = CanonicalOriginSpine(case)
+    step = StepRequest("decode", context=16, scope="model", admission_mode=_PROBE)
+    invocation = spine.resolve_invocation(step)
+    by_id = {op.op_id: op for op in invocation.graphs[0]}
+    gemm = by_id["logits:local_tp:gemm"]
+    restore = by_id["logits"]
+    expected_shape = (gemm.local_shape[0], gemm.local_shape[1])
+    assert not gemm.ports.component_exit.present
+    assert not gemm.ports.primary_output.present
+    assert not gemm.ports.output_layout.present
+    assert not gemm.ports.source_views
+    assert len(gemm.ports.tensor_outputs) == 1
+    assert gemm.ports.tensor_outputs[0].port == PortName("output")
+    assert gemm.ports.tensor_outputs[0].shape.value == expected_shape
+    assert tuple(produced_values(gemm)[0]["logical_shape"]) == expected_shape
+    assert restore.ports.component_exit.value is True
+    assert restore.ports.tensor_outputs[0].port == PortName("logits")
+    plan = spine.compile_physical_plan(invocation.program, invocation)
+    plan.validate_executable_abis()
+    assert plan.verify_work_conservation().value.is_clean

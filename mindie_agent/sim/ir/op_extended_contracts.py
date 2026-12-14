@@ -553,8 +553,9 @@ class RegionAddressRun:
     row_bytes: int
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {"base_byte": encode(self.base_byte), "stride_bytes": encode(self.stride_bytes),
-                "rows": encode(self.rows), "row_bytes": encode(self.row_bytes)}
+        return {"base_byte": encode(self.base_byte), "stride_bytes": encode(self.stride_bytes), "rows": encode(self.rows), "row_bytes": encode(self.row_bytes)}
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (wire(self.base_byte), wire(self.stride_bytes), wire(self.rows), wire(self.row_bytes))
 
 
 @dataclass(frozen=True, slots=True)
@@ -569,10 +570,9 @@ class RegionTensorObligation:
     required_final_visibility: Slot[Literal["owner", "die", "device", "host"]] = EMPTY_SLOT
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {"die": encode(self.die), "allocation_id": encode(self.allocation_id),
-                "tensor_version": encode(self.tensor_version), "ranges": encode(self.ranges),
-                "address_runs": encode(self.address_runs), "initial_residency": encode(self.initial_residency),
-                "required_final_visibility": encode(self.required_final_visibility)}
+        return {"die": encode(self.die), "allocation_id": encode(self.allocation_id), "tensor_version": encode(self.tensor_version), "ranges": encode(self.ranges), "address_runs": encode(self.address_runs), "initial_residency": encode(self.initial_residency), "required_final_visibility": encode(self.required_final_visibility)}
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (wire(self.die), wire(self.allocation_id), wire(self.tensor_version), wire(self.ranges), wire(self.address_runs), wire(self.initial_residency), wire(self.required_final_visibility))
 
 
 @dataclass(frozen=True, slots=True)

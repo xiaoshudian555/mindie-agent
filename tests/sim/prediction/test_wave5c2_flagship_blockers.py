@@ -26,8 +26,9 @@ _A5 = "Ascend950DT_9582"
 _DEEPSEEK = "deepseek-v4.1-flash"
 _CAPTURE_MODE = "decode_only_graph_capture"
 
-# Full 40L 8/16-rank DeepSeek-V4.1-Flash decode runs exact per-port live L2 residency (Wave 5D1 INV-L2-IDENTITY).
-pytestmark = pytest.mark.case_timeout(150)
+# Full 40L 8/16-rank DeepSeek-V4.1-Flash decode runs exact per-port live L2 residency
+# (70-146s local / >150s under A3 farm concurrency).
+pytestmark = pytest.mark.case_timeout(300)
 
 
 def test_fp8_index_keeps_exponent_scale_format_and_byte_storage() -> None:
@@ -50,6 +51,8 @@ def test_fp8_index_keeps_exponent_scale_format_and_byte_storage() -> None:
     assert all(op.quant.scale_format.value == "fp8_e8m0" for op in quantizers)
 
 
+# Full 40L 8-rank v4.1 decode (index_source_layer_ids reaches L36) exceeds 300s under A3 -n 64 concurrency.
+@pytest.mark.case_timeout(450)
 def test_a5_fp8_decode_binds_grouped_output_and_packed_indexer() -> None:
     case = api.compose_case(_DEEPSEEK, _A5, options={
         "admission_mode": _PROBE,
@@ -127,7 +130,7 @@ def test_engram_tp_reconstructs_embeddings_from_rank_shards() -> None:
     assert isinstance(evaluation, OriginStepEvaluation)
     gathers = [
         op for _, ops in evaluation.physical_plan.kernels_by_rank for op in ops
-        if op.logical_attrs.source_recipe.text_or("") == "catalog_engram_tp_gather"
+        if op.family == "allgather" and ".engram_broadcast_t" in op.occurrence_key[-1]
     ]
     assert gathers
     for op in gathers:
@@ -147,16 +150,11 @@ def test_msa_topk_binds_fp32_values_and_int64_indices() -> None:
     evaluation = api.evaluate_step(case, StepRequest("decode", 1, 512, 4, scope="model", admission_mode=_PROBE))
     assert isinstance(evaluation, OriginStepEvaluation)
     ops = tuple(op for _, rank_ops in evaluation.physical_plan.kernels_by_rank for op in rank_ops)
-    topk = [op for op in ops if op.occurrence_key[-1].endswith(".index_topk")]
-    assert topk
-    for op in topk:
-        assert op.abi_binding.aclnn_symbol == "aclnnTopk"
-        assert tuple(port.dtype for port in op.output_ports) == ("fp32", "int64")
-        casts = [candidate for candidate in ops if candidate.occurrence_key[:3] == op.occurrence_key[:3]
-                 and candidate.occurrence_key[-1] == op.occurrence_key[-1] + "_indices_cast"]
-        assert len(casts) == 1
-        assert casts[0].input_ports[0].dtype == "int64"
-        assert casts[0].output_ports[0].dtype == "int32"
+    scores = [op for op in ops if op.occurrence_key[-1].endswith(".index_scores")]
+    assert scores
+    for op in scores:
+        assert op.abi_binding.aclnn_symbol == "aclnnMsaIndexScore"
+        assert tuple(port.dtype for port in op.output_ports) == ("int32",)
 
 
 @pytest.mark.parametrize(("graph_mode", "max_num_seqs", "expected"), [

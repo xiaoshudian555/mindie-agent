@@ -51,6 +51,7 @@ from mindie_agent.sim.ir.leaf_program import (
     PipeName,
     PipePlacement,
     ResourceWorkTerms,
+    StageRole,
     SyncEdge,
     TileWaveSpec,
     WavePhaseSpec,
@@ -476,7 +477,7 @@ def _index_bytes(port: TensorPortContract, hw: ResolvedHardwareEnv) -> int:
 
 def _cache_precision(spec: AttentionKernelSpec, abi: str, hw: ResolvedHardwareEnv) -> ComputePrecision:
     dtype = _dtype(spec.query_dtype)
-    if abi == cann_symbols.KvQuantSparseFlashAttention:
+    if abi == cann_symbols.KvQuantSparseFlashAttention and spec.fa_quant_mode != "turboquant_sfa":
         dtype = _dtype(spec.kv_dtype)
     elif abi == "paged_mla_qfa" or spec.fa_quant_mode == "mxfp8_qfa":
         dtype = "mxfp8"
@@ -818,7 +819,11 @@ class PagedMlaPhysics:
         ):
             raise ValueError("paged_mla_sparse_attention_requires_float_selection_geometry")
         arch35 = uses_arch35_mla_datapath(hw)
-        if abi in _SPARSE_FLASH | _DENSE_FLASH | _MIXED_SPARSE and not arch35:
+        if (
+            abi in _SPARSE_FLASH | _DENSE_FLASH | _MIXED_SPARSE
+            and not (abi == "cann_mixed_quant_sparse_flash_mla" and spec.fa_quant_mode == "turboquant_v4")
+            and not arch35
+        ):
             raise ValueError(f"paged_mla_a5_implementation_required:{abi}")
         if abi in _SPARSE_FLASH and (mla.kv_lora_rank != 512 or spec.num_kv_heads != 1):
             raise ValueError("flash_mla_sparse_geometry_unsupported")
@@ -940,7 +945,7 @@ class PagedMlaPhysics:
                           caps=_matrix_caps(hw, work.qk_l0a, work.qk_l0b, len(active_aics)),
                           placement=cube_placement),
             LeafStageSpec("softmax", ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", work.softmax),)),
-                          latency_ms=handoff, placement=vector_placement),
+                          latency_ms=handoff, placement=vector_placement, stage_role=StageRole.PAIRED_VECTOR),
             LeafStageSpec("pv", ResourceWorkTerms(aic_flops=((precision, work.pv),),
                                                    mte1_bytes=work.pv_l0a + work.pv_l0b,
                                                    fixpipe_bytes=work.value_fixpipe),
@@ -948,7 +953,7 @@ class PagedMlaPhysics:
                           placement=cube_placement),
             LeafStageSpec("update", ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", work.update),)),
                           latency_ms=paired_ns / 1e6 if abi in _SPARSE_FLASH else handoff,
-                          placement=vector_placement),
+                          placement=vector_placement, stage_role=StageRole.PAIRED_VECTOR),
         )
         if abi in _SPARSE_FLASH or (
             arch35 and work.gather_entries and (abi == "sparse_flash_mla" or abi in FLOAT_SPARSE_ATTENTION_IMPLEMENTATIONS)
@@ -1009,7 +1014,7 @@ class PagedMlaPhysics:
             TheoreticalLowerBound(compute, hbm, 0.0, l_star_us=max(compute, hbm)),
             hw.primitive_binding.manifest_sha256, binding.upstream_source_ref,
         )
-        edges = tuple(SyncEdge(src.stage_id, dst.stage_id, "paired_ffts" if dst.stage_id in {"softmax", "update"}
+        edges = tuple(SyncEdge(src.stage_id, dst.stage_id, "paired_ffts" if dst.stage_role is StageRole.PAIRED_VECTOR
                                else "data") for src, dst in pairwise(stages))
         waves = (_flash_pipeline(stages, handoff_waves, len(inputs), sparse=abi in _SPARSE_FLASH)
                  if local_flash and not partial and handoff_waves > 1 else

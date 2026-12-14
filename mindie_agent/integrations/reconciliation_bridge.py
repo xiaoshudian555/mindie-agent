@@ -101,10 +101,18 @@ def _physical_expected_plan(
         if realized != requested:
             raise ValueError("ragged_row_physical_request_mismatch")
         # Bind the extent at the backbone entry, before later sharding or draft launches change it.
-        launch_rows = next((
-            op.inputs[0].physical_shape[0] for op in rank_ops
-            if op.family in {"embedding", "rmsnorm", "add_rmsnorm"} and op.inputs and op.inputs[0].physical_shape
-        ), None)
+        entry_op = next((op for op in rank_ops if op.family in {"embedding", "rmsnorm", "add_rmsnorm"}), None)
+        launch_rows: int | None = None
+        if entry_op is not None:
+            if entry_op.family == "embedding":
+                if len(entry_op.input_ports) == len(entry_op.inputs):
+                    launch_rows = next((
+                        tensor.physical_shape[0]
+                        for port, tensor in zip(entry_op.input_ports, entry_op.inputs, strict=True)
+                        if port.port_name == "token_ids" and tensor.physical_shape
+                    ), None)
+            elif entry_op.inputs and entry_op.inputs[0].physical_shape:
+                launch_rows = entry_op.inputs[0].physical_shape[0]
         if launch_rows != len(geometry.valid_mask):
             raise ValueError("ragged_row_physical_padding_mismatch")
     return replace(expected, ragged_row_geometry=geometry, kernels=tuple(

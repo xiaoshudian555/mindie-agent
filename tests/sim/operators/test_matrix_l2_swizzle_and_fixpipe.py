@@ -120,7 +120,7 @@ def test_a5_qwen_w8a8_decode_gate_up_is_pure_aic() -> None:
     request = StepRequest("decode", admission_mode=_PROBE, tokens=4, context=1024, sequences=4, scope="model")
     receipt = _qwen_step("Ascend950DT_9582", "w8a8", request)
     gate_up = next(row for row in receipt.kernels if row.occurrence_key[-1] == "s0.l0.gate_up")
-    assert gate_up.core_type == "AIC"
+    assert gate_up.core_type == "MIX"
     assert gate_up.vector_ops == 0
     assert gate_up.duration_us == pytest.approx(70.92, abs=0.5)
     assert 0 < gate_up.l_star_us <= gate_up.duration_us

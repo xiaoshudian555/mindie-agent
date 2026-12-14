@@ -296,7 +296,7 @@ def test_long_fia_decode_streams_near_the_hbm_floor(sku: str, tp: int, contexts:
 def test_narrow_router_decode_exposes_fixpipe_at_low_occupancy(sku: str, minimum: float, maximum: float) -> None:
     request = StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=4, context=256, scope="model")
     row, leaf, hw = _kernel("qwen3-30b-a3b", sku, request, "router")
-    assert row.aclnn_symbol == "aclnnMatmul"
+    assert row.aclnn_symbol == ("aclnnMm" if sku in {_A3, _A3_9362} else "aclnnMatmul")
     assert minimum <= row.duration_us <= maximum
     assert row.bound_type == "aic"
     assert 0 < row.l_star_us <= 1.0

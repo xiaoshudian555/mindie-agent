@@ -83,6 +83,8 @@ def _compose(model_name: str, sku: str, **options: object):
     )
 
 
+# Full DSpark 7-proposal compile + evaluate exceeds the 15s tier0 budget under farm contention.
+@pytest.mark.case_timeout(45)
 @pytest.mark.parametrize(
     ("model_name", "sku", "tp_ep", "quant_recipe", "feature_track"),
     [

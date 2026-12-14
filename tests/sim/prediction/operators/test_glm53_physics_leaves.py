@@ -20,6 +20,7 @@ from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, St
 from mindie_agent.sim.hub.evaluator import leaf_occurrence
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.physical_plan import abi_cube_work
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.operators.hyper_connections.leaf import (
     HYPER_CONNECTIONS_DESCRIPTOR,
@@ -84,7 +85,7 @@ def test_key_pool_owner_handoff(glm):
     assert stages["projection_ready"].latency_ms == hw.primitive_band("P13_crosscore_sync", "mode2_paired_ns").value / 1e6
     assert proj.work.fixpipe_bytes == 2 * op.spec.query_tokens * op.spec.index_dim * 4
     assert stages["advance_token_ring"].work.total_aiv_ops > 0
-    assert program.useful_flops.value == op.declared_work.aic_flops
+    assert program.useful_flops.value == abi_cube_work(op)
 
 
 def test_pooled_score_radix_and_gather(glm):

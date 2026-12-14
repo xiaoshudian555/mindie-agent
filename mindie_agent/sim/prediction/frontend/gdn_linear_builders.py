@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 from mindie_agent.sim.catalog.attention_common import AttentionResult
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, parse_dtype_code
-from mindie_agent.sim.ir.domain_types import PortName, SymbolName
+from mindie_agent.sim.ir.domain_types import OpFamilyId, PortName, SymbolName
 from mindie_agent.sim.ir.leaf_specs import (
     CausalConvParams,
     GdnParams,
@@ -30,7 +30,7 @@ from mindie_agent.sim.ir.leaf_specs import (
     gdn_gate_work,
 )
 from mindie_agent.sim.ir.op_contracts import ControlEdgeRecord, OpPortContract, OpShardingContract
-from mindie_agent.sim.ir.op_domain_contracts import DeclarationSource, TensorGeometry
+from mindie_agent.sim.ir.op_domain_contracts import DeclarationSource, TensorLayoutDeclaration
 from mindie_agent.sim.ir.op_execution_contracts import (
     OpAttentionContract,
     OpExecutionContract,
@@ -44,9 +44,12 @@ from mindie_agent.sim.ir.op_extended_contracts import (
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, NullToken, Slot
 from mindie_agent.sim.prediction.frontend.gdn_call_builders import (
     GDN_VERIFY_KERNEL,
+    ascend_fused_gdn_decode,
     bind_gdn_chunk_ports,
     emit_decode_qk_norm,
+    emit_gdn_projection_split,
     gdn_decode_parameters,
+    gdn_ssa_phase,
     gdn_verify_outputs,
 )
 from mindie_agent.sim.prediction.frontend.recurrent_builders import gdn_record_head_bytes
@@ -64,6 +67,7 @@ from mindie_agent.sim.prediction.program.implementation_audit import add_input_p
 from mindie_agent.sim.prediction.projections import (
     gdn_input_projections,
 )
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder, SsaBridgePhase
 from mindie_agent.sim.prediction.structure_groups import declare_group as _declare_group
 from mindie_agent.sim.prediction.structure_groups import source_reference as _source_reference
 from mindie_agent.sim.schema.case import Software
@@ -71,7 +75,7 @@ from mindie_agent.sim.schema.common import ModelingError, align_up, dtype_bytes
 from mindie_agent.sim.schema.json_codec import declared_field, freeze_json
 from mindie_agent.sim.schema.json_wire import project_json
 from mindie_agent.sim.schema.operators import PCP_GDN_HUPDATE_RECIPE
-from mindie_agent.sim.schema.tensors import TensorValue
+from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
 from mindie_agent.sim.schema.workload import RequestView
 
 from .recurrent_linear_geometry import (
@@ -141,6 +145,13 @@ class _DeclareGdnGroup(Protocol):
 
 declare_group: _DeclareGdnGroup = _declare_group
 source_reference: Callable[[str, str], dict[str, str]] = _source_reference
+
+def _gdn_ssa(b: Builder) -> tuple[LogicalGraphBuilder, SsaBridgePhase]:
+    role, phase = gdn_ssa_phase(b.common["phase"])
+    return LogicalGraphBuilder(
+        prefix=b.prefix, layer_idx=b.common["layer"], role=role, stage=b.common["stage"], requests=b.common["requests"],
+    ), phase
+
 
 @dataclass(frozen=True, slots=True)
 class GdnDecodeOptions:
@@ -215,34 +226,41 @@ def _gdn_chunk32(
     )
     roles = ("q", "k", "v", "gate", "beta")
     chunk_pairs = chunks * heads * chunk * chunk
-    prepare = b.work(
-        "gdn_prepare", tuple(value.producer for value in inputs), (1, heads, rows, dk),
-        family="gdn_prepare", recipe="gdn_prepare_arch35_chunk32", dtype="bf16",
-        flops=FLOPS_PER_MAC * chunks * chunk * chunk * (key_width + heads * (dk + dv)),
-        read=rows * (QK_INPUTS * key_width * item + value_width * item + heads * (fp32 + item)
-                     + (key_width + heads * (dk + dv)) * item),
-        write=rows * (QK_INPUTS * keys * (dk * item + fp32) + heads * (fp32 + chunk * item)),
-        vector=rows * (QK_INPUTS * key_width * GDN_L2_NORM_OPS
-                       + heads * (dk + dv) * GDN_PREPARE_SCALE_OPS)
-        + chunks * heads * (chunk * GDN_GATE_CUMSUM_OPS
-                            + chunk * chunk * GDN_CAUSAL_DECAY_OPS + GDN_CHUNK32_INVERSE_OPS),
-        hbm_read=rows * (QK_INPUTS * key_width * item + value_width * item + heads * (fp32 + item)
-                         + (key_width + QK_INPUTS * heads * (dk + dv)) * item),
-        ports=OpPortContract(
-            tensor_inputs=tuple(_value_geometry(value, role) for role, value in zip(roles, inputs, strict=True)),
-            source_views=tuple(_value_geometry(value, role)
-                               for role, value in zip(roles, (*values, gate, beta), strict=True)),
-        ),
-        execution=replace(execution, lowering=replace(
-            execution.lowering, implementation=Slot.of("gdn_prepare_arch35_chunk32"),
-        )),
+    prep_read = rows * (QK_INPUTS * key_width * item + value_width * item + heads * (fp32 + item) + (key_width + heads * (dk + dv)) * item)
+    prep_write = rows * (QK_INPUTS * keys * (dk * item + fp32) + heads * (fp32 + chunk * item))
+    prep_hbm_read = rows * (QK_INPUTS * key_width * item + value_width * item + heads * (fp32 + item) + (key_width + QK_INPUTS * heads * (dk + dv)) * item)
+    prep_builder, bridge_phase = _gdn_ssa(b)
+    prep_x = prep_builder.input("x", (1, heads, rows, dk), DTypeCode.BF16)
+    prep_builder.recurrent(
+        prep_x, kind="recurrent_vector", family=Slot.of(OpFamilyId("gdn_prepare")), output_dtype=Slot.of(DTypeCode.BF16),
+        output_layout=Slot.of(replace(TensorLayout.contiguous((1, heads, rows, dk)), storage_shape=(1, heads, chunks * chunk, dk))),
+        name="gdn_prepare", recipe="gdn_prepare_arch35_chunk32",
     )
-    b.ops[-1] = replace(b.ops[-1], source_boundary="kernel", padded_shape=(1, heads, chunks * chunk, dk),
-                        launch_shape=(1, heads, chunks * chunk, dk))
+    (bridged_prep,) = prep_builder.emit_op_spec_bridge(phase=bridge_phase)
+    prepare = b.add(replace(
+        bridged_prep, deps=tuple(value.producer for value in inputs), source_boundary="kernel",
+        flops=FLOPS_PER_MAC * chunks * chunk * chunk * (key_width + heads * (dk + dv)),
+        mte2_bytes=prep_read, mte3_bytes=prep_write, hbm_bytes=prep_hbm_read + prep_write,
+        vector_ops=rows * (QK_INPUTS * key_width * GDN_L2_NORM_OPS + heads * (dk + dv) * GDN_PREPARE_SCALE_OPS)
+        + chunks * heads * (chunk * GDN_GATE_CUMSUM_OPS + chunk * chunk * GDN_CAUSAL_DECAY_OPS + GDN_CHUNK32_INVERSE_OPS),
+        ports=replace(
+            bridged_prep.ports,
+            tensor_inputs=tuple(_value_geometry(value, role) for role, value in zip(roles, inputs, strict=True)),
+            source_views=tuple(_value_geometry(value, role) for role, value in zip(roles, (*values, gate, beta), strict=True)),
+        ),
+        execution=replace(execution, lowering=replace(execution.lowering, implementation=Slot.of("gdn_prepare_arch35_chunk32"))),
+    ))
 
     gqa = heads // keys
     group = min(GDN_MAX_TASK_GROUP_HEADS, gqa, ceil(len(views) * heads / GDN_CHUNK32_AIC_CORES))
     state_flops, state_ops = execution.kernels.value.recurrent.value.gdn_chunk32_state_work()
+    state_kernels = execution.kernels.value
+    state_rec = state_kernels.recurrent.value
+    state_rec = replace(state_rec, gdn=Slot.of(replace(state_rec.gdn.value, stage="chunk32_state")))
+    state_execution = replace(
+        execution, lowering=replace(execution.lowering, implementation=Slot.of("gdn_state_arch35_chunk32")),
+        kernels=Slot.of(replace(state_kernels, recurrent=Slot.of(state_rec))),
+    )
     state = b.work(
         "gdn_state", (prepare, gather), state_shape, family="gdn_state",
         recipe="gdn_state_arch35_chunk32", dtype="fp32",
@@ -251,9 +269,7 @@ def _gdn_chunk32(
         + (rows * (key_width * ceil(gqa / group) + heads * (dk + dv)) + chunks * state_elements) * item,
         write=len(views) * state_elements * fp32 + chunks * state_elements * item + rows * value_width * item,
         vector=state_ops,
-        execution=replace(execution, lowering=replace(
-            execution.lowering, implementation=Slot.of("gdn_state_arch35_chunk32"),
-        )),
+        execution=state_execution,
     )
     b.ops[-1] = replace(b.ops[-1], source_boundary="kernel")
     group = min(GDN_MAX_TASK_GROUP_HEADS, gqa)
@@ -367,6 +383,7 @@ def _gdn_projections(
     b: Builder, tensors: TensorLowering, deps: str, tokens: int,
     keys: int, heads: int, dk: int, dv: int, tp: int,
     caller: Literal["prefill", "decode", "analytical"],
+    runtime: Software | None = None,
 ) -> tuple[TensorValue, TensorValue, tuple[TensorValue, TensorValue]]:
     lowering: _GdnTensorLowering = tensors
     total_keys = b.plan.linear_key_heads or b.plan.linear_heads
@@ -388,31 +405,10 @@ def _gdn_projections(
             steps=replication - 1,
         )
         conv = lowering.result(packed, (tokens, channels))
-    if caller != "prefill" and b.plan.gdn_layout == "interleaved":
-        widths = (channels, value_width, heads, heads)
-        names = ("mixed_qkv", "z", "beta", "alpha")
-        elems = tokens * sum(widths)
-        split_name = "fused_qkvzba_split_reshape_cat"
-        split = b.vector(
-            split_name, tuple({value.producer: None for value in (conv, gate, beta, alpha)}),
-            elems, 1, family="tensor_copy", shape=Slot.of((tokens, sum(widths))),
-            read_bytes_override=Slot.of(elems * item), write_bytes_override=Slot.of(elems * item),
-            returns=names,
-            execution=OpExecutionContract(
-                lowering=replace(_DECODE_CALLER if caller == "decode" else OpLoweringContract(),
-                                 native_kind=Slot.of(SymbolName(split_name))),
-                kernels=Slot.of(KernelExecutionDeclarations(interleaved_qkvzba=Slot.of(True))),
-            ),
-            ports=OpPortContract(output_count=Slot.of(len(names)), tensor_outputs=tuple(
-                TensorGeometry(PortName(name), dtype=Slot.of(DTypeCode(b.model.activation_dtype)),
-                               shape=Slot.of((tokens, width)), storage_bytes=Slot.of(int(tokens * width * item)))
-                for name, width in zip(names, widths, strict=True)
-            )),
-        )
-        conv, gate, beta, alpha = (
-            lowering.result(split, (tokens, width), output=name)
-            for name, width in zip(names, widths, strict=True)
-        )
+    conv, gate, beta, alpha = emit_gdn_projection_split(
+        b, conv, gate, beta, alpha, tokens=tokens, channels=channels,
+        value_width=value_width, heads=heads, caller=caller, decode_caller=_DECODE_CALLER, runtime=runtime,
+    )
     return conv, gate, (beta, alpha)
 
 
@@ -647,7 +643,8 @@ def _gdn_chunked(
         execution=_gdn_state_execution(views, initial, "gather_read", state_dtype),
     )
     normalized = b.vector("qk_l2norm", (conv,), rows * QK_INPUTS * keys * dk, GDN_L2_NORM_OPS,
-                          shape=Slot.of((rows, QK_INPUTS * keys * dk)))
+                          shape=Slot.of((rows, QK_INPUTS * keys * dk)),
+                          execution=OpExecutionContract(lowering=OpLoweringContract(native_kind=Slot.of(SymbolName("l2norm_fwd")))))
     first = len(b.ops)
     outputs = _analytical_prefill_views(b, views, normalized, gated, chunk, keys, heads, dk, dv,
                                         gdn_initial_state=gather)
@@ -699,7 +696,7 @@ def _gdn_decode(
     runtime: Software | None, *, analytical_recipe: str = "decode_recurrent_scan",
 ) -> AttentionResult:
     """Declare the decode caller over the physical input and capture buffers."""
-    conv_input, gate, gates = _gdn_projections(b, tensors, deps, tokens, keys, heads, dk, dv, tp, "decode")
+    conv_input, gate, gates = _gdn_projections(b, tensors, deps, tokens, keys, heads, dk, dv, tp, "decode", runtime)
     _, capture_scope = GraphPolicy().select(tuple(views), runtime) if runtime is not None else (None, "none")
     core_tokens = tokens if capture_scope == "full" else sum(view.q_len for view in views)
     scan = _gdn_decode_core(
@@ -772,12 +769,20 @@ def _gdn_decode_core(
         channels, width, has_bias=False, activation="silu", rolling_update=True,
         state_history_slots=history + width_max - 1, seq_lengths=lengths,
     )
-    conv = b.work(
-        name_prefix + "short_convolution", tuple({key: None for key in (conv_input.producer, index_column.producer)}), (rows, channels),
-        family="short_convolution", dtype="bf16", recipe=CONV,
-        read=conv_read * channels * item, write=conv_write * channels * item,
-        hbm_read=(rows + history_reads) * channels * item,
-        vector=sum(conv_params.arithmetic(lengths, cache_indices)),
+    conv_builder, bridge_phase = _gdn_ssa(b)
+    conv_x = conv_builder.input("x", (rows, channels), DTypeCode.BF16)
+    conv_builder.recurrent(
+        conv_x, kind="short_convolution", output_dtype=Slot.of(DTypeCode.BF16),
+        output_layout=Slot.of(replace(TensorLayout.contiguous((rows, channels)), storage_shape=(tokens, channels))),
+        name=name_prefix + "short_convolution", recipe=CONV,
+    )
+    (bridged_conv,) = conv_builder.emit_op_spec_bridge(phase=bridge_phase)
+    conv = b.add(replace(
+        bridged_conv,
+        deps=tuple({key: None for key in (conv_input.producer, index_column.producer)}),
+        mte2_bytes=conv_read * channels * item, mte3_bytes=conv_write * channels * item,
+        hbm_bytes=(rows + history_reads + conv_write) * channels * item,
+        vector_ops=sum(conv_params.arithmetic(lengths, cache_indices)), source_boundary="kernel",
         execution=OpExecutionContract(
             lowering=_DECODE_CALLER,
             attention=OpAttentionContract(
@@ -797,8 +802,7 @@ def _gdn_decode_core(
                                         for v in views) + (False,) * zero_slots,
             )))),
         ),
-    )
-    b.ops[-1] = replace(b.ops[-1], source_boundary="kernel", padded_shape=(tokens, channels))
+    ))
     if isinstance(conv_input.output, str):
         b.ops[-1] = add_input_ports(b.ops[-1], ({"op": conv_input.producer, "output": conv_input.output},))
     recurrence = options.implementation
@@ -806,7 +810,9 @@ def _gdn_decode_core(
         raise ModelingError(f"gdn_decode_recurrent_implementation_unknown:{recurrence}")
     native = recurrence == "arch35_fp32" and dk == dv == GDN_HEAD_DIM_K
     recover = speculative and runtime is not None and recover_ssm_enabled(runtime.metadata, declared=runtime.recover_ssm)
-    fused = native or recover
+    fused = native or recover or (
+        not name_prefix and dk == dv == GDN_HEAD_DIM_K and ascend_fused_gdn_decode(runtime)
+    )
     gated = ""
     if not fused:
         gated = _gdn_gating(b, gates, tokens, heads, options=options, name=name_prefix + "delta_gates")
@@ -855,7 +861,7 @@ def _gdn_decode_core(
         record_bytes_per_token=record_bytes,
     )) if recover else EMPTY_SLOT
     ports = gdn_verify_outputs(tokens, rows - checkpoint_rows, heads, dk, dv) if recover else (
-        OpPortContract(output_shape=Slot.of((tokens, heads, dv))))
+        OpPortContract(output_layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of((tokens, heads, dv))))))
     scan = b.work(
         name_prefix + "decode_recurrent_scan", scan_deps,
         (rows, heads, dk, dv), family="recurrent_vector", dtype="bf16",

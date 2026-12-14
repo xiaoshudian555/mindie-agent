@@ -154,7 +154,7 @@ def test_p1_a_superkernel_ingest_and_reconciliation(tmp_path, name, raw_core, co
         reconcile_engine.reconcile_four_layer(plan, invalid, scope="body", step_selection=selection)
 
 
-def test_p1_a_superkernel_verifies_compiler_and_native_abi(region_inputs):
+def test_p1_a_superkernel_verifies_compiler_and_native_abi(region_inputs):  # noqa: F811
     _, hardware, region, core, query, _ = region_inputs
     snapshot = load_cann_abi_snapshot("A5")
     resolver = DefaultAbiCapabilityResolver()
@@ -168,7 +168,7 @@ def test_p1_a_superkernel_verifies_compiler_and_native_abi(region_inputs):
         )
 
 
-def test_p2_a_ssd_payload_visits_ddr_rc_and_bounce(moe_case):
+def test_p2_a_ssd_payload_visits_ddr_rc_and_bounce(moe_case):  # noqa: F811
     # The repro used a half-SSD policy. Find a whole page mapped to SSD,
     # then replay the same access through the old no-staging route control.
     policy = _policy(kvc_ssd_ratio=0.5, kv_block_size=4)
@@ -202,7 +202,7 @@ def test_p2_a_ssd_payload_visits_ddr_rc_and_bounce(moe_case):
         )
 
 
-def test_p2_b_binding_lifetime_and_nonweak_work(moe_case):
+def test_p2_b_binding_lifetime_and_nonweak_work(moe_case):  # noqa: F811
     execution = _execution(moe_case, _policy(kvc_ddr_ratio=1))
     event = execution.engine.submit("real-producer")
     work = _work()
@@ -225,7 +225,7 @@ def test_p2_b_binding_lifetime_and_nonweak_work(moe_case):
     assert not execution._offload_access_batches
 
 
-def test_p2_c_expert_miss_fetches_an_integral_expert(moe_case):
+def test_p2_c_expert_miss_fetches_an_integral_expert(moe_case):  # noqa: F811
     execution = _execution(moe_case, _policy(expert_ddr_ratio=0.1))
     engine = execution.engine
     done = schedule_expert_layer_offload(execution, "expert", 0, 0, 0, 1, engine.submit("ready"))
@@ -260,8 +260,8 @@ def test_p2_d_lagged_leaf_consumes_seed_and_prior_iteration():
 
 def test_p2_e_fourth_arch_executes_ordinary_ffn_with_registered_symbols():
     arch, sku = "A6-S2", "Wave5C2-S2"
-    case = api.compose_case("qwen3-32b", "a2", options={"admission_mode": _PROBE, "layers": 1, "quant": "bf16"})
-    base = resolve_abi_registry().get_snapshot("A2")
+    case = api.compose_case("qwen3-32b", "a3", options={"admission_mode": _PROBE, "layers": 1, "quant": "bf16"})
+    base = resolve_abi_registry().get_snapshot("A3")
     catalog = AbiCatalogSnapshot.create(
         arch, sku, base.stack_or_cann_version,
         tuple(replace(row, device_arch=arch) for row in base.entries), schema_version=base.schema_version,
@@ -286,7 +286,7 @@ def test_p2_e_fourth_arch_executes_ordinary_ffn_with_registered_symbols():
 
 
 @pytest.mark.parametrize(("rank_pair", "root", "span"), (((0, 1), "", 100), ((0, 0), "", 200), ((0, 1), "rc0", 200)))
-def test_p3_a_handoff_charges_both_dies_or_shared_root_complex(two_die_handoff, rank_pair, root, span):
+def test_p3_a_handoff_charges_both_dies_or_shared_root_complex(two_die_handoff, rank_pair, root, span):  # noqa: F811
     engine, execution, ranks = two_die_handoff
     connector = PDConnector({"link": {"capacity_bytes_per_ms": 1, "root_complex_id": root}},
                             nodes={0: 0, 1: 0, 2: 1, 3: 1})
@@ -313,7 +313,7 @@ def test_p3_a_handoff_charges_both_dies_or_shared_root_complex(two_die_handoff, 
                                      {**execution, "decode": execution["prefill"]}, ranks)
 
 
-def test_p3_b_isolated_steps_submit_work_instead_of_timers(priced_step):
+def test_p3_b_isolated_steps_submit_work_instead_of_timers(priced_step):  # noqa: F811
     case, view, origin = priced_step
     engine = Engine(())
     replay = _replay(case, engine, "prefill:")

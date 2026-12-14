@@ -40,7 +40,7 @@ from mindie_agent.sim.ir.bindings import (
     state_input_node_id,
 )
 from mindie_agent.sim.ir.cache_abi import CacheStateABI
-from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
+from mindie_agent.sim.ir.domain_types import AxisName, OpFamilyId, SymbolName
 from mindie_agent.sim.ir.leaf_specs import (
     KDA_COMMIT_PLAN_OPS_PER_REQUEST,
     CausalConvParams,
@@ -49,6 +49,7 @@ from mindie_agent.sim.ir.leaf_specs import (
     RecoverSsmParams,
     RecurrentKernelSpec,
 )
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import ControlEdgeRecord, OpPortContract, OpShardingContract
 from mindie_agent.sim.ir.op_domain_contracts import (
     NativeCallDeclaration,
@@ -126,6 +127,7 @@ from mindie_agent.sim.prediction.operators.recurrent.leaf import (
 from mindie_agent.sim.prediction.program.implementation_audit import add_input_ports
 from mindie_agent.sim.prediction.projections import bind_gdn_projection_quant
 from mindie_agent.sim.prediction.sharding.local_tp import vocab_tp_width
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder, SsaBridgePhase
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.hardware import Hardware
@@ -1211,6 +1213,7 @@ class _FrontendIteration(_FrontendBody):
                 elements=local_tokens * model.hidden_size, ops_per_element=1,
                 dtype=model.activation_dtype, family="embedding", phase=mode, recipe="embedding",
                 shape=Slot.of((local_tokens, model.hidden_size)),
+                execution=OpExecutionContract(token_work=OpTokenWorkContract(embedding_role=Slot.of("vocab"))),
             )
             ops.append(embedding)
             previous = embedding.op_id
@@ -1548,7 +1551,8 @@ class _FrontendIteration(_FrontendBody):
             model, runtime, machine, replica, physical_rank)
         if (runtime.parallel.tp > 1 and runtime.parallel.ep > 1
                 and any(layer.residual_block_size and layer.attention == "kda" for layer in model.layer_plans)
-                and "sequence_parallel" not in runtime.kernels):
+                and "sequence_parallel" not in runtime.kernels
+                and declared_field(runtime.metadata, "sp") != Slot.of(False)):
             runtime = replace(runtime, kernels={
                 **runtime.kernels, "sequence_parallel": project_json(right_padded_sequence_parallel()),
             })
@@ -2023,6 +2027,18 @@ def _kda_split_work(
     return ord_work, bnd_work
 
 
+def _iteration_ssa_phase(phase: str) -> tuple[LogicalRole, SsaBridgePhase]:
+    if phase == "draft_prefill":
+        return "draft", "draft_prefill"
+    if phase == "denoise_step":
+        return "denoise", "denoise_step"
+    match phase:
+        case "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify":
+            return phase, phase
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
+
+
 def _build_shared_kda_plan_and_conv(
     *,
     stage: int,
@@ -2062,14 +2078,22 @@ def _build_shared_kda_plan_and_conv(
             async_recover_ssm_commit=Slot.of(bool(commit_stream)), num_layers=Slot.of(num_layers),
         ),
     )
-    plan_op = OpSpec(
-        op_id=f"s{stage}.kda_prepare_commit_plan{group_suffix}", family="elementwise", phase=phase,
-        stage=stage, layer=-1, requests=requests,
-        semantic_shape=(batch,), local_shape=(batch,), padded_shape=(batch,), launch_shape=(batch,),
-        flops=0.0, vector_ops=float(batch * KDA_COMMIT_PLAN_OPS_PER_REQUEST),
+    role, bridge_phase = _iteration_ssa_phase(phase)
+    plan_builder = LogicalGraphBuilder(layer_idx=-1, role=role, stage=stage, requests=requests)
+    plan_in = plan_builder.input("requests", (batch,), DTypeCode.INT32)
+    plan_builder.native_vector(
+        ((PortName("requests"), plan_in),),
+        output_dtype=Slot.of(DTypeCode.INT32),
+        extra_deps=tuple(NodeId(dep) for dep in plan_deps),
+        name=f"s{stage}.kda_prepare_commit_plan{group_suffix}",
+        recipe="kda_prepare_commit_plan", stream=commit_stream,
+    )
+    (bridged_plan,) = plan_builder.emit_op_spec_bridge(phase=bridge_phase)
+    plan_op = replace(
+        bridged_plan,
+        vector_ops=float(batch * KDA_COMMIT_PLAN_OPS_PER_REQUEST),
         hbm_bytes=plan_read + plan_write, mte2_bytes=plan_read, mte3_bytes=plan_write,
-        deps=plan_deps, recipe="kda_prepare_commit_plan", precision_abi=EMPTY_SLOT, dtype="int32",
-        stream=commit_stream, source_boundary="", kernel_binding=Slot.of(plan_kb), execution=plan_execution,
+        deps=plan_deps, kernel_binding=Slot.of(plan_kb), execution=plan_execution,
     )
     conv_dim = intent.conv_dim
     conv_hist = intent.conv_history
@@ -2082,18 +2106,21 @@ def _build_shared_kda_plan_and_conv(
         arch_family=arch_family, submodule="recurrent_state", macro_module="attention",
         readiness=readiness, recipe_id="kda_compact_conv_state",
     )
-    conv_op = OpSpec(
-        op_id=f"s{stage}.kda_compact_conv_state{group_suffix}", family="elementwise", phase=phase,
-        stage=stage, layer=-1, requests=requests,
-        semantic_shape=(active_count, num_layers, conv_dim, conv_hist),
-        local_shape=(active_count, num_layers, conv_dim, conv_hist),
-        padded_shape=(active_count, num_layers, conv_dim, conv_hist),
-        launch_shape=(active_count, num_layers, conv_dim, conv_hist),
-        flops=0.0, vector_ops=float(conv_elems),
+    conv_builder = LogicalGraphBuilder(layer_idx=-1, role=role, stage=stage, requests=requests)
+    conv_in = conv_builder.input("conv_state", (active_count, num_layers, conv_dim, conv_hist), DTypeCode.BF16)
+    conv_builder.recurrent(
+        conv_in, kind="causal_conv", family=Slot.of(OpFamilyId("elementwise")),
+        output_dtype=Slot.of(DTypeCode.BF16),
+        name=f"s{stage}.kda_compact_conv_state{group_suffix}",
+        recipe="kda_compact_conv_state", stream=commit_stream,
+    )
+    (bridged_conv,) = conv_builder.emit_op_spec_bridge(phase=bridge_phase)
+    conv_op = replace(
+        bridged_conv,
+        vector_ops=float(conv_elems),
         hbm_bytes=2.0 * conv_bytes, mte2_bytes=conv_bytes, mte3_bytes=conv_bytes,
         deps=_ordered_unique((plan_op.op_id, *verify_deps)),
-        recipe="kda_compact_conv_state", precision_abi=EMPTY_SLOT, dtype="bf16",
-        stream=commit_stream, source_boundary="", kernel_binding=Slot.of(conv_kb),
+        kernel_binding=Slot.of(conv_kb),
         execution=replace(
             plan_execution,
             lowering=replace(
@@ -2158,18 +2185,22 @@ def _build_shared_kda_physical_commit(
         head_groups=head_groups, available_aivs=available_aivs,
         total_aivs=total_aivs,
     )
-    candidate = OpSpec(
-        op_id=op_id, family="elementwise", phase=phase, stage=stage,
-        layer=covered_layers[0] if len(covered_layers) == 1 else -1,
-        requests=requests,
-        semantic_shape=(max(1, active_count), num_layers, heads, dv),
-        local_shape=(max(1, active_count), num_layers, heads, dv),
-        padded_shape=(max(1, active_count), num_layers, heads, dv),
-        launch_shape=(max(1, active_count), num_layers, heads, dv),
-        flops=0.0, vector_ops=vector, hbm_bytes=read + write,
-        mte2_bytes=read, mte3_bytes=write, deps=deps,
-        recipe="recover_ssm_commit", precision_abi=EMPTY_SLOT, dtype=state_dtype,
-        stream=commit_stream, source_boundary="kernel", kernel_binding=Slot.of(k_binding),
+    role, bridge_phase = _iteration_ssa_phase(phase)
+    state_code = parse_dtype_code(state_dtype)
+    commit_builder = LogicalGraphBuilder(
+        layer_idx=covered_layers[0] if len(covered_layers) == 1 else -1,
+        role=role, stage=stage, requests=requests,
+    )
+    state_in = commit_builder.input("state", (max(1, active_count), num_layers, heads, dv), state_code)
+    commit_builder.recurrent(
+        state_in, kind="recover_ssm_commit", family=Slot.of(OpFamilyId("elementwise")),
+        output_dtype=Slot.of(state_code), name=op_id, recipe="recover_ssm_commit", stream=commit_stream,
+    )
+    (bridged_commit,) = commit_builder.emit_op_spec_bridge(phase=bridge_phase)
+    candidate = replace(
+        bridged_commit,
+        vector_ops=vector, hbm_bytes=read + write, mte2_bytes=read, mte3_bytes=write, deps=deps,
+        source_boundary="kernel", kernel_binding=Slot.of(k_binding),
         owner_schedule=Slot.of(owner_schedule),
         notes=("recover_ssm_commit_after_acceptance", "kda_cross_layer_shared_launch"),
     )
@@ -2398,20 +2429,25 @@ def _materialize_shared_gdn_group(
         num_layers=num_layers, v_tiles=v_tiles, head_groups=head_groups,
         available_aivs=available_aivs, total_aivs=phys_aivs,
     )
+    role, bridge_phase = _iteration_ssa_phase(phase)
+    state_code = parse_dtype_code(state_dtype)
+    commit_builder = LogicalGraphBuilder(
+        layer_idx=covered_layers[0] if len(covered_layers) == 1 else -1,
+        role=role, stage=stage, requests=reqs,
+    )
+    state_in = commit_builder.input("state", (max(1, active_count), num_layers, heads, dv), state_code)
+    commit_builder.recurrent(
+        state_in, kind="recover_ssm_commit", family=Slot.of(OpFamilyId("elementwise")),
+        output_dtype=Slot.of(state_code),
+        name=f"s{stage}.recover_ssm_commit{group_suffix}",
+        recipe="recover_ssm_commit", stream=commit_stream,
+    )
+    (bridged_commit,) = commit_builder.emit_op_spec_bridge(phase=bridge_phase)
     commit_op = _bind_commit_native_call(
-        OpSpec(
-            op_id=f"s{stage}.recover_ssm_commit{group_suffix}", family="elementwise",
-            phase=phase, stage=stage,
-            layer=covered_layers[0] if len(covered_layers) == 1 else -1,
-            requests=reqs,
-            semantic_shape=(max(1, active_count), num_layers, heads, dv),
-            local_shape=(max(1, active_count), num_layers, heads, dv),
-            padded_shape=(max(1, active_count), num_layers, heads, dv),
-            launch_shape=(max(1, active_count), num_layers, heads, dv),
-            flops=0.0, vector_ops=vector, hbm_bytes=read + write,
-            mte2_bytes=read, mte3_bytes=write, deps=commit_deps,
-            recipe="recover_ssm_commit", precision_abi=EMPTY_SLOT, dtype=state_dtype,
-            stream=commit_stream, source_boundary="kernel", kernel_binding=Slot.of(k_binding),
+        replace(
+            bridged_commit,
+            vector_ops=vector, hbm_bytes=read + write, mte2_bytes=read, mte3_bytes=write,
+            deps=commit_deps, source_boundary="kernel", kernel_binding=Slot.of(k_binding),
             owner_schedule=Slot.of(owner_schedule),
             notes=("recover_ssm_commit_after_acceptance", "gdn_cross_layer_shared_launch"),
         ),

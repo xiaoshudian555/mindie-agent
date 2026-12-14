@@ -171,7 +171,7 @@ def test_sparse_flash_attention_vllm_uses_selected_latent_rows(implementation):
 
 
 def test_nonzero_charges_mask_scan_and_only_writes_surviving_coordinates():
-    spec = VectorNormKernelSpec(variant="elementwise_generic", rows=32, width=128)
+    spec = VectorNormKernelSpec(variant="pointwise_alu", rows=32, width=128)
     source = _tensor("self", (32, 128))
     indices = _tensor("out", (3, 2), "int64")
     op = _op(symbols.NonzeroV2, spec, inputs=(source,), outputs=(indices,))
@@ -182,7 +182,7 @@ def test_nonzero_charges_mask_scan_and_only_writes_surviving_coordinates():
 
 
 def test_search_sorted_work_scales_with_binary_search_depth():
-    spec = VectorNormKernelSpec(variant="elementwise_generic", rows=1, width=4)
+    spec = VectorNormKernelSpec(variant="pointwise_alu", rows=1, width=4)
     queries = _tensor("self", (4,))
     indices = _tensor("out", (4,), "int32")
     hw = resolve_hardware_env("a5")
@@ -204,7 +204,7 @@ def test_softplus_and_fused_gdn_have_distinct_vector_routes():
     abi = resolver.resolve_abi(logical_op=node, hw=hw, cann_abi_snapshot=snapshot, stack_policy=policy,
                                quant_binding=quant, requested_layout="ND")
     assert abi.implementation_id == "aclnnSoftplus"
-    op = _op(abi.implementation_id, VectorNormKernelSpec(variant="elementwise_generic", rows=4, width=16))
+    op = _op(abi.implementation_id, VectorNormKernelSpec(variant="pointwise_activation", rows=4, width=16))
     program = _program(replace(op, abi_binding=abi), hw)
     assert program.family == "vector"
     assert any(stage.stage_id == "sfu" and stage.work.total_aiv_ops == 128 for stage in program.stages)
@@ -257,7 +257,10 @@ def test_engram_resolves_and_replays_the_broadcast_abi():
 
 @pytest.mark.parametrize("phase", ("prefill", "decode"))
 def test_default_rotary_compiles_to_calibrated_rotary_leaf(phase):
-    case = compose_case("deepseek-v3", "a3", admission_mode=_PROBE, layers=1, tp=1, prompt_tokens=32, output_tokens=4)
+    case = compose_case(
+        "deepseek-v3", "a3", admission_mode=_PROBE, layers=1, tp=1, prompt_tokens=32, output_tokens=4,
+        exclude_optimizations=("mla_prolog_fusion",),
+    )
     request = StepRequest(phase, admission_mode=_PROBE, tokens=16 if phase == "prefill" else 1,
                           context=0 if phase == "prefill" else 32, sequences=2, scope="model")
     spine = CanonicalOriginSpine(parse_case(case))

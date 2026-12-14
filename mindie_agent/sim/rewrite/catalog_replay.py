@@ -8,16 +8,16 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Pure forward CATLASS (K2) and FuseRegion (K3) executable replay binding.
+"""Pure forward CATLASS (K2) and FuseRegion (K3) executable replay binding over SSA nodes.
 
-[Role] Resolve bound CATLASS (K2) and FuseRegion (K3) template edits into
-  executable ``PlannedRecipe`` + ``FusedRegionSummary`` pairs for rewrite replay
-  and verification without importing ``mindie_sim.optimization``.
+[Role] Resolve bound CATLASS (K2) and FuseRegion (K3) template edits over SSA
+  ``LogicalOpNode`` sequences into executable ``PlannedRecipe`` + ``FusedRegionSummary``
+  pairs without importing ``mindie_sim.optimization``.
 [Invariants] Replay specialization and obligation derivation share one
-  deterministic template lowering path; zero reverse op/recipe guessing and zero
+  deterministic SSA template lowering path; zero reverse op/recipe guessing and zero
   hardcoded model geometry defaults (no 96/7168).
 [Timeouts & Locks] Local finite template specialization and lowering; no locks or I/O.
-[Side-Effect Policy] Pure read-only capability queries and recipe construction.
+[Side-Effect Policy] Pure read-only capability queries and immutable recipe construction.
 """
 from __future__ import annotations
 
@@ -42,6 +42,7 @@ from typing import (
 
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import ValidatedDomainId, canonical_sha256, domain_id_text
+from mindie_agent.sim.ir.graph_rewriter import build_def_use_index
 from mindie_agent.sim.ir.leaf_program import CohortSpec, LeafStageSpec
 from mindie_agent.sim.ir.leaf_specs import (
     AttentionKernelSpec,
@@ -49,6 +50,7 @@ from mindie_agent.sim.ir.leaf_specs import (
     RecurrentKernelSpec,
     SparseIndexerKernelSpec,
 )
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_extended_contracts import (
     FuseRegionDeclaration,
     MatrixBackingDeclaration,
@@ -135,6 +137,20 @@ from .schema import (
     _StructuredValue,
     canonical_recipe_content,
 )
+from .step_compiler import (
+    _BridgeWork,
+    _node_family_label,
+    ensure_logical_node,
+    node_deps,
+    node_dtype,
+    node_flops,
+    node_link_bytes,
+    node_matrix_flops,
+    node_precision_abi,
+    node_shape,
+    node_vector_ops,
+    opspecs_to_logical_nodes,
+)
 
 OperatorPlan = CanonicalOriginSpine.OperatorPlan
 PlannedRecipe = CanonicalOriginSpine.PlannedRecipe
@@ -185,8 +201,12 @@ __all__ = (
     "_matrix_problem",
     "_region_lowerer",
     "_catlass_spec_params",
+    "bind_catalog_recipe_logical",
+    "replay_catalog_binding_logical",
+    "bind_memoized_catalog_recipe_logical",
     "bind_catalog_recipe",
     "replay_catalog_binding",
+    "bind_memoized_catalog_recipe",
 )
 
 
@@ -201,6 +221,7 @@ class _AccessRecord(Protocol):
 
     @property
     def pattern(self) -> MemoryAccessPattern: ...
+
 
 _AccessRecordT = TypeVar("_AccessRecordT", bound=_AccessRecord)
 
@@ -249,8 +270,6 @@ def _stage_program(program: Program) -> Iterable[Stage]:
     raise AttributeError(f"'{type(program).__name__}' object has no attribute 'stages'")
 
 
-
-
 class _UnusedLowering(Protocol):
     def __call__(self, *args: Hashable, **kwargs: Hashable) -> None: ...
 
@@ -266,7 +285,11 @@ _MemoizedLowering: TypeAlias = tuple[
     tuple[int, int], int, _CatalogLowerer, TemplateLoweringResult,
 ]
 _SummaryResolver: TypeAlias = Callable[
-    [ResolvedScenario, RankOps, OpSpec, TemplateBinding | None, AppliedPlan, StreamPlan | None],
+    [
+        ResolvedScenario, int, tuple[LogicalOpNode, ...], LogicalOpNode,
+        TemplateBinding | None, AppliedPlan, StreamPlan | None,
+        Mapping[str, _BridgeWork], _BridgeWork | None,
+    ],
     FusedRegionSummary | None,
 ]
 _ResolverFactory: TypeAlias = Callable[[], _SummaryResolver]
@@ -280,12 +303,13 @@ def _unused_lowering(*args: Hashable, **kwargs: Hashable) -> None:
     return None
 
 
-def _catlass_spec_tuple(specs: tuple[CatlassKernelSpec, ...] | tuple[DslKernelSpec, ...]) -> TypeGuard[tuple[CatlassKernelSpec, ...]]:
+def _catlass_spec_tuple(
+    specs: tuple[CatlassKernelSpec, ...] | tuple[DslKernelSpec, ...],
+) -> TypeGuard[tuple[CatlassKernelSpec, ...]]:
     return all(isinstance(spec, CatlassKernelSpec) for spec in specs)
 
 
 def _is_resource_counter(value: Counter[str]) -> TypeGuard[dict[str, float]]:
-    # Counts carry physical work and the standard Counter accepts fractional amounts.
     return isinstance(value, Counter)
 
 
@@ -301,9 +325,15 @@ def _weight_allocation_id(backing: MatrixBackingDeclaration) -> str | None:
     return allocation.value.value if allocation.present else None
 
 
-def _matrix_has_bias(op: OpSpec) -> bool:
-    semantics = op.semantics.value if op.semantics.present else None
-    return semantics.has_bias if isinstance(semantics, LinearSemantics) else op.execution.pointwise.bias.value_or(False)
+def _node_matrix_has_bias(node: LogicalOpNode) -> bool:
+    semantics = node.semantics.value if node.semantics.present else None
+    return semantics.has_bias if isinstance(semantics, LinearSemantics) else node.execution.pointwise.bias.value_or(False)
+
+
+def _matrix_has_bias(op: LogicalOpNode | OpSpec) -> bool:
+    """# TEMP_B2_TO_B4_BRIDGE: accept LogicalOpNode or legacy OpSpec."""
+    node, _ = ensure_logical_node(op)
+    return _node_matrix_has_bias(node)
 
 
 _CATLASS_DTYPE_ALIASES: Mapping[str, str] = MappingProxyType({
@@ -349,17 +379,17 @@ def _is_mx_weight_block(dims: tuple[int, ...]) -> bool:
 
 
 def _is_mx_group_size(
-    op: OpSpec, backing: MatrixBackingDeclaration, p_abi: TensorPrecisionABI | None = None,
+    node: LogicalOpNode, backing: MatrixBackingDeclaration, p_abi: TensorPrecisionABI | None = None,
 ) -> bool:
     """True when declared activation/weight microscaling group size matches hardware MX32."""
     if backing.mx_scale_group.value_or(0) == _MX_SCALE_GROUP_SIZE:
         return True
     if p_abi is not None:
-        wt_block = p_abi.weight_block or op.quant.weight_block.value_or(())
-        act_group = p_abi.act_group_size or op.quant.activation_group_size.value_or(0)
+        wt_block = p_abi.weight_block or node.quant.weight_block.value_or(())
+        act_group = p_abi.act_group_size or node.quant.activation_group_size.value_or(0)
     else:
-        wt_block = op.quant.weight_block.value_or(())
-        act_group = op.quant.activation_group_size.value_or(0) or op.quant.group_size.value_or(0)
+        wt_block = node.quant.weight_block.value_or(())
+        act_group = node.quant.activation_group_size.value_or(0) or node.quant.group_size.value_or(0)
     if wt_block and not _is_mx_weight_block(wt_block):
         return False
     if act_group and act_group != _MX_SCALE_GROUP_SIZE:
@@ -368,15 +398,17 @@ def _is_mx_group_size(
 
 
 def _catlass_accumulation_dtype(input_dtype: str) -> str:
-    """Resolve the accumulation type implied by the CATLASS input format."""
     if input_dtype == "int8":
         return "int32"
     return "fp32"
 
 
-def _resolve_catlass_precisions(op: OpSpec, matrix: MatrixExecutionDeclaration) -> tuple[str, str, str, str, str | None]:
-    """Derive ``(dtype_a, dtype_b, dtype_c, dtype_acc, mx_mode)`` from the bound precision and matrix declarations."""
-    quant = op.quant
+def _resolve_catlass_precisions_logical(
+    node: LogicalOpNode, matrix: MatrixExecutionDeclaration, *, work: _BridgeWork | None = None,
+) -> tuple[str, str, str, str, str | None]:
+    """Derive ``(dtype_a, dtype_b, dtype_c, dtype_acc, mx_mode)`` from typed SSA contracts."""
+    quant = node.quant
+    base_dtype = node_dtype(node, work)
     activation_format = quant.activation_format.value.value if quant.activation_format.present else ""
     input_dtype = quant.dtype_a.value.value if quant.dtype_a.present else ""
     weight_dtype = quant.dtype_b.value.value if quant.dtype_b.present else ""
@@ -384,11 +416,12 @@ def _resolve_catlass_precisions(op: OpSpec, matrix: MatrixExecutionDeclaration) 
     output_format = quant.output_format.text_or("")
     accum_dtype = quant.accum_dtype.value.value if quant.accum_dtype.present else matrix.dtype_acc.text_or("")
     backing = matrix.backing.value_or(_EMPTY_BACKING)
-    p_abi = op.precision_abi.value if op.precision_abi.present else None
+    p_abi_slot = node_precision_abi(node, work)
+    p_abi = p_abi_slot.value if p_abi_slot.present else None
     if p_abi is not None:
-        dtype_a = _norm_catlass_dtype(p_abi.input_dtype or op.dtype)
-        dtype_b = _norm_catlass_dtype(p_abi.weight_dtype or p_abi.input_dtype or op.dtype)
-        dtype_c = _norm_catlass_dtype(p_abi.output_dtype or op.dtype)
+        dtype_a = _norm_catlass_dtype(p_abi.input_dtype or base_dtype)
+        dtype_b = _norm_catlass_dtype(p_abi.weight_dtype or p_abi.input_dtype or base_dtype)
+        dtype_c = _norm_catlass_dtype(p_abi.output_dtype or base_dtype)
         dtype_acc = _norm_catlass_dtype(p_abi.accum_dtype or _catlass_accumulation_dtype(dtype_a))
         for field_name, expected, declared in (
             ("dtype_a", dtype_a, (input_dtype, activation_format)),
@@ -397,32 +430,26 @@ def _resolve_catlass_precisions(op: OpSpec, matrix: MatrixExecutionDeclaration) 
             ("dtype_acc", dtype_acc, (accum_dtype,)),
         ):
             for raw_val in declared:
-                if raw_val is not None and str(raw_val).strip() and _norm_catlass_dtype(raw_val) != expected:
-                    raise ModelingError(
-                        f"rewrite_catlass_precision_abi_conflict:{op.op_id}:{field_name}"
-                    )
-        scale_fmt = _norm_catlass_dtype(
-            p_abi.weight_scale_dtype or quant.weight_scale_format.text_or("")
-        )
+                if raw_val and str(raw_val).strip() and _norm_catlass_dtype(raw_val) != expected:
+                    raise ModelingError(f"rewrite_catlass_precision_abi_conflict:{node.op_id}:{field_name}")
+        scale_fmt = _norm_catlass_dtype(p_abi.weight_scale_dtype or quant.weight_scale_format.text_or(""))
         mode = matrix.native_matrix_mode.text_or("")
         abi_method_mode = _ABI_METHOD_MX_MODES.get(p_abi.linear_method)
         mx_mode = mode if mode in _MX_MODES else None
         needs_mx = mx_mode is None and (
-            abi_method_mode is not None
-            or (scale_fmt == "fp8_e8m0" and _is_mx_group_size(op, backing, p_abi))
+            abi_method_mode is not None or (scale_fmt == "fp8_e8m0" and _is_mx_group_size(node, backing, p_abi))
         )
     else:
-        dtype_a = _norm_catlass_dtype(input_dtype or activation_format or op.dtype)
-        dtype_b = _norm_catlass_dtype(weight_dtype or weight_format or op.dtype)
-        dtype_c = _norm_catlass_dtype(matrix.dtype_c.text_or(output_format or op.dtype))
+        dtype_a = _norm_catlass_dtype(input_dtype or activation_format or base_dtype)
+        dtype_b = _norm_catlass_dtype(weight_dtype or weight_format or base_dtype)
+        dtype_c = _norm_catlass_dtype(matrix.dtype_c.text_or(output_format or base_dtype))
         dtype_acc = _norm_catlass_dtype(accum_dtype) if accum_dtype else _catlass_accumulation_dtype(dtype_a)
         scale_fmt = _norm_catlass_dtype(quant.weight_scale_format.text_or(""))
-        mode = matrix.native_matrix_mode.text_or(op.dtype)
+        mode = matrix.native_matrix_mode.text_or(base_dtype)
         abi_method_mode = _ABI_METHOD_MX_MODES.get(quant.linear_method.value if quant.linear_method.present else "")
         mx_mode = mode if mode in _MX_MODES else None
         needs_mx = mx_mode is None and (
-            abi_method_mode is not None
-            or (scale_fmt == "fp8_e8m0" and _is_mx_group_size(op, backing))
+            abi_method_mode is not None or (scale_fmt == "fp8_e8m0" and _is_mx_group_size(node, backing))
         )
     if needs_mx:
         if dtype_a in _FP8_FORMATS and dtype_b in _FP8_FORMATS:
@@ -436,10 +463,20 @@ def _resolve_catlass_precisions(op: OpSpec, matrix: MatrixExecutionDeclaration) 
     return dtype_a, dtype_b, dtype_c, dtype_acc, mx_mode
 
 
-def _matrix_problem(op: OpSpec) -> CatlassProblem | None:
-    if op.source_boundary == "call":
+def _resolve_catlass_precisions(
+    op: LogicalOpNode | OpSpec, matrix: MatrixExecutionDeclaration,
+) -> tuple[str, str, str, str, str | None]:
+    """# TEMP_B2_TO_B4_BRIDGE: accept LogicalOpNode or legacy OpSpec."""
+    node, work = ensure_logical_node(op)
+    return _resolve_catlass_precisions_logical(node, matrix, work=work)
+
+
+def _matrix_problem_logical(
+    node: LogicalOpNode, *, work: _BridgeWork | None = None,
+) -> CatlassProblem | None:
+    if node.source_boundary == "call":
         return None
-    matrix = op.execution.matrix.value_or(_EMPTY_MATRIX)
+    matrix = node.execution.matrix.value_or(_EMPTY_MATRIX)
     backing = matrix.backing.value_or(_EMPTY_BACKING)
     weight_id = _weight_allocation_id(backing)
     b_base_byte = _weight_backing_offset(backing) if weight_id is not None else 0
@@ -457,29 +494,38 @@ def _matrix_problem(op: OpSpec) -> CatlassProblem | None:
             b_base_byte=declared.b_base_byte.value_or(0) or b_base_byte,
             b_version=declared.b_version.value_or(0) or b_version,
         )
-    shape = matrix.matrix_shape.value_or(op.local_shape)
-    if len(shape) != MATRIX_RANK or min(shape, default=0) <= 0 or op.link_bytes or op.vector_ops:
+    shape = matrix.matrix_shape.value_or(node_shape(node, work))
+    if len(shape) != MATRIX_RANK or min(shape, default=0) <= 0 or node_link_bytes(node, work) or node_vector_ops(node, work):
         return None
-    if sum(flops for _, flops in op.matrix_flops or ((op.dtype, op.flops),)) != _PAIR_LEN * prod(shape):
+    mat_flops = node_matrix_flops(node, work)
+    total_flops = sum(flops for _, flops in mat_flops) if mat_flops else node_flops(node, work)
+    if total_flops != _PAIR_LEN * prod(shape):
         return None
-    groups = op.sharding.group_rows
-    if op.family in _GROUPED_FAMILIES and not groups:
+    groups = node.sharding.group_rows
+    if _node_family_label(node) in _GROUPED_FAMILIES and not groups:
         return None
-    dtype_a, dtype_b, dtype_c, dtype_acc, mx_mode = _resolve_catlass_precisions(op, matrix)
-    p_abi = op.precision_abi.value if op.precision_abi.present else None
+    dtype_a, dtype_b, dtype_c, dtype_acc, mx_mode = _resolve_catlass_precisions_logical(node, matrix, work=work)
+    p_abi_slot = node_precision_abi(node, work)
+    p_abi = p_abi_slot.value if p_abi_slot.present else None
     has_weight_scale = bool(
-        op.quant.weight_scale_format.text_or("")
-        or (p_abi is not None and p_abi.weight_scale_dtype)
+        node.quant.weight_scale_format.text_or("") or (p_abi is not None and p_abi.weight_scale_dtype)
     )
     if (dtype_a != dtype_b and not mx_mode) or (has_weight_scale and not mx_mode):
         return None
     m, n, k = shape
     return CatlassProblem(
         m, n, k, dtype_a, dtype_b, dtype_c, dtype_acc,
-        groups=groups, a_id=f"{op.op_id}:a", b_id=weight_id or f"{op.op_id}:b",
-        c_id=f"{op.op_id}:c", has_bias=_matrix_has_bias(op), mx_mode=Slot.of(mx_mode) if mx_mode is not None else EMPTY_SLOT,
+        groups=groups, a_id=f"{node.op_id}:a", b_id=weight_id or f"{node.op_id}:b",
+        c_id=f"{node.op_id}:c", has_bias=_node_matrix_has_bias(node),
+        mx_mode=Slot.of(mx_mode) if mx_mode is not None else EMPTY_SLOT,
         b_base_byte=b_base_byte, b_version=b_version,
     )
+
+
+def _matrix_problem(op: LogicalOpNode | OpSpec) -> CatlassProblem | None:
+    """# TEMP_B2_TO_B4_BRIDGE: accept LogicalOpNode or legacy OpSpec."""
+    node, work = ensure_logical_node(op)
+    return _matrix_problem_logical(node, work=work)
 
 
 class _CatlassOptions(TypedDict, total=False):
@@ -493,11 +539,11 @@ class _CatlassOptions(TypedDict, total=False):
 _EVG_KINDS: tuple[EvgKind, ...] = get_args(EvgKind)
 
 
-def _catlass_specs(
-    op: OpSpec, problem: CatlassProblem, datapath: DatapathCapabilitySpec, aic: int, aiv: int,
+def _catlass_specs_logical(
+    node: LogicalOpNode, problem: CatlassProblem, datapath: DatapathCapabilitySpec, aic: int, aiv: int,
     template_id: str | None = None,
 ) -> tuple[CatlassKernelSpec, ...]:
-    matrix = op.execution.matrix.value_or(_EMPTY_MATRIX)
+    matrix = node.execution.matrix.value_or(_EMPTY_MATRIX)
     tiling = matrix.tiling.value_or(_EMPTY_TILING)
     options: _CatlassOptions = {}
     if tiling.l1_tile_shape.present:
@@ -511,25 +557,33 @@ def _catlass_specs(
     if tiling.swizzle_offsets:
         options["swizzle_offsets"] = tiling.swizzle_offsets
     evg_tree = tuple(EvgVisitorNode(
-        node.node_id, operator_choice(node.kind, _EVG_KINDS), node.dtype.text_or(problem.dtype_acc),
-        node.layout.value_or("RowMajor"), node.inputs, node.aux_tensor_id.map(_domain_id_value), node.scalar_param,
-    ) for node in matrix.evg_tree)
+        evg.node_id, operator_choice(evg.kind, _EVG_KINDS), evg.dtype.text_or(problem.dtype_acc),
+        evg.layout.value_or("RowMajor"), evg.inputs, evg.aux_tensor_id.map(_domain_id_value), evg.scalar_param,
+    ) for evg in matrix.evg_tree)
     specs = builtin_template_catalog().enumerate(
         "K2", problem, datapath, template_id=Slot.of(template_id) if template_id is not None else EMPTY_SLOT,
         aic_budget=Slot.of(aic), aiv_budget=Slot.of(aiv),
         evg_tree=evg_tree, enable_unit_flag=matrix.enable_unit_flag.value_or(False),
         enable_l1_resident=matrix.l1_resident_slot_match.value_or(False), **options,
     )
-
     if _catlass_spec_tuple(specs):
         return specs
     raise ModelingError("rewrite_catlass_unexpected_catalog_specs")
 
 
+def _catlass_specs(
+    op: LogicalOpNode | OpSpec, problem: CatlassProblem, datapath: DatapathCapabilitySpec, aic: int, aiv: int,
+    template_id: str | None = None,
+) -> tuple[CatlassKernelSpec, ...]:
+    """# TEMP_B2_TO_B4_BRIDGE: accept LogicalOpNode or legacy OpSpec."""
+    node, _ = ensure_logical_node(op)
+    return _catlass_specs_logical(node, problem, datapath, aic, aiv, template_id)
+
+
 def _dsl_template_problem(
     kernel: str,
     leaf: RecurrentKernelSpec | AttentionKernelSpec | SparseIndexerKernelSpec | HyperConnKernelSpec,
-    op: OpSpec,
+    node: LogicalOpNode,
 ) -> DslProblem:
     match kernel, leaf:
         case _, RecurrentKernelSpec() as recurrent if recurrent.kda.present:
@@ -539,7 +593,7 @@ def _dsl_template_problem(
                     recurrent.lengths, kda.heads, kda.key_heads, has_initial_state=any(recurrent.has_initial_state),
                 )
             if kernel == MEGA_KDA and recurrent.lengths and len(set(recurrent.lengths)) == 1:
-                tp = op.sharding.tp.value_or(1)
+                tp = node.sharding.tp.value_or(1)
                 replay = recurrent.speculative.map(lambda spec: spec.transient_slots_per_req)
                 return MegaRecurrentKdaProblem(
                     len(recurrent.lengths), tp, recurrent.lengths[0], kda.heads * tp, kda.heads * kda.dv * tp,
@@ -579,8 +633,8 @@ def _attention_dsl_problem(kernel: str, leaf: AttentionKernelSpec) -> DslProblem
     raise ModelingError(f"dsl_problem_type_mismatch:{kernel}")
 
 
-def _dsl_declarations(op: OpSpec) -> Iterator[tuple[int, str, DslProblem, tuple[str, ...]]]:
-    rewrite = op.execution.rewrite.value_or(_EMPTY_REWRITE)
+def _dsl_declarations_logical(node: LogicalOpNode) -> Iterator[tuple[int, str, DslProblem, tuple[str, ...]]]:
+    rewrite = node.execution.rewrite.value_or(_EMPTY_REWRITE)
     for index, variant in enumerate(rewrite.dsl_variants or rewrite.dsl.entries):
         base = rewrite.dsl.value_or(variant)
         problem = variant.problem if variant.problem.present else base.problem
@@ -588,46 +642,84 @@ def _dsl_declarations(op: OpSpec) -> Iterator[tuple[int, str, DslProblem, tuple[
             continue
         identifier = "dsl." + variant.kernel.value.removeprefix("dsl.")
         kernel = "dsl." + identifier.removeprefix("dsl.").partition(".")[0]
-        members = tuple(member.value for member in (variant.members or base.members)) or (op.op_id,)
-        yield index, identifier, _dsl_template_problem(kernel, problem.value, op), members
+        members = tuple(member.value for member in (variant.members or base.members)) or (node.op_id,)
+        yield index, identifier, _dsl_template_problem(kernel, problem.value, node), members
 
 
-def _convex_members(ops: Sequence[OpSpec], ids: tuple[str, ...]) -> tuple[OpSpec, ...]:
+def _dsl_declarations(op: LogicalOpNode | OpSpec) -> Iterator[tuple[int, str, DslProblem, tuple[str, ...]]]:
+    """# TEMP_B2_TO_B4_BRIDGE: accept LogicalOpNode or legacy OpSpec."""
+    node, _ = ensure_logical_node(op)
+    yield from _dsl_declarations_logical(node)
+
+
+def _convex_member_nodes(
+    nodes: Sequence[LogicalOpNode],
+    ids: tuple[str, ...],
+    *,
+    work_map: Mapping[str, _BridgeWork] = MappingProxyType({}),
+) -> tuple[LogicalOpNode, ...]:
     if len(ids) != len(set(ids)) or not ids:
         return ()
     members = set(ids)
-    by_id = {op.op_id: op for op in ops}
-    ordered = tuple(op for op in ops if op.op_id in members)
-    if tuple(op.op_id for op in ordered) != ids or any(
-        op.link_bytes or (op.execution.transport.present and op.execution.transport.value.collective.present
-                          and op.execution.transport.value.collective.value.collective_barrier.value_or(False))
-        for op in ordered
+    ordered = tuple(node for node in nodes if node.op_id in members)
+    if tuple(node.op_id for node in ordered) != ids or any(
+        node_link_bytes(node, work_map.get(node.op_id))
+        or (node.execution.transport.present and node.execution.transport.value.collective.present
+            and node.execution.transport.value.collective.value.collective_barrier.value_or(False))
+        for node in ordered
     ):
         return ()
+    users = build_def_use_index(nodes)
+    preds: dict[str, tuple[str, ...]] = {node.op_id: node_deps(node) for node in nodes}
     internal: set[str] = set()
     outside: list[str] = []
-    for op in ordered:
-        if any(dep in members and dep not in internal for dep in op.deps):
+    for node in ordered:
+        deps = preds[node.op_id]
+        if any(dep in members and dep not in internal for dep in deps):
             return ()
-        internal.add(op.op_id)
-        outside.extend(dep for dep in op.deps if dep not in members)
+        internal.add(node.op_id)
+        outside.extend(dep for dep in deps if dep not in members)
     seen: set[str] = set()
     while outside:
         dep = outside.pop()
         if dep in members:
             return ()
-        if dep in by_id and dep not in seen:
+        if dep in preds and dep not in seen:
             seen.add(dep)
-            outside.extend(by_id[dep].deps)
+            outside.extend(preds[dep])
+    # Also guard SSA def-use edges via canonical build_def_use_index.
+    successors = {pid.value: tuple(cid.value for cid in cids) for pid, cids in users.items()}
+    fwd = [cid for mid in members for cid in successors.get(mid, ()) if cid not in members]
+    fwd_seen: set[str] = set()
+    while fwd:
+        cur = fwd.pop()
+        if cur in members:
+            return ()
+        if cur not in fwd_seen:
+            fwd_seen.add(cur)
+            fwd.extend(successors.get(cur, ()))
     return ordered
 
 
-def _declared_regions(ops: Sequence[OpSpec]) -> Iterator[tuple[str, int, FuseRegionDeclaration]]:
-    for op in ops:
-        rewrite = op.execution.rewrite.value_or(_EMPTY_REWRITE)
+def _convex_members(ops: Sequence[OpSpec], ids: tuple[str, ...]) -> tuple[OpSpec, ...]:
+    """# TEMP_B2_TO_B4_BRIDGE: delegate convexity membership check to pure SSA core."""
+    nodes, works, by_id = opspecs_to_logical_nodes(ops)
+    matched = _convex_member_nodes(nodes, ids, work_map=works)
+    return tuple(by_id[node.op_id] for node in matched)
+
+
+def _declared_regions_logical(nodes: Sequence[LogicalOpNode]) -> Iterator[tuple[str, int, FuseRegionDeclaration]]:
+    for node in nodes:
+        rewrite = node.execution.rewrite.value_or(_EMPTY_REWRITE)
         for index, declaration in enumerate(rewrite.fuse_regions):
             if declaration.numerically_equivalent.value_or(False) and declaration.compiler_options.present:
-                yield op.op_id, index, declaration
+                yield node.op_id, index, declaration
+
+
+def _declared_regions(ops: Sequence[OpSpec]) -> Iterator[tuple[str, int, FuseRegionDeclaration]]:
+    """# TEMP_B2_TO_B4_BRIDGE: delegate declared region extraction to pure SSA core."""
+    nodes, _, _ = opspecs_to_logical_nodes(ops)
+    yield from _declared_regions_logical(nodes)
 
 
 def _region_edge(edge: RegionEdgeDeclaration) -> EdgeRouteBinding:
@@ -679,8 +771,8 @@ _REGION_DISPATCH: tuple[TileLangDispatchMode, ...] = get_args(TileLangDispatchMo
 _REGION_EPILOGUES: tuple[TileLangCubeEpilogue, ...] = get_args(TileLangCubeEpilogue)
 
 
-def _region_lowerer(
-    declaration: FuseRegionDeclaration, members: Sequence[OpSpec], graph_ops: Sequence[OpSpec],
+def _region_lowerer_logical(
+    declaration: FuseRegionDeclaration, members: Sequence[LogicalOpNode], graph_nodes: Sequence[LogicalOpNode],
 ) -> _CatalogLowerer:
     compiler = declaration.compiler_options.value
     algorithm: str = compiler.reduction_class.text_or("resident_1pass")
@@ -693,7 +785,7 @@ def _region_lowerer(
             or epilogue not in _REGION_EPILOGUES):
         raise ModelingError(f"rewrite_region_compiler_option_invalid:{declaration.region_id.value}")
     options: _RegionBinding = {
-        "dependencies": {op.op_id: op.deps for op in graph_ops},
+        "dependencies": {node.op_id: node_deps(node) for node in graph_nodes},
         "edge_routes": tuple(_region_edge(edge) for edge in declaration.edge_routes),
         "edge_bytes": {item.port.value: int(item.bytes) for item in compiler.edge_bytes},
         "op_stages": {stage.stage_id: _region_stage(stage) for stage in compiler.op_stages},
@@ -729,13 +821,22 @@ def _region_lowerer(
             )
         merged["calibration_source"] = Slot.of(SEALED_TILELANG_CALIBRATION)
         _, result = builtin_template_catalog().compile_region(
-            region_id, tuple(op.op_id for op in members), datapath,
+            region_id, tuple(node.op_id for node in members), datapath,
             context=Slot.of(context) if context is not None else EMPTY_SLOT,
             **merged,
         )
         return result
 
     return lower
+
+
+def _region_lowerer(
+    declaration: FuseRegionDeclaration, members: Sequence[OpSpec], graph_ops: Sequence[OpSpec],
+) -> _CatalogLowerer:
+    """# TEMP_B2_TO_B4_BRIDGE: delegate region lowerer construction to pure SSA core."""
+    graph_nodes, _, _ = opspecs_to_logical_nodes(graph_ops)
+    member_nodes, _, _ = opspecs_to_logical_nodes(members)
+    return _region_lowerer_logical(declaration, member_nodes, graph_nodes)
 
 
 def _catlass_spec_params(spec: CatlassKernelSpec) -> dict[str, str | int]:
@@ -746,25 +847,33 @@ def _catlass_spec_params(spec: CatlassKernelSpec) -> dict[str, str | int]:
     return params
 
 
-def _catalog_lowerer(
-    op: OpSpec, members: Sequence[OpSpec], graph_ops: Sequence[OpSpec], datapath: DatapathCapabilitySpec,
-    tier: TemplateTier, identifier: str, params: _TemplateParams, limits: tuple[int, int],
+def _catalog_lowerer_logical(
+    node: LogicalOpNode,
+    members: Sequence[LogicalOpNode],
+    graph_nodes: Sequence[LogicalOpNode],
+    datapath: DatapathCapabilitySpec,
+    tier: TemplateTier,
+    identifier: str,
+    params: _TemplateParams,
+    limits: tuple[int, int],
+    *,
+    work: _BridgeWork | None = None,
 ) -> _CatalogLowerer:
     if identifier.startswith("dsl."):
-        raise ModelingError(f"dsl_reference_lowering_retired:{op.op_id}:{identifier}")
+        raise ModelingError(f"dsl_reference_lowering_retired:{node.op_id}:{identifier}")
     catalog = builtin_template_catalog()
     options = {param.name: param.value for param in params}
     if len(options) != len(params):
-        raise ModelingError(f"rewrite_template_params_invalid:{op.op_id}")
+        raise ModelingError(f"rewrite_template_params_invalid:{node.op_id}")
     aic = options.pop("aic_budget", limits[0])
     aiv = options.pop("aiv_budget", limits[1])
     aic_limit, aiv_limit = limits
     if type(aic) is not int or not 0 <= aic <= aic_limit or type(aiv) is not int or not 0 <= aiv <= aiv_limit:
-        raise ModelingError(f"rewrite_template_core_budget_invalid:{op.op_id}")
+        raise ModelingError(f"rewrite_template_core_budget_invalid:{node.op_id}")
     if tier == "K2":
-        problem = _matrix_problem(op)
+        problem = _matrix_problem_logical(node, work=work)
         if problem is not None and options.keys() <= _CATLASS_FIELDS.keys():
-            for spec in _catlass_specs(op, problem, datapath, aic, aiv, identifier):
+            for spec in _catlass_specs_logical(node, problem, datapath, aic, aiv, identifier):
                 spec_params = _catlass_spec_params(spec)
                 if all(spec_params[key] == value for key, value in options.items()):
                     def lower_catlass(
@@ -783,20 +892,20 @@ def _catalog_lowerer(
     elif tier == "K3":
         index = options.pop("declaration", None)
         declaring_op = options.pop("declaring_op", None)
-        if not options and op.family == "rewrite_fused" and (index is None or type(index) is int):
+        if not options and node.semantic_kind == "rewrite_fused" and (index is None or type(index) is int):
             ids = tuple(member.op_id for member in members)
-            sources = members if (declaring_op is None or any(m.op_id == declaring_op for m in members)) else graph_ops
+            sources = members if (declaring_op is None or any(m.op_id == declaring_op for m in members)) else graph_nodes
             matches = [
-                entry for source_op, ordinal, entry in _declared_regions(sources)
+                entry for source_op, ordinal, entry in _declared_regions_logical(sources)
                 if entry.region_id.value == identifier and tuple(member.value for member in entry.op_ids) == ids
                 and (declaring_op is None or source_op == declaring_op)
                 and (index is None or ordinal == index)
             ]
             if len(matches) == 1:
-                return _region_lowerer(matches[0], members, graph_ops)
+                return _region_lowerer_logical(matches[0], members, graph_nodes)
             if len(matches) > 1:
-                raise ModelingError(f"rewrite_template_recipe_unbound:{op.op_id}:{identifier}")
-    raise ModelingError(f"rewrite_template_recipe_unbound:{op.op_id}:{identifier}")
+                raise ModelingError(f"rewrite_template_recipe_unbound:{node.op_id}:{identifier}")
+    raise ModelingError(f"rewrite_template_recipe_unbound:{node.op_id}:{identifier}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -809,66 +918,111 @@ class _CatalogReplayProgram:
         return self.program.start(engine, name, ready, owner=owner)
 
 
-def bind_catalog_recipe(
-    op: OpSpec, members: Sequence[OpSpec], datapath: DatapathCapabilitySpec, *, tier: TemplateTier,
-    identifier: str, params: _TemplateParams, limits: tuple[int, int], die: int, replica: int,
-    graph_ops: Sequence[OpSpec] | None = None,
+def _program_resources(program: Program) -> dict[str, float]:
+    resources = Counter[str]()
+    if not _is_resource_counter(resources):
+        raise TypeError("rewrite_catalog_resource_counter_invalid")
+    if isinstance(program, _ResourceWorkProgram):
+        for role, amount in program.resource_work:
+            if role != "cube":
+                mapped = _PIPE_ROLE_MAP.get(role)
+                resources[role if mapped is None else mapped] += amount
+    else:
+        for stage in _stage_program(program):
+            for role, amount in stage.work.items():
+                if role != "cube":
+                    mapped = _PIPE_ROLE_MAP.get(role)
+                    resources[role if mapped is None else mapped] += amount
+    return resources
+
+
+def _wrap_hbm_program(bound: Program) -> Program:
+    if isinstance(bound, (_PeriodicCatlassProgram, _StreamingCatlassProgram)):
+        return _CatalogReplayProgram(bound) if bound.hbm_bus.present else bound
+    return _CatalogReplayProgram(bound) if isinstance(bound, _HbmProgram) and bound.hbm_bus is not None else bound
+
+
+def bind_catalog_recipe_logical(
+    node: LogicalOpNode,
+    members: Sequence[LogicalOpNode],
+    datapath: DatapathCapabilitySpec,
+    *,
+    tier: TemplateTier,
+    identifier: str,
+    params: _TemplateParams,
+    limits: tuple[int, int],
+    die: int,
+    replica: int,
+    graph_nodes: Sequence[LogicalOpNode] | None = None,
+    work: _BridgeWork | None = None,
 ) -> tuple[_ReplayRecipe, FusedRegionSummary]:
-    """Resolve the edit against its problem and use one specialization for audit and execution."""
-    lower = _catalog_lowerer(
-        op, members, graph_ops if graph_ops is not None else members,
-        datapath, tier, identifier, params, limits,
+    """Pure SSA K2/K3 catalog binding: one specialization for audit and replay."""
+    lower = _catalog_lowerer_logical(
+        node, members, graph_nodes if graph_nodes is not None else members,
+        datapath, tier, identifier, params, limits, work=work,
     )
-    result = lower(datapath, die=die, region_id=op.op_id)
+    result = lower(datapath, die=die, region_id=node.op_id)
     raw = result.summary
     summary = replace(
         raw,
         op_ids=tuple(member.op_id for member in members),
         semantic_work=tuple(
-            replace(item, die=die, replica=replica, pp_stage=op.stage)
+            replace(item, die=die, replica=replica, pp_stage=node.stage)
             for item in raw.semantic_work
         ),
     )
-    resources = Counter[str]()
-    if not _is_resource_counter(resources):
-        raise TypeError("rewrite_catalog_resource_counter_invalid")
-    if isinstance(result.program, _ResourceWorkProgram):
-        for role, amount in result.program.resource_work:
-            if role != "cube":
-                resources[_PIPE_ROLE_MAP.get(role, role)] += amount
-    else:
-        for stage in _stage_program(result.program):
-            for role, amount in stage.work.items():
-                if role != "cube":
-                    resources[_PIPE_ROLE_MAP.get(role, role)] += amount
-    work = Work(dict(summary.issued_cube_flops_by_dtype), resources)
+    op_work = Work(dict(summary.issued_cube_flops_by_dtype), _program_resources(result.program))
 
     def program(context: _RecipeContextLike) -> Program:
         dp = context.template_datapath or datapath
-        if isinstance(result.program, _ContextProgram):
-            bound = result.program.with_context(dp, context)
-        else:
-            bound = lower(dp, context=context, die=die, region_id=op.op_id).program
-        if isinstance(bound, (_PeriodicCatlassProgram, _StreamingCatlassProgram)):
-            return _CatalogReplayProgram(bound) if bound.hbm_bus.present else bound
-        return _CatalogReplayProgram(bound) if isinstance(bound, _HbmProgram) and bound.hbm_bus is not None else bound
+        bound = (
+            result.program.with_context(dp, context)
+            if isinstance(result.program, _ContextProgram)
+            else lower(dp, context=context, die=die, region_id=node.op_id).program
+        )
+        return _wrap_hbm_program(bound)
 
-    return PlannedRecipe(lambda _op, _geometry: OperatorPlan(work, program)), summary
-
+    return PlannedRecipe(lambda _op, _geometry: OperatorPlan(op_work, program)), summary
 
 
-def replay_catalog_binding(
-    scenario: ResolvedScenario, entry: RankOps, op: OpSpec, binding: TemplateBinding | None,
-    applied: AppliedPlan | None, stream: StreamPlan | None,
+def bind_catalog_recipe(
+    op: OpSpec, members: Sequence[OpSpec], datapath: DatapathCapabilitySpec, *, tier: TemplateTier,
+    identifier: str, params: _TemplateParams, limits: tuple[int, int], die: int, replica: int,
+    graph_ops: Sequence[OpSpec] | None = None,
+) -> tuple[_ReplayRecipe, FusedRegionSummary]:
+    """# TEMP_B2_TO_B4_BRIDGE: delegate K2/K3 catalog binding to pure SSA core."""
+    node, work = ensure_logical_node(op)
+    member_nodes, _, _ = opspecs_to_logical_nodes(members)
+    graph_nodes = opspecs_to_logical_nodes(graph_ops)[0] if graph_ops is not None else member_nodes
+    return bind_catalog_recipe_logical(
+        node, member_nodes, datapath, tier=tier, identifier=identifier, params=params,
+        limits=limits, die=die, replica=replica, graph_nodes=graph_nodes, work=work,
+    )
+
+
+def replay_catalog_binding_logical(
+    scenario: ResolvedScenario,
+    replica: int,
+    atomic_nodes: Sequence[LogicalOpNode],
+    node: LogicalOpNode,
+    binding: TemplateBinding | None,
+    applied: AppliedPlan | None,
+    stream: StreamPlan | None,
+    *,
+    work: _BridgeWork | None = None,
 ) -> tuple[_ReplayRecipe, FusedRegionSummary] | None:
-    members: tuple[OpSpec, ...]
+    """Resolve one K2/K3 bound SSA node into a replay recipe and canonical summary."""
+    members: tuple[LogicalOpNode, ...]
     if binding and binding.tier in {"K2", "K3"} and binding.template_id.startswith(("catlass.", "dsl.")):
         tier, identifier, params = binding.tier, binding.template_id, binding.params
-        members = (op,)
-    elif op.family == "rewrite_fused" and op.execution.rewrite.value_or(_EMPTY_REWRITE).fusion_tier.text_or("") == "K3_dsl_pipeline":
+        members = (node,)
+    elif (
+        node.semantic_kind == "rewrite_fused"
+        and node.execution.rewrite.value_or(_EMPTY_REWRITE).fusion_tier.text_or("") == "K3_dsl_pipeline"
+    ):
         if applied is None:
             raise AttributeError("'NoneType' object has no attribute 'plan'")
-        edit = next(edit for edit in applied.plan.edits if op.op_id == f"rewrite:{edit.edit_id}")
+        edit = next(edit for edit in applied.plan.edits if node.op_id == f"rewrite:{edit.edit_id}")
         operation = edit.operation
         if (
             not isinstance(operation, FuseRegion)
@@ -877,35 +1031,62 @@ def replay_catalog_binding(
         ):
             return None
         ids = {ref.id for ref in operation.members}
-        members = tuple(member for member in entry.ops if member.op_id in ids)
+        members = tuple(member for member in atomic_nodes if member.op_id in ids)
         boundary, = operation.kernel_boundaries
         tier, identifier, params = "K3", boundary.abi_id, boundary.params
         if not identifier.startswith("dsl.") and not any(
-            decl.region_id.value == identifier for _, _, decl in _declared_regions(entry.ops)
+            decl.region_id.value == identifier for _, _, decl in _declared_regions_logical(atomic_nodes)
         ):
             return None
     else:
         return None
-    path = _scenario_path(scenario, entry.replica, op.stage)
+    path = _scenario_path(scenario, replica, node.stage)
     limits = path.aic_count, path.aiv_count
     if stream is not None:
         assignments = dict(stream.assignments)
-        owners = bind_stream_owners(stream, path)[assignments.get(op.op_id, MAIN_STREAM)]
+        lane = assignments.get(node.op_id)
+        owners = bind_stream_owners(stream, path)[MAIN_STREAM if lane is None else lane]
         limits = owners.aic_limit, owners.aiv_limit
-    recipe, summary = bind_catalog_recipe(
-        op, members, path, tier=tier, identifier=identifier, params=params, limits=limits,
-        die=_scenario_die(scenario, entry.replica, op.stage).rank, replica=entry.replica, graph_ops=entry.ops,
+    recipe, summary = bind_catalog_recipe_logical(
+        node, members, path, tier=tier, identifier=identifier, params=params, limits=limits,
+        die=_scenario_die(scenario, replica, node.stage).rank, replica=replica,
+        graph_nodes=atomic_nodes, work=work,
     )
-    if binding and op.family == "rewrite_fused":
+    if binding and node.semantic_kind == "rewrite_fused":
         if applied is None:
             raise AttributeError("'NoneType' object has no attribute 'absorbed_atoms'")
-        summary = replace(summary, op_ids=applied.absorbed_by_region()[op.op_id])
+        summary = replace(summary, op_ids=applied.absorbed_by_region()[node.op_id])
     return recipe, summary
 
 
+def replay_catalog_binding(
+    scenario: ResolvedScenario, entry: RankOps, op: OpSpec, binding: TemplateBinding | None,
+    applied: AppliedPlan | None, stream: StreamPlan | None,
+) -> tuple[_ReplayRecipe, FusedRegionSummary] | None:
+    """# TEMP_B2_TO_B4_BRIDGE: delegate catalog replay binding to pure SSA core."""
+    atomic_nodes, _, _ = opspecs_to_logical_nodes(entry.ops)
+    node, work = ensure_logical_node(op)
+    return replay_catalog_binding_logical(
+        scenario, entry.replica, atomic_nodes, node, binding, applied, stream, work=work,
+    )
+
+
 _MAX_CATALOG_MEMO_ENTRIES = 128
-def _norm_catalog_op(op: OpSpec) -> str:
-    return canonical_sha256(op.semantic_projection())
+
+
+def _work_hash_tuple(work: _BridgeWork | None) -> tuple[Hashable, ...]:
+    if work is None:
+        return ()
+    return (
+        work.flops, work.matrix_flops_typed, work.hbm_bytes, work.mte2_bytes, work.mte3_bytes,
+        work.vector_ops, work.link_bytes, work.link_scope, work.dtype, work.layout,
+        work.shape_dims, work.semantic_dims, work.padded_dims, work.launch_dims, work.precision_abi,
+    )
+
+
+def _norm_catalog_node(node: LogicalOpNode, work: _BridgeWork | None = None) -> str:
+    payload = (node.semantic_projection(), _work_hash_tuple(work)) if work is not None else node.semantic_projection()
+    return canonical_sha256(payload)
 
 
 def _can_retag_problem_ids(problem: CatlassProblem) -> bool:
@@ -916,7 +1097,9 @@ def _can_retag_problem_ids(problem: CatlassProblem) -> bool:
     return not any(x != y and y.startswith(x + ":") for x in distinct for y in distinct)
 
 
-def _alloc_id_replacements(old_problem: CatlassProblem | None, new_problem: CatlassProblem | None) -> tuple[tuple[str, str], ...]:
+def _alloc_id_replacements(
+    old_problem: CatlassProblem | None, new_problem: CatlassProblem | None,
+) -> tuple[tuple[str, str], ...]:
     if old_problem is None or new_problem is None:
         return ()
     pairs = (
@@ -1056,13 +1239,19 @@ def _retag_catalog_program_for_site(
     return replace(program, die=target_die, problem=eff_problem, summary=raw_summary_for_site)
 
 
-def _resolve_catalog_request(
-    op: OpSpec, template: TemplateBinding | None, applied: AppliedPlan, atomic_entry: RankOps,
-) -> tuple[TemplateTier, str, _TemplateParams, tuple[OpSpec, ...], bool] | None:
+def _resolve_catalog_request_logical(
+    node: LogicalOpNode,
+    template: TemplateBinding | None,
+    applied: AppliedPlan,
+    atomic_nodes: Sequence[LogicalOpNode],
+) -> tuple[TemplateTier, str, _TemplateParams, tuple[LogicalOpNode, ...], bool] | None:
     if template and template.tier in {"K2", "K3"} and template.template_id.startswith(("catlass.", "dsl.")):
-        return template.tier, template.template_id, template.params, (op,), False
-    if op.family == "rewrite_fused" and op.execution.rewrite.value_or(_EMPTY_REWRITE).fusion_tier.text_or("") == "K3_dsl_pipeline":
-        edit = next(edit for edit in applied.plan.edits if op.op_id == f"rewrite:{edit.edit_id}")
+        return template.tier, template.template_id, template.params, (node,), False
+    if (
+        node.semantic_kind == "rewrite_fused"
+        and node.execution.rewrite.value_or(_EMPTY_REWRITE).fusion_tier.text_or("") == "K3_dsl_pipeline"
+    ):
+        edit = next(edit for edit in applied.plan.edits if node.op_id == f"rewrite:{edit.edit_id}")
         operation = edit.operation
         if (
             not isinstance(operation, FuseRegion)
@@ -1071,51 +1260,58 @@ def _resolve_catalog_request(
         ):
             return None
         ids = {ref.id for ref in operation.members}
-        members = tuple(member for member in atomic_entry.ops if member.op_id in ids)
+        members = tuple(member for member in atomic_nodes if member.op_id in ids)
         boundary, = operation.kernel_boundaries
         identifier = boundary.abi_id
         if identifier.startswith("dsl."):
             return "K3", identifier, boundary.params, members, False
-        if any(decl.region_id.value == identifier for _, _, decl in _declared_regions(atomic_entry.ops)):
+        if any(decl.region_id.value == identifier for _, _, decl in _declared_regions_logical(atomic_nodes)):
             return "K3", identifier, boundary.params, members, True
     return None
 
 
-def _memoized_catalog_lowering(
+def _memoized_catalog_lowering_logical(
     scenario: ResolvedScenario,
-    atomic_entry: RankOps,
-    op: OpSpec,
+    replica: int,
+    atomic_nodes: Sequence[LogicalOpNode],
+    node: LogicalOpNode,
     template: TemplateBinding | None,
     applied: AppliedPlan,
     stream: StreamPlan | None,
     catalog_memo: _CatalogMemo,
     *,
     need_program: bool,
+    atomic_work_map: Mapping[str, _BridgeWork] = MappingProxyType({}),
+    node_work: _BridgeWork | None = None,
 ) -> _ExplicitLowering | _MemoizedLowering | None:
-    """Resolve one K2/K3 site via cross-layer/cross-replica memo with exact per-site retagging."""
-    req = _resolve_catalog_request(op, template, applied, atomic_entry)
+    """Resolve one K2/K3 SSA site via cross-layer/cross-replica memo with exact per-site retagging."""
+    req = _resolve_catalog_request_logical(node, template, applied, atomic_nodes)
     if req is None:
         return None
     tier, tpl_id, params, members, is_explicit_region = req
     if is_explicit_region:
-        bound = replay_catalog_binding(scenario, atomic_entry, op, template, applied, stream)
+        bound = replay_catalog_binding_logical(
+            scenario, replica, atomic_nodes, node, template, applied, stream, work=node_work,
+        )
         if bound is None:
             return None
         recipe, summary = bound
         return ("explicit", recipe, summary, None, (0, 0), 0, _unused_lowering, None)
-    path = _scenario_path(scenario, atomic_entry.replica, op.stage)
+    path = _scenario_path(scenario, replica, node.stage)
     limits = (path.aic_count, path.aiv_count)
     if stream is not None:
         assignments = dict(stream.assignments)
-        owners = bind_stream_owners(stream, path)[assignments.get(op.op_id, MAIN_STREAM)]
+        lane = assignments.get(node.op_id)
+        owners = bind_stream_owners(stream, path)[MAIN_STREAM if lane is None else lane]
         limits = (owners.aic_limit, owners.aiv_limit)
-    die = _scenario_die(scenario, atomic_entry.replica, op.stage).rank
+    die = _scenario_die(scenario, replica, node.stage).rank
 
-    problem = _matrix_problem(op) if (tier == "K2" and tpl_id.startswith("catlass.")) else None
+    problem = _matrix_problem_logical(node, work=node_work) if (tier == "K2" and tpl_id.startswith("catlass.")) else None
     if problem is not None and _can_retag_problem_ids(problem):
-        matrix = op.execution.matrix.value_or(_EMPTY_MATRIX)
-        catlass_opts = canonical_recipe_content((matrix.tiling, matrix.evg_tree, matrix.enable_unit_flag,
-                                           matrix.l1_resident_slot_match))
+        matrix = node.execution.matrix.value_or(_EMPTY_MATRIX)
+        catlass_opts = canonical_recipe_content((
+            matrix.tiling, matrix.evg_tree, matrix.enable_unit_flag, matrix.l1_resident_slot_match,
+        ))
         norm_problem = replace(problem, a_id="__a__", b_id="__b__", c_id="__c__", indices_id="__idx__")
         memo_key: tuple[_MemoValue, ...] = (
             "K2_norm", tpl_id, canonical_recipe_content(params), canonical_recipe_content(norm_problem),
@@ -1125,18 +1321,20 @@ def _memoized_catalog_lowering(
         problem = None
         memo_key = (
             tier, tpl_id, canonical_recipe_content(params),
-            _norm_catalog_op(op),
-            tuple(_norm_catalog_op(member) for member in members),
+            _norm_catalog_node(node, node_work),
+            tuple(_norm_catalog_node(member, atomic_work_map.get(member.op_id)) for member in members),
             canonical_recipe_content(replace(path, ub_peer_edges=())), limits,
         )
     cached = catalog_memo.get(memo_key)
     if cached is None:
-        lower = _catalog_lowerer(op, members, atomic_entry.ops, path, tier, tpl_id, params, limits)
-        result = lower(path, die=die, region_id=op.op_id)
+        lower = _catalog_lowerer_logical(
+            node, members, atomic_nodes, path, tier, tpl_id, params, limits, work=node_work,
+        )
+        result = lower(path, die=die, region_id=node.op_id)
         if len(catalog_memo) >= _MAX_CATALOG_MEMO_ENTRIES:
             catalog_memo.pop(next(iter(catalog_memo)))
-        catalog_memo[memo_key] = (lower, result, problem, op.op_id, die)
-        src_problem, src_op_id, src_die = problem, op.op_id, die
+        catalog_memo[memo_key] = (lower, result, problem, node.op_id, die)
+        src_problem, src_op_id, src_die = problem, node.op_id, die
         site_prog = result.program if need_program else None
     else:
         lower, result, src_problem, src_op_id, src_die = cached
@@ -1145,8 +1343,8 @@ def _memoized_catalog_lowering(
     if need_program and site_prog is None:
         if isinstance(result.program, (_PeriodicCatlassProgram, _StreamingCatlassProgram)):
             raw_for_site = _retag_summary_for_site(
-                result.summary, (op.op_id,),
-                die=die, replica=0, stage=0, op_id=op.op_id,
+                result.summary, (node.op_id,),
+                die=die, replica=0, stage=0, op_id=node.op_id,
                 alloc_replacements=alloc_repls,
             )
             site_prog = _retag_catalog_program_for_site(
@@ -1155,80 +1353,102 @@ def _memoized_catalog_lowering(
             if site_prog is None:
                 local_lower = (
                     lower if not alloc_repls
-                    else _catalog_lowerer(op, members, atomic_entry.ops, path, tier, tpl_id, params, limits)
+                    else _catalog_lowerer_logical(
+                        node, members, atomic_nodes, path, tier, tpl_id, params, limits, work=node_work,
+                    )
                 )
-                site_prog = local_lower(path, die=die, region_id=op.op_id).program
-        elif not alloc_repls and src_op_id == op.op_id and src_die == die:
+                site_prog = local_lower(path, die=die, region_id=node.op_id).program
+        elif not alloc_repls and src_op_id == node.op_id and src_die == die:
             site_prog = result.program
         else:
-            # Programs without ``with_context`` are lowered lazily per executing site
-            # via ``site.lower(dp, context=context, die=site.die, region_id=site.op_id)``.
             site_prog = None
     op_ids = (
-        applied.absorbed_by_region()[op.op_id]
-        if (template and op.family == "rewrite_fused")
+        applied.absorbed_by_region()[node.op_id]
+        if (template and node.semantic_kind == "rewrite_fused")
         else tuple(member.op_id for member in members)
     )
     summary = _retag_summary_for_site(
-        result.summary, op_ids, die=die, replica=atomic_entry.replica, stage=op.stage,
-        op_id=op.op_id, alloc_replacements=alloc_repls,
+        result.summary, op_ids, die=die, replica=replica, stage=node.stage,
+        op_id=node.op_id, alloc_replacements=alloc_repls,
     )
     site_lower = (
-        lower if (not alloc_repls and src_op_id == op.op_id)
-        else _catalog_lowerer(op, members, atomic_entry.ops, path, tier, tpl_id, params, limits)
+        lower if (not alloc_repls and src_op_id == node.op_id)
+        else _catalog_lowerer_logical(
+            node, members, atomic_nodes, path, tier, tpl_id, params, limits, work=node_work,
+        )
     )
     return ("memo", site_prog, summary, path, limits, die, site_lower, result)
 
 
-def bind_memoized_catalog_recipe(
-    scenario: ResolvedScenario, atomic_entry: RankOps, op: OpSpec, template: TemplateBinding | None,
-    applied: AppliedPlan, stream: StreamPlan | None, catalog_memo: _CatalogMemo,
+def bind_memoized_catalog_recipe_logical(
+    scenario: ResolvedScenario,
+    replica: int,
+    atomic_nodes: Sequence[LogicalOpNode],
+    node: LogicalOpNode,
+    template: TemplateBinding | None,
+    applied: AppliedPlan,
+    stream: StreamPlan | None,
+    catalog_memo: _CatalogMemo,
+    *,
+    atomic_work_map: Mapping[str, _BridgeWork] = MappingProxyType({}),
+    node_work: _BridgeWork | None = None,
 ) -> tuple[_ReplayRecipe, FusedRegionSummary] | None:
-    """Bind one K2/K3 template op via memoized catalog lowering."""
-    resolved = _memoized_catalog_lowering(
-        scenario, atomic_entry, op, template, applied, stream, catalog_memo, need_program=True,
+    """Bind one K2/K3 SSA node via memoized catalog lowering."""
+    resolved = _memoized_catalog_lowering_logical(
+        scenario, replica, atomic_nodes, node, template, applied, stream, catalog_memo,
+        need_program=True, atomic_work_map=atomic_work_map, node_work=node_work,
     )
     if resolved is None:
         return None
     if resolved[0] == "explicit":
         return resolved[1], resolved[2]
     _, site_prog, summary, path, _limits, die, site_lower, result = resolved
-    resources: dict[str, float] = defaultdict(float)
-    pairs = (
-        result.program.resource_work
-        if isinstance(result.program, _ResourceWorkProgram)
-        else ((role, amount) for stage in _stage_program(result.program) for role, amount in stage.work.items())
-    )
-    for role, amount in pairs:
-        if role != "cube":
-            resources[_PIPE_ROLE_MAP.get(role, role)] += amount
-    work = Work(dict(summary.issued_cube_flops_by_dtype), resources)
+    op_work = Work(dict(summary.issued_cube_flops_by_dtype), _program_resources(result.program))
 
     def program(context: _RecipeContextLike) -> Program:
         dp = context.template_datapath or path
         bound: Program = (
             site_prog.with_context(dp, context)
             if isinstance(site_prog, _ContextProgram)
-            else site_lower(dp, context=context, die=die, region_id=op.op_id).program
+            else site_lower(dp, context=context, die=die, region_id=node.op_id).program
         )
-        if isinstance(bound, (_PeriodicCatlassProgram, _StreamingCatlassProgram)):
-            return _CatalogReplayProgram(bound) if bound.hbm_bus.present else bound
-        return _CatalogReplayProgram(bound) if isinstance(bound, _HbmProgram) and bound.hbm_bus is not None else bound
+        return _wrap_hbm_program(bound)
 
-    return PlannedRecipe(lambda _op, _geom: OperatorPlan(work, program)), summary
+    return PlannedRecipe(lambda _op, _geom: OperatorPlan(op_work, program)), summary
+
+
+def bind_memoized_catalog_recipe(
+    scenario: ResolvedScenario, atomic_entry: RankOps, op: OpSpec, template: TemplateBinding | None,
+    applied: AppliedPlan, stream: StreamPlan | None, catalog_memo: _CatalogMemo,
+) -> tuple[_ReplayRecipe, FusedRegionSummary] | None:
+    """# TEMP_B2_TO_B4_BRIDGE: delegate memoized catalog binding to pure SSA core."""
+    atomic_nodes, atomic_works, _ = opspecs_to_logical_nodes(atomic_entry.ops)
+    node, work = ensure_logical_node(op)
+    return bind_memoized_catalog_recipe_logical(
+        scenario, atomic_entry.replica, atomic_nodes, node, template, applied, stream, catalog_memo,
+        atomic_work_map=atomic_works, node_work=work,
+    )
 
 
 @_register_resolver
 def _catalog_summary_resolver() -> _SummaryResolver:
-    """Create a summary resolver with a fresh memo for each binding check."""
+    """Create a pure SSA summary resolver with a fresh memo for each binding check."""
     memo: _CatalogMemo = {}
 
     def resolve(
-        scenario: ResolvedScenario, atomic_entry: RankOps, op: OpSpec, template: TemplateBinding | None,
-        applied: AppliedPlan, stream: StreamPlan | None,
+        scenario: ResolvedScenario,
+        replica: int,
+        atomic_nodes: tuple[LogicalOpNode, ...],
+        node: LogicalOpNode,
+        template: TemplateBinding | None,
+        applied: AppliedPlan,
+        stream: StreamPlan | None,
+        atomic_work_map: Mapping[str, _BridgeWork],
+        node_work: _BridgeWork | None,
     ) -> FusedRegionSummary | None:
-        resolved = _memoized_catalog_lowering(
-            scenario, atomic_entry, op, template, applied, stream, memo, need_program=False,
+        resolved = _memoized_catalog_lowering_logical(
+            scenario, replica, atomic_nodes, node, template, applied, stream, memo,
+            need_program=False, atomic_work_map=atomic_work_map, node_work=node_work,
         )
         return None if resolved is None else resolved[2]
 

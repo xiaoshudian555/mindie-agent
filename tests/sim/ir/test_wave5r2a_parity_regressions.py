@@ -44,6 +44,7 @@ from mindie_agent.sim.ir.op_execution_contracts import (
     OpMoeContract,
 )
 from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
+from mindie_agent.sim.ir.physical_plan import kernel_work_totals
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.frontend.mla_epilog_builders import kv_cache_epilog
 from mindie_agent.sim.prediction.tensors import TensorLowering
@@ -89,9 +90,12 @@ def test_swiglu_private_l2_and_multi_output_l2_ledger_parity() -> None:
 def test_rotary_preserves_multi_head_count_and_coefficient_dtype() -> None:
     """ROTARY_MUL_ABI coefficient binding must not overwrite num_heads with 1."""
     kernels, _ = _compile_and_eval(
-        "deepseek-v3.2",
-        "Ascend910B4",
-        {"quant": "w8a8", "tp": 4, "layers": 2, "graph_capture_mode": "decode_only_graph_capture"},
+        "deepseek-v3",
+        "Ascend910_9362",
+        {
+            "quant": "w8a8", "tp": 1, "layers": 2,
+            "exclude_optimizations": ("mla_prolog_fusion",),
+        },
         StepRequest("decode", 4, 512, 4, admission_mode=_PROBE, scope="model"),
     )
     rotaries = [
@@ -265,6 +269,7 @@ def test_indexed_mla_sequences_apply_dcp_sharding_and_query_plus_history() -> No
         execution=OpExecutionContract(
             attention=OpAttentionContract(
                 sequences=(SequenceLengthPair(1, 1375),),
+                sequences_include_query=Slot.of(True),
                 indexed_attention_geometry=Slot.of(AttentionIndexGeometry(
                     query_rows=Slot.of(1),
                     context_rows=Slot.of(1374),
@@ -291,6 +296,7 @@ def test_indexed_mla_sequences_apply_dcp_sharding_and_query_plus_history() -> No
         execution=OpExecutionContract(
             attention=OpAttentionContract(
                 sequences=(SequenceLengthPair(4, 617),) * 4,
+                sequences_include_query=Slot.of(False),
                 indexed_attention_geometry=Slot.of(AttentionIndexGeometry(
                     query_rows=Slot.of(16),
                     context_rows=Slot.of(617),
@@ -322,7 +328,7 @@ def test_pool_key_indexer_and_kda_prefill_initial_state_parity() -> None:
     pool_rec = next(k for k in receipt.kernels if k.occurrence_key[3].endswith(".cann_pool_key_indexer"))
     assert pool_rec.aclnn_symbol == "aclnnPoolKeyIndexer"
     assert pool_rec.core_type == "MIX"
-    assert pool_ops[0].declared_work.total_aic_flops > 0
+    assert kernel_work_totals(pool_ops[0])[0] > 0
 
     scan_ops = [op for op in kernels if op.occurrence_key[3].endswith(".recurrent_scan0")]
     assert scan_ops
@@ -334,8 +340,11 @@ def test_quant_lightning_indexer_defaults_and_sharded_port_guard() -> None:
     """Non-packed QuantLightningIndexerV2 keeps block_size=64, return_values=False, and unsharded 3-input ports."""
     kernels, _ = _compile_and_eval(
         "deepseek-v3.2",
-        "Ascend910B4",
-        {"quant": "w8a8", "tp": 4, "layers": 2, "graph_capture_mode": "decode_only_graph_capture"},
+        "Ascend910_9362",
+        {
+            "quant": "w8a8", "indexer_kv_dtype": "int8", "tp": 4, "layers": 2,
+            "graph_capture_mode": "decode_only_graph_capture",
+        },
         StepRequest("decode", 4, 512, 4, admission_mode=_PROBE, scope="model"),
     )
     idx_ops = [
@@ -449,32 +458,29 @@ def test_eagle3_draft_paged_gqa_attention_pads_query_and_output_ports() -> None:
 
 
 def test_dcp_prefill_quant_lightning_indexer_preserves_full_scanned_rows() -> None:
-    """DCP prefill QuantLightningIndexerV2 keeps full scanned_rows (5R1 parity) instead of decode chunk sharding."""
+    """DCP prefill LightningIndexer keeps full scanned_rows and L2-resident candidate outputs (Campaign I truth)."""
     kernels, receipt = _compile_and_eval(
         "deepseek-v3.2",
         "Ascend950DT_9582",
         {"quant": "w8a8", "tp": 4, "layers": 2, "dcp": 2, "graph_capture_mode": "piecewise"},
         StepRequest("prefill", 20, 512, 4, admission_mode=_PROBE, scope="model"),
     )
-    idx_op = next(op for op in kernels if op.occurrence_key[3] == "s0.l0.index_quant_lightning")
-    idx_rec = next(k for k in receipt.kernels if k.occurrence_key[3] == "s0.l0.index_quant_lightning")
-    cast = next(op for op in kernels if op.occurrence_key[3] == "s0.l0.index_weights_fp16")
-    assert cast.output_ports[0].logical_shape == (80, 64)
-    assert cast.declared_work.total_aiv_ops == 80 * 64
+    idx_op = next(op for op in kernels if op.occurrence_key[3] == "s0.l0.index_lightning")
+    idx_rec = next(k for k in receipt.kernels if k.occurrence_key[3] == "s0.l0.index_lightning")
+    assert idx_op.abi_binding.aclnn_symbol == "aclnnLightningIndexer"
     assert isinstance(idx_op.spec, SparseIndexerKernelSpec)
     assert idx_op.spec.scanned_rows == 532
     assert idx_op.spec.return_values
     indices, scores = idx_op.output_ports
-    assert (indices.port_name, scores.port_name, scores.dtype) == ("sparse_indices", "candidate_scores", "bf16")
-    score_spill = 4 * sum(range(513, 533)) * 4
-    assert idx_rec.hbm_read_bytes == 948304 + score_spill
-    assert idx_rec.hbm_write_bytes == score_spill
-    assert idx_rec.l2_hit_bytes == 0
+    assert (indices.port_name, scores.port_name, scores.dtype) == ("sparse_indices", "candidate_scores", DTypeCode.FP32)
+    assert idx_rec.hbm_read_bytes == 1_865_808
+    assert idx_rec.hbm_write_bytes == 0
+    assert idx_rec.l2_hit_bytes == 409_600
     sort_prep_rec = next(k for k in receipt.kernels if k.occurrence_key[3] == "s0.l0.candidate_sort_prepare")
     assert sort_prep_rec.l2_hit_bytes == indices.physical_bytes + scores.physical_bytes
     assert sort_prep_rec.hbm_read_bytes == 0
     assert idx_rec.hbm_write_bytes + sort_prep_rec.l2_hit_bytes == (
-        indices.physical_bytes + scores.physical_bytes + score_spill
+        indices.physical_bytes + scores.physical_bytes
     )
 
 

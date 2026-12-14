@@ -30,6 +30,7 @@ from collections.abc import Callable, Mapping
 from functools import cache
 from pathlib import Path
 
+from mindie_agent.contracts.stage_e_admission import StackReleasePin
 from mindie_agent.sim.catalog.expert_slots import (
     NGP18_REASON,
     a5_w8a8_dynamic_level3,
@@ -88,6 +89,8 @@ from mindie_agent.sim.schema.stack import (
 
 from .checkpoint_registry import (
     DEFAULT_CHECKPOINTS_BY_MODEL_HW,
+    QWEN4_EXP_ARCHITECTURES,
+    QWEN4_EXP_MODEL_TYPES,
     lookup_default_checkpoint_repo,
     normalize_checkpoint_model_key,
 )
@@ -675,6 +678,61 @@ def runtime_capture_rule(
     )
 
 
+_STOCK_QSA_UNSUPPORTED_RELEASES = frozenset({
+    StackReleasePin.ASCEND_V0340RC1.value,
+    StackReleasePin.ASCEND_NIGHTLY.value,
+})
+_A3_HIERARCHY_EP_ALIGNMENT = 16
+_INT8_KV_DTYPES = frozenset({"int8", "c8"})
+
+
+def validate_qsa_stack_release(model: ModelSpec, hw: str, stack_revision: str) -> None:
+    """Reject QSA-indexed GBSA checkpoints absent from stock RC1/Nightly registries."""
+    if stack_revision not in _STOCK_QSA_UNSUPPORTED_RELEASES:
+        return
+    if not extract_model_capabilities(model, arch=hw).get("has_qsa_indexed_gbsa"):
+        return
+    facts = dict(model.catalog_facts)
+    architectures = facts.get("architectures")
+    model_type = facts.get("model_type")
+    is_exp = (
+        any(name in QWEN4_EXP_ARCHITECTURES for name in architectures)
+        if isinstance(architectures, (list, tuple)) and architectures
+        else isinstance(model_type, str) and model_type in QWEN4_EXP_MODEL_TYPES
+    )
+    if not is_exp:
+        raise ModelingError(
+            f"stack_release_model_architecture_unsupported:{stack_revision}:"
+            f"requires={StackReleasePin.ASCEND_QWEN4_PREVIEW.value}"
+        )
+
+
+def validate_a3_colocated_mla_int8_kv(model: ModelSpec, hw: str, role: str, kv_dtype: str) -> None:
+    """Reject A3 colocated INT8 KV cache on dense MLA per upstream enable_fa_quant."""
+    if normalize_hw_family(hw) != "a3" or role != "colocated" or kv_dtype not in _INT8_KV_DTYPES:
+        return
+    caps = extract_model_capabilities(model, arch=hw)
+    if caps.get("has_mla") and not caps.get("has_mla_indexer"):
+        raise ModelingError(
+            f"a3_colocated_mla_int8_kv_unsupported:fa_quant_and_mla_prolog_require_pd_decode:{hw}:role={role}"
+        )
+
+
+def validate_mc2_hardware_guards(
+    hw: str, parallel: ParallelSpec, *, combine_quant_mode: int, mc2_comm_alg: str,
+) -> None:
+    """Enforce CANN A3 MC2 combine-quant and 16-aligned hierarchical EP bounds."""
+    arch = normalize_hw_family(hw)
+    if arch != "a5" and combine_quant_mode != 0:
+        raise ModelingError(f"combine_quant_mode_unsupported_arch:{arch}:mode={combine_quant_mode}")
+    if (
+        arch == "a3"
+        and mc2_comm_alg == "hierarchy"
+        and (parallel.ep < _A3_HIERARCHY_EP_ALIGNMENT or parallel.ep % _A3_HIERARCHY_EP_ALIGNMENT != 0)
+    ):
+        raise ModelingError(f"mc2_comm_alg_hierarchy_requires_ep16_aligned:{arch}:ep={parallel.ep}")
+
+
 def _capture_keys(raw: JsonValue) -> tuple[int, ...]:
     if not raw or is_wire_null(raw):
         return ()
@@ -713,5 +771,8 @@ __all__ = [
     "resolve_model_type",
     "shipping_collective_policy",
     "simulation_config",
+    "validate_a3_colocated_mla_int8_kv",
+    "validate_mc2_hardware_guards",
+    "validate_qsa_stack_release",
     "validate_vllm_ascend_quant_isa",
 ]

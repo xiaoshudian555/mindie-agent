@@ -14,14 +14,15 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import replace
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from mindie_agent.contracts.abi_signatures import lookup_abi_signature
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import DTypeCode
-from mindie_agent.sim.ir.domain_types import NodeId, SymbolName
+from mindie_agent.sim.ir.domain_types import NodeId, OpFamilyId, SymbolName
 from mindie_agent.sim.ir.feature_plan import CaptureSegmentKey
 from mindie_agent.sim.ir.leaf_specs import GroupedMatrixParams
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import OpQuantContract
 from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
@@ -34,15 +35,31 @@ from mindie_agent.sim.ir.op_extended_contracts import (
     MatrixExecutionDeclaration,
     OperandExecutionDeclaration,
 )
-from mindie_agent.sim.ir.op_semantics import LinearSemantics
+from mindie_agent.sim.ir.op_semantics import LinearSemantics, VectorTermBinding
 from mindie_agent.sim.ir.provenance import OpaqueProvenance
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
-from mindie_agent.sim.schema.operators import OpSpec
+
+if TYPE_CHECKING:
+    from mindie_agent.sim.schema.operators import OpSpec
 
 TARGET_BACKEND: Literal["ascend", "hardware_neutral"] = "ascend"
+
+
+def _ssa_role(phase: str) -> LogicalRole:
+    match phase:
+        case ("prefill" | "decode" | "mixed" | "denoise"
+              | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify"):
+            return phase
+        case "draft_prefill":
+            return "draft"
+        case "denoise_step":
+            return "denoise"
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
 
 
 _WRAPPER_REV = "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb"
@@ -98,6 +115,7 @@ GROUP_LIST_DTYPE = "int64"
 
 
 GROUP_LIST_BYTES = float(dtype_bytes(GROUP_LIST_DTYPE))
+_GROUP_LIST_FILL_ELEMENTS = 1
 
 
 GROUP_LIST_FILL_RECIPE = "group_list_fill"
@@ -162,27 +180,24 @@ def _group_list_fill_op(op: OpSpec, rows: int) -> OpSpec:
     fill_signature = lookup_abi_signature(name="InplaceFillScalar")
     if fill_signature is None:
         raise ModelingError("matrix_wrapper_group_list_fill_abi_missing")
-    return OpSpec(
-        precision_abi=EMPTY_SLOT,
-        op_id=f"{op.op_id}.group_list_fill",
-        family="tensor_fill",
-        phase=op.phase,
-        stage=op.stage,
-        layer=op.layer,
-        requests=op.requests,
-        deps=op.deps,
-        semantic_shape=(1,),
-        local_shape=(1,),
-        padded_shape=(1,),
-        launch_shape=(1,),
-        dtype=GROUP_LIST_DTYPE,
-        layout="flat",
+    builder = LogicalGraphBuilder(
+        layer_idx=op.layer, role=_ssa_role(op.phase),
+        stage=op.stage, requests=op.requests,
+    )
+    builder.vector_ssa(
+        (VectorTermBinding("result", "fill", "constant", (rows,), (_GROUP_LIST_FILL_ELEMENTS,), DTypeCode.INT64),),
+        (),
+        name=f"{op.op_id}.group_list_fill",
         recipe=GROUP_LIST_FILL_RECIPE,
-        hbm_bytes=GROUP_LIST_BYTES,
-        mte2_bytes=0.0,
-        mte3_bytes=GROUP_LIST_BYTES,
-        vector_ops=1.0,
+        family=OpFamilyId("tensor_fill"),
+        extra_deps=tuple(NodeId(dep) for dep in op.deps),
         stream=op.stream,
+    )
+    (bridged,) = builder.emit_op_spec_bridge()
+    return replace(
+        bridged,
+        phase=op.phase,
+        layout="flat",
         quant=OpQuantContract(output_format=Slot.of(op_enums.parse_numeric_format(GROUP_LIST_DTYPE))),
         execution=OpExecutionContract(
             lowering=OpLoweringContract(

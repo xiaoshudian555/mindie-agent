@@ -53,6 +53,7 @@ from mindie_agent.sim.ir.leaf_program import (
     PipeName,
     PipePlacement,
     ResourceWorkTerms,
+    StageRole,
     SyncEdge,
 )
 from mindie_agent.sim.ir.leaf_specs import (
@@ -61,6 +62,7 @@ from mindie_agent.sim.ir.leaf_specs import (
     SparseIndexerKernelSpec,
     SpecializedVectorAbi,
     VectorNormKernelSpec,
+    sort32_topk_work,
     visible_index_pairs,
     visible_index_rows,
 )
@@ -145,6 +147,8 @@ _INDEX_PREPARATION_IDS = frozenset(
     "_pack_candidates", "_pack_sorted_candidates", "_merge_owner_prefix", "_merge_candidates",
 }
 _METADATA_IDS = frozenset({"SparseFlashMlaMetadata", cann_symbols.SparseFlashMlaMetadata, "_C_ascend.npu_sparse_flash_mla_metadata"})
+_METADATA_SCALAR_INPUT_PORTS = frozenset({"cu_seqlens_q", "seqused_ori_kv", "ori_topk_length"})
+_METADATA_BATCH_SCALARS: Final = 2
 _KEYPOOL_IDS = frozenset({"KeyPool", cann_symbols.KeyPool})
 _FUSED_TOPK_INDEXER_IDS = frozenset(
     template.abi_id for template in CANN_ATTENTION_MLA_TEMPLATES
@@ -424,7 +428,7 @@ def _index_output(
 
 def _sort(stage_id: str, items: int, width: int, independent_rows: int,
           hw: ResolvedHardwareEnv, arch: DieMicroarchSpec, *, bitonic: bool = False,
-          wave_passes: int | None = None) -> LeafStageSpec:
+          wave_passes: int | None = None, min_ops: int = 0) -> LeafStageSpec:
     levels = (max(1, width) - 1).bit_length()
     if bitonic:
         comparisons = (items // max(1, width)) * (1 << levels) * levels * (levels + 1) // 4
@@ -432,9 +436,8 @@ def _sort(stage_id: str, items: int, width: int, independent_rows: int,
         # Sort32 generates runs; each merge level selects from four run heads.
         sort_levels = _SORT32_WIDTH.bit_length() - 1
         merge_levels = _SORT_MERGE_FAN_IN.bit_length() - 1
-        comparisons = items * (sort_levels * (sort_levels + 1) // 2
-                               + (_SORT_MERGE_FAN_IN - 1)
-                               * _ceil_div(max(0, levels - sort_levels), merge_levels))
+        comparisons = max(min_ops, items * (sort_levels * (sort_levels + 1) // 2
+                          + (_SORT_MERGE_FAN_IN - 1) * _ceil_div(max(0, levels - sort_levels), merge_levels)))
     band = hw.primitive_band("P10_sort_topk", "sort_elems_per_s_per_aiv")
     latency = 0.0
     if items and band.found and band.value:
@@ -906,17 +909,22 @@ def _arch22_score(
 
 
 def _metadata(op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> tuple[LeafStageSpec, ...]:
-    # The metadata caller passes sequence lengths and top-k lengths and returns
-    # a fixed-size schedule. These are scalar GM accesses by the AICPU, with no
-    # AICore DMA pipeline. P17 prices the blocking host/device rendezvous.
     sync = hw.primitive_band("P17_aicpu_metadata_launch", "eager_d2h_sync_ns")
     if not sync.found or not sync.value:
         raise ValueError("sparse_flash_mla_metadata_requires_p17_d2h_sync")
     schedule_bytes = sum(port.physical_bytes for port in op.output_ports)
+    scalar_ports = tuple(p for p in op.input_ports if p.port_name in _METADATA_SCALAR_INPUT_PORTS)
+    if scalar_ports:
+        read_bytes = float(sum(port.physical_bytes for port in scalar_ports))
+    else:
+        abi_attrs = op.logical_attrs.abi.value if op.logical_attrs.abi.present else None
+        batch = ((abi_attrs.active_requests.value_or(0) if abi_attrs is not None else 0) or op.logical_attrs.sequence_count.value_or(0)
+                 or (op.input_ports[0].logical_shape[0] if op.input_ports and op.input_ports[0].logical_shape else 0))
+        rows = (abi_attrs.graph_active_query_rows.value_or(batch) if abi_attrs is not None else batch) or batch
+        read_bytes = float((_METADATA_BATCH_SCALARS * batch + 1 + max(1, rows // batch)) * _INDEX_BYTES) if batch else 0.0
     return (
         LeafStageSpec("metadata_rendezvous", ResourceWorkTerms(aicpu_ms=sync.value / _NS_PER_MS)),
-        # Honest retention: lowering omits scalar seq-len inputs (cu_seqlens_q/seqused_ori_kv/ori_topk_length).
-        LeafStageSpec("read_sequence_lengths", ResourceWorkTerms(hbm_read_bytes=op.declared_work.hbm_read_bytes)),
+        LeafStageSpec("read_sequence_lengths", ResourceWorkTerms(hbm_read_bytes=read_bytes)),
         LeafStageSpec("publish_core_schedule", ResourceWorkTerms(hbm_write_bytes=float(schedule_bytes))),
     )
 
@@ -951,7 +959,9 @@ def _key_pool(op: PhysicalKernelOp, spec: SparseIndexerKernelSpec, hw: ResolvedH
     rate = hw.primitive_band("P07_vec_alu", "vec_alu_ops_per_s_per_aiv").value_or(
         arch.chip_pipe_rate("vector", active_units=Slot.of(1)))
     critical = _ceil_div(rows, len(vector)) * pool * width * _KEYPOOL_RING_OPS
-    writes = ceil(op.declared_work.mte3_bytes)
+    completed_pools = (sum((ctx + q) // pool - ctx // pool for q, ctx in spec.request_spans)
+                       if spec.request_spans else batch * ((rows // max(1, batch)) // pool))
+    writes = ring_bytes + _bytes(completed_pools, width, spec.query_dtype)
     stages = (
         LeafStageSpec("projection_issue", latency_ms=issue),
         LeafStageSpec("key_gate_projection", ResourceWorkTerms(
@@ -1337,12 +1347,13 @@ def _score(op: PhysicalKernelOp, spec: SparseIndexerKernelSpec, hw: ResolvedHard
                           hbm_accesses=_access(die, "read", gm_handoff, sector)),
         ]
         if fused:
-            sort_width = min(sort_tile, _ceil_div(scan.largest, spec.block_size) if msa else scan.largest)
+            blocks = _ceil_div(scan.largest, spec.block_size)
+            sort_width = min(sort_tile, blocks if msa else scan.largest)
             stages += (
                 LeafStageSpec("materialize_scores", hbm_accesses=_access(die, "write", spill, sector)),
                 LeafStageSpec("load_scores", hbm_accesses=_access(die, "read", spill, sector)),
                 _sort("select_topk", scan.candidates, sort_width, spec.query_tokens, hw, arch,
-                      wave_passes=scan.sort_wave_passes),
+                      wave_passes=scan.sort_wave_passes, min_ops=sort32_topk_work(spec.query_tokens * heads, blocks) if msa and blocks else 0),
             )
     stages.append(LeafStageSpec("store_index_output", hbm_accesses=_index_output(
         op, die, sector, output, fused=fused, value_bytes=value_bytes,
@@ -1483,11 +1494,11 @@ def _cache(op: PhysicalKernelOp, spec: CacheCommitKernelSpec, hw: ResolvedHardwa
         row_ms = planes * SCATTER_COPYOUT_SLOT_ISSUE_FLAGS_PER_ROW_PLANE * flag_ms
         return (
             LeafStageSpec("load_index_cache_source", hbm_accesses=reads,
-                          placement=(PipePlacement("mte2_aiv", owners),), latency_ms=dispatch + entry_ms),
+                          placement=(PipePlacement("mte2_aiv", owners),), latency_ms=dispatch + entry_ms, stage_role=StageRole.CACHE_LOAD),
             *arithmetic,
             LeafStageSpec("store_index_cache", hbm_accesses=target,
                           placement=(PipePlacement("mte3", owners),), caps=caps,
-                          latency_ms=_ceil_div(spec.tokens, active) * row_ms),
+                          latency_ms=_ceil_div(spec.tokens, active) * row_ms, stage_role=StageRole.CACHE_STORE),
         ), MemoryFootprintDelta(l2_working_set_bytes=hit)
     owners = _aiv_owners(op, arch, max(1, spec.tokens, spec.index_input_rows))
     active = len(owners)
@@ -1501,13 +1512,13 @@ def _cache(op: PhysicalKernelOp, spec: CacheCommitKernelSpec, hw: ResolvedHardwa
             "load_index_cache_source",
             hbm_accesses=source + _access(die, "read", source_bytes - port_bytes, sector),
             placement=(PipePlacement("mte2_aiv", owners),),
-            caps=_aiv_copy_caps(hw, arch, "read", active),
+            caps=_aiv_copy_caps(hw, arch, "read", active), stage_role=StageRole.CACHE_LOAD,
         ),
         *arithmetic,
         LeafStageSpec(
             "store_index_cache", hbm_accesses=target,
             placement=(PipePlacement("mte3", owners),),
-            caps=_aiv_copy_caps(hw, arch, "write", active),
+            caps=_aiv_copy_caps(hw, arch, "write", active), stage_role=StageRole.CACHE_STORE,
         ),
     ), MemoryFootprintDelta(l2_working_set_bytes=hit)
 
@@ -1740,10 +1751,8 @@ class SparseIndexerLeaf:
         unsupported = op.abi_binding.active_feature_flags - SPARSE_INDEXER_LEAF.declared_feature_flags
         if unsupported:
             raise UnmodeledCapabilityError(
-                capability="sparse_indexer",
-                entry=op.occurrence_key[3],
-                code="sparse_indexer_unsupported_feature_flags",
-                message=f"{sorted(unsupported)}",
+                capability="sparse_indexer", entry=op.occurrence_key[3],
+                code="sparse_indexer_unsupported_feature_flags", message=f"{sorted(unsupported)}",
             )
         implementation = op.validate_executable_abi().implementation_id
         if implementation not in SPARSE_INDEXER_LEAF.owned_implementation_ids:
@@ -1761,13 +1770,9 @@ class SparseIndexerLeaf:
                 stages, memory = _cache(op, spec, hw, arch)
             case CacheCommitKernelSpec() as spec if spec.transfer.present and implementation == _CACHE_EXCHANGE_ID:
                 stages, memory = _cache(op, spec, hw, arch)
-            case VectorNormKernelSpec() if (
-                op.abi_binding.aclnn_symbol in _METADATA_IDS or implementation in _METADATA_IDS
-            ):
+            case VectorNormKernelSpec() if op.abi_binding.aclnn_symbol in _METADATA_IDS or implementation in _METADATA_IDS:
                 stages, memory = _metadata(op, hw), MemoryFootprintDelta()
-            case SparseIndexerKernelSpec() as spec if (
-                op.abi_binding.aclnn_symbol in _KEYPOOL_IDS or implementation in _KEYPOOL_IDS
-            ):
+            case SparseIndexerKernelSpec() as spec if op.abi_binding.aclnn_symbol in _KEYPOOL_IDS or implementation in _KEYPOOL_IDS:
                 stages, memory = _key_pool(op, spec, hw, arch)
                 useful = ((_precision(spec.query_dtype), 4 * spec.query_tokens * spec.index_dim * spec.scanned_rows),)
             case VectorNormKernelSpec(vector_terms=Slot(entries=(VectorSemantics() as vec_prog,))):
@@ -1776,9 +1781,7 @@ class SparseIndexerLeaf:
                 stages, memory = _candidate_merge_stages(op, merge, hw, arch)
             case VectorNormKernelSpec() as spec if implementation in _INDEX_PREPARATION_IDS:
                 stages, memory = _index_prep_stages(op, spec, hw, arch)
-            case SparseIndexerKernelSpec() as spec if implementation not in _CACHE_WRITER_IDS | {
-                _REMAP_ID, _CACHE_EXCHANGE_ID,
-            }:
+            case SparseIndexerKernelSpec() as spec if implementation not in _CACHE_WRITER_IDS | {_REMAP_ID, _CACHE_EXCHANGE_ID}:
                 stages, memory, useful = _score(op, spec, hw, arch)
             case _:
                 raise ValueError(f"sparse_indexer_unsupported_binding:{op.spec.kind}:{implementation}")
@@ -1786,13 +1789,11 @@ class SparseIndexerLeaf:
 
 
 SPARSE_INDEXER_LEAF = LeafKernelDescriptor(
-    family_name="sparse_indexer",
-    supported_spec_kinds=frozenset({"sparse_indexer", "cache_commit", "vector_norm"}),
+    family_name="sparse_indexer", supported_spec_kinds=frozenset({"sparse_indexer", "cache_commit", "vector_norm"}),
     owned_implementation_ids=_SCORE_IDS | _CACHE_WRITER_IDS | _INDEX_PREPARATION_IDS | {
         _REMAP_ID, _CACHE_EXCHANGE_ID, "_glm5_next_lightning_indexer_score_kernel",
     },
-    kernel=SparseIndexerLeaf(),
-    declared_feature_flags=frozenset({_SHARDED, _ONLINE_TOPK, _CSA2, "sparse_kv_offload"}),
+    kernel=SparseIndexerLeaf(), declared_feature_flags=frozenset({_SHARDED, _ONLINE_TOPK, _CSA2, "sparse_kv_offload"}),
     upstream_sources=("ops-transformer/attention/lightning_indexer", "ops-transformer/attention/quant_lightning_indexer",
                       "ops/triton/sparse_index_remap.py"),
 )

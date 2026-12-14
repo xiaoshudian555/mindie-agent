@@ -63,17 +63,12 @@ _GEMMA_FULL_LAYER = 5
 _BITS_PER_BYTE = 8
 _MIGRATED_ZERO_AG025_FILES = frozenset({
     "mindie_agent/sim/prediction/frontend/gqa_projections.py",
-})
-_OWNED_FILES = _MIGRATED_ZERO_AG025_FILES | frozenset({
     "mindie_agent/sim/prediction/frontend/gqa_attention_batches.py",
     "mindie_agent/sim/prediction/frontend/gqa_request_geometry.py",
     "mindie_agent/sim/prediction/frontend/gqa_sparse_attention.py",
 })
-_HONESTLY_RETAINED_AG025: dict[str, tuple[int, int]] = {
-    "mindie_agent/sim/prediction/frontend/gqa_attention_batches.py": (4, 0),
-    "mindie_agent/sim/prediction/frontend/gqa_request_geometry.py": (4, 1),
-    "mindie_agent/sim/prediction/frontend/gqa_sparse_attention.py": (4, 1),
-}
+_OWNED_FILES = _MIGRATED_ZERO_AG025_FILES
+_HONESTLY_RETAINED_AG025: dict[str, tuple[int, int]] = {}
 
 
 def _compile(case: api.Case, step: StepRequest):
@@ -296,7 +291,8 @@ def test_pcp_query_allgather_uses_ssa_collective() -> None:
 
 
 def test_gbsa_metadata_and_gqa_batches_compile_cleanly() -> None:
-    # Honestly retained AI_CPU GBSA metadata op on Qwen3.8-Flash-Next (real AI_CPU metadata call).
+    # Uniform decode graph replay omits per-layer QSA GBSA metadata (prepared before replay);
+    # non-uniform mixed-q_len decode retains the real AI_CPU metadata fallback call.
     q38_case = api.compose_case(
         "qwen3.8-flash-next", _A5,
         options={
@@ -305,8 +301,16 @@ def test_gbsa_metadata_and_gqa_batches_compile_cleanly() -> None:
             "graph_capture_mode": "decode_only_graph_capture",
         },
     )
-    q38_step = StepRequest("decode", 1, _DECODE_CONTEXT, _BATCH_FOUR, scope="model", admission_mode=_PROBE)
-    q38_inv, _, q38_kernels = _compile(q38_case, q38_step)
+    q38_decode = StepRequest("decode", 1, _DECODE_CONTEXT, _BATCH_FOUR, scope="model", admission_mode=_PROBE)
+    q38_dec_inv, _, _ = _compile(q38_case, q38_decode)
+    assert not [op for op in q38_dec_inv.graphs[0] if op.family == "attention_metadata"]
+
+    mixed_reqs = (
+        RequestView(request_id="r0", phase="decode", q_len=1, context=_DECODE_CONTEXT, samples=1),
+        RequestView(request_id="r1", phase="decode", q_len=2, context=_DECODE_CONTEXT, samples=1),
+    )
+    q38_mixed = StepRequest("decode", 3, _DECODE_CONTEXT, 2, requests=mixed_reqs, scope="model", admission_mode=_PROBE)
+    q38_inv, _, q38_kernels = _compile(q38_case, q38_mixed)
     meta_ops = [op for op in q38_inv.graphs[0] if op.family == "attention_metadata"]
     assert meta_ops
     meta = meta_ops[0]

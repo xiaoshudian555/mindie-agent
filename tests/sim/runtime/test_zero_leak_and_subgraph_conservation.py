@@ -29,7 +29,11 @@ from mindie_agent.sim.ir.op_extended_contracts import (
     WeightByteRange,
 )
 from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
-from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalKernelPlan
+from mindie_agent.sim.ir.physical_plan import (
+    PhysicalKernelOp,
+    PhysicalKernelPlan,
+    kernel_work_totals,
+)
 from mindie_agent.sim.ir.subgraph_conservation import verify_declared_work_and_scale_conservation
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
 from mindie_agent.sim.optimization.fusion_witness import (
@@ -202,7 +206,7 @@ def test_w8a8_fixpipe_epilogue_and_required_vector_work() -> None:
     qkv = next(kernel for kernel in _kernels(plan) if kernel.family == "qkv_projection")
     norm = next(kernel for kernel in _kernels(plan) if kernel.family == "rmsnorm")
     work = spine.lower_kernel(qkv, plan.hardware_env).source.total_work
-    assert qkv.declared_work.total_aiv_ops > 0 and work.total_aiv_ops == 0 and work.fixpipe_bytes > 0
+    assert kernel_work_totals(qkv)[1] > 0 and work.total_aiv_ops == 0 and work.fixpipe_bytes > 0
     assert _evaluate(spine, plan).subgraph_conservation.value.is_clean
 
     def lower(kernel: PhysicalKernelOp, hardware: ResolvedHardwareEnv) -> LoweredLeafProgram:
@@ -271,11 +275,11 @@ def test_ce_e6b_direct_abi_validation_intercepts_erased_work_and_scale(
     }
     kernel = next(
         kernel for kernel in _kernels(plan)
-        if kernel.declared_work.total_aic_flops > 0
+        if kernel.spec.kind == "matrix" and kernel_work_totals(kernel)[0] > 0
         and (entry := demands.get((*kernel.subgraph_source_key, f"{kernel.occurrence_key[-1]}:compute"))) is not None
         and entry.required_aic_flops > 0
     )
-    zero_work = replace(kernel, declared_work=replace(kernel.declared_work, aic_flops=()))
+    zero_work = replace(kernel, spec=replace(kernel.spec, m=0))
     with pytest.raises(ModelingError, match="^subgraph_conservation_violation:zero_declared_aic_flops:"):
         _with_kernel(plan, zero_work).validate_executable_abis()
 
@@ -338,7 +342,7 @@ def test_evaluator_checks_nonfirst_replica_leaf_supply_with_shared_abi(
     assert {kernel.occurrence_key[0] for kernel in _kernels(plan)} == {0, 1}
     second = next(
         kernel for kernel in _kernels(plan)
-        if kernel.occurrence_key[0] == 1 and kernel.declared_work.total_aic_flops > 0
+        if kernel.occurrence_key[0] == 1 and kernel_work_totals(kernel)[0] > 0
         and kernel.occurrence_key[-1] in first and kernel.abi_binding is first[kernel.occurrence_key[-1]].abi_binding
     )
     first_key = first[second.occurrence_key[-1]].occurrence_key
@@ -401,8 +405,9 @@ def test_alternating_conservation_overhead(
     aic: dict[tuple[int, int, int, str], int] = defaultdict(int)
     aiv: dict[tuple[int, int, int, str], int] = defaultdict(int)
     for kernel in _kernels(plan):
-        aic[kernel.subgraph_source_key] += round(kernel.declared_work.total_aic_flops)
-        aiv[kernel.subgraph_source_key] += round(kernel.declared_work.total_aiv_ops)
+        k_aic, k_aiv = kernel_work_totals(kernel)
+        aic[kernel.subgraph_source_key] += k_aic
+        aiv[kernel.subgraph_source_key] += k_aiv
 
     def verify() -> None:
         assert verify_declared_work_and_scale_conservation(plan.subgraph_demand.value, aic, aiv, {}).is_clean

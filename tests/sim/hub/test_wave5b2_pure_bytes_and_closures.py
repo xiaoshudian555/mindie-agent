@@ -421,7 +421,7 @@ def test_a5_captured_rope_has_closed_launch_only_companions() -> None:
     step = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=128, scope="model")
     spine, _, _, plan = compile_origin_step(case, step)
     kernels = {op.occurrence_key: op for _, ops in plan.kernels_by_rank for op in ops}
-    fused = [op for op in kernels.values() if op.abi_binding.aclnn_symbol == "split_qkv_rmsnorm_mrope_kernel"]
+    fused = [op for op in kernels.values() if op.abi_binding.aclnn_symbol == "split_qkv_rmsnorm_rope_simt_kernel"]
     assert fused and all(op.capture_mode != "eager" for op in fused)
     plan.validate_executable_abis()
     for op in fused:
@@ -444,7 +444,7 @@ def test_capture_group_bills_replay_when_rope_precompute_is_first() -> None:
     step = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=128, scope="model")
     spine, _, _, plan = compile_origin_step(case, step)
     kernels = {op.occurrence_key: op for _, ops in plan.kernels_by_rank for op in ops}
-    parent = next(op for op in kernels.values() if op.abi_binding.aclnn_symbol == "split_qkv_rmsnorm_mrope_kernel")
+    parent = next(op for op in kernels.values() if op.abi_binding.aclnn_symbol == "split_qkv_rmsnorm_rope_simt_kernel")
     companion = kernels[(*parent.occurrence_key[:3], parent.occurrence_key[-1] + ".rope_precompute")]
     parent_key = (parent.occurrence_key[0], parent.occurrence_key[-1])
     companion_key = (companion.occurrence_key[0], companion.occurrence_key[-1])

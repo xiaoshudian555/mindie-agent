@@ -45,6 +45,7 @@ from mindie_agent.sim.ir.leaf_program import (
     PipePlacement,
     PipeWorkTerm,
     ResourceWorkTerms,
+    StageRole,
     SyncEdge,
     TileWaveSpec,
     WavePhaseSpec,
@@ -69,8 +70,15 @@ from mindie_agent.sim.prediction.runtime.leaf_lowering import (
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.primitives.loader import CalibratedRateOverlay, load_primitives
 from mindie_agent.sim.public.api_support import compile_origin_step
+from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.device_input import StarsSpec
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.schema.step import (
+    CANONICAL_STAGE_IDS,
+    CanonicalStepStage,
+    EngineStepReceipt,
+    StageReceipt,
+    StepRequest,
+)
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
@@ -127,7 +135,7 @@ def _access(direction, size, *, die=0):
     pipe = "mte2_aiv" if direction == "read" else "mte3"
     return LeafStageSpec("transfer", hbm_accesses=(
         DirectionalHbmAccess(die, direction, size, size, 0, size, 32, size, pipe),
-    ), placement=(PipePlacement(pipe, (0,)),))
+    ), placement=(PipePlacement(pipe, (0,)),), stage_role=StageRole.TRANSFER)
 
 
 def test_finite_pipeline_catalog_matches_direct_service() -> None:
@@ -363,8 +371,16 @@ def test_a5_decode_live_store_preserves_read_floor_and_fixpipe_bytes() -> None:
     assert duration_ms * 1000 >= 2.016
     assert duration_ms >= _cold_read_floor(hw, table) - 1e-12
     traffic = submitted.traffic[key]
-    assert traffic.read_delta == 0 and traffic.write_delta < 0
+    assert traffic.read_delta == 0 and traffic.write_delta == 0
     assert traffic.settle(source)[1].read_bytes == 2_113_536
+    # Under moe_flashcomm1_only, s0.l0.output feeds HcclAllreduce (unmanaged reader); s0.l0.expert_up live-stores to L2.
+    live_key = (0, "s0.l0.expert_up")
+    live_ready, live_done, live_source = submitted.events[live_key]
+    assert live_ready.time is not None and live_done.time is not None
+    assert live_done.time - live_ready.time >= _cold_read_floor(hw, table) - 1e-12
+    live_traffic = submitted.traffic[live_key]
+    assert live_traffic.read_delta == 0 and live_traffic.write_delta < 0
+    assert live_traffic.settle(live_source)[1].write_bytes == 0
     fixpipe_bytes = sum(leaf.source.total_work.fixpipe_bytes for op_key, leaf in submitted.leaves.items() if op_key[0] == 0)
     assert fixpipe_bytes > 0
     assert submitted.engine.serviced["die:0:fixpipe"] == pytest.approx(fixpipe_bytes)
@@ -444,7 +460,7 @@ def test_overlapping_kernel_intervals_share_exposure() -> None:
     ops = (_op("short"), _op("long", 1))
 
     def lower(op: PhysicalKernelOp, hardware: ResolvedHardwareEnv) -> LoweredLeafProgram:
-        stage = LeafStageSpec("launch", latency_ms=0.001, stage_role="launch") if op.stream_id == 0 else LeafStageSpec("timer", latency_ms=0.003)
+        stage = LeafStageSpec("launch", latency_ms=0.001, stage_role=StageRole.LAUNCH) if op.stream_id == 0 else LeafStageSpec("timer", latency_ms=0.003)
         return lower_leaf_program(_source(op, (stage,)), hardware)
 
     replay = build_typed_replay(_plan(hw, ops), ops, lower)
@@ -640,3 +656,56 @@ def test_periodic_wave_uses_c11_and_matches_python_counters(monkeypatch):
     assert buffered.native[(0, "wave")].wave_reason == "wave_plan_ineligible"
     assert buffered.engine.peak_allocated["die:0:l1"] == 64
     assert buffered_receipt.native_accel_used == (buffered.engine.accel_status()["native_steps"] > 0)
+
+
+def test_stage_role_and_canonical_step_stage_enum_contracts(monkeypatch):
+    monkeypatch.setenv("MINDIE_SIM_ACCEL", "python")
+    normalized = LeafStageSpec("opaque_stage", stage_role="launch")
+    assert normalized.stage_role is StageRole.LAUNCH
+    assert normalized.stage_role == "launch"
+    with pytest.raises(ValueError):
+        LeafStageSpec("opaque_stage", stage_role="not_a_real_stage_role")
+
+    assert tuple(CanonicalStepStage) == CANONICAL_STAGE_IDS
+    base = StageReceipt(
+        "before_merged", "shipping", 0, 100, 100, 50, True, "exec_a", "plan_a", 100,
+        primitive_table_digest="pt_digest",
+    )
+    target = StageReceipt(
+        CanonicalStepStage.STAGE3_TARGET_AFTER, "target", 0, 80, 80, 50, True, "exec_b", "plan_b", 80,
+        primitive_table_digest="pt_digest",
+    )
+    assert base.stage_id is CanonicalStepStage.BEFORE_MERGED
+    assert target.stage_id is CanonicalStepStage.STAGE3_TARGET_AFTER
+    receipt = EngineStepReceipt("scen", "pt_digest", "monotonic_optimization", (base, target))
+    assert receipt.stage_for("before_merged").value is base
+    assert receipt.stage_for(CanonicalStepStage.STAGE3_TARGET_AFTER).value is target
+    with pytest.raises(ModelingError, match="stage_receipt_stage_id_invalid"):
+        StageReceipt("invalid_stage", "shipping", 0, 100, 100, 50, True, "exec_a", "plan_a", 100, primitive_table_digest="pt_digest")
+
+    hw = _hardware()
+    size = 512
+    arch = replace(hw.microarch.value, l2_bytes=size, l2_effective_fraction=1)
+    hw = replace(hw, microarch=Slot.of(arch))
+    writer = _op("opaque_writer", output_ports=(_port("output", size),))
+    reader = _op("opaque_reader", data_deps=("opaque_writer",), input_ports=(_port("input", size, producer="opaque_writer"),))
+    opaque_transfer = LeafStageSpec(
+        "opaque_transfer_label",
+        hbm_accesses=(DirectionalHbmAccess(0, "write", size, size, 0, size, 32, size, "mte3"),),
+        placement=(PipePlacement("mte3", (0,)),),
+        stage_role=StageRole.TRANSFER,
+    )
+    opaque_read = LeafStageSpec(
+        "opaque_read_label",
+        hbm_accesses=(DirectionalHbmAccess(0, "read", size, size, 0, size, 32, size, "mte2_aiv"),),
+        stage_role=StageRole.DMA_READ,
+    )
+    ops = (writer, reader)
+    plan = _plan(hw, ops)
+    result = build_typed_replay(
+        plan, ops,
+        lambda k, h: lower_leaf_program(_source(k, (opaque_transfer if k.occurrence_key[-1] == "opaque_writer" else opaque_read,)), h),
+    )
+    produced, consumed = result.kernels
+    assert (produced.hbm_write_bytes, produced.l2_hit_bytes, produced.l2_miss_bytes.value) == (0, size, 0)
+    assert (consumed.hbm_read_bytes, consumed.l2_hit_bytes, consumed.l2_miss_bytes.value) == (0, size, 0)

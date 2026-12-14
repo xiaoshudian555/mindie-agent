@@ -28,23 +28,18 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias
 
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, PortName
-from mindie_agent.sim.ir.leaf_specs import GroupedMatrixParams
-from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract
+from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
     MatrixEpilogueContract,
-    TensorGeometry,
-    TensorLayoutDeclaration,
 )
-from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
 from mindie_agent.sim.ir.op_extended_contracts import (
-    MatrixExecutionDeclaration,
     MatrixTilingDeclaration,
     OperandExecutionDeclaration,
 )
 from mindie_agent.sim.ir.provenance import OpaqueProvenance
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.engine import Allocation
 from mindie_agent.sim.prediction.mechanism import Geometry, OperatorPlan, PlannedRecipe, Work
 from mindie_agent.sim.prediction.operators.grouped_moe.leaf import (
@@ -59,6 +54,7 @@ from mindie_agent.sim.prediction.program.binding import RecipeContext
 from mindie_agent.sim.prediction.program.pipeline import PipelineProgram
 from mindie_agent.sim.prediction.program.refill import RefillPipeline
 from mindie_agent.sim.prediction.program.stages import KernelProgram, ParallelProgram, Stage
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.operators import OpSpec
@@ -70,6 +66,21 @@ if TYPE_CHECKING:
         def __call__(self, work: Work, /, *, kernel: str) -> RecipeContext: ...
 
 TARGET_BACKEND: Literal["ascend"] = "ascend"
+
+
+def _ssa_role(phase: str) -> LogicalRole:
+    match phase:
+        case ("prefill" | "decode" | "mixed" | "denoise"
+              | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify"):
+            return phase
+        case "draft_prefill":
+            return "draft"
+        case "denoise_step":
+            return "denoise"
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
+
+
 API = "torch_npu.npu_grouped_matmul"
 PRODUCER_PATH = "capture://calibration/qwen35-grouped/probe_grouped_graph.py"
 PRODUCER_SHA256 = "e04e38ccf8a6f27be886ad7db9856fa97491c1cf9d41bd11cf3efa170edb8e5a"
@@ -414,61 +425,55 @@ def build_quantized_grouped_call(arguments: Mapping[str, GroupedCallbackValue]) 
     activation_bytes = rows * FP32_BYTES
     weight_bytes = spec.groups * spec.k * cols * INT8_BYTES + scale_bytes
     count_bytes = spec.experts * INT64_BYTES
-    op = OpSpec(
-        precision_abi=EMPTY_SLOT,
-        op_id="grouped_matmul",
-        family="grouped_gemm",
+    epilogue = MatrixEpilogueContract(
+        activation_bytes, scale_bytes, _EPILOGUE_VECTOR_OPS_PER_OUTPUT,
+    )
+    builder = LogicalGraphBuilder(
+        layer_idx=0, role=_ssa_role(spec.phase), stage=0, requests=(),
+    )
+    x_val = builder.input("x", (rows, spec.k), DTypeCode.INT8)
+    builder.grouped_matmul(
+        x_val,
+        weight_shape=weight_shape,
+        group_rows=spec.expert_rows,
+        transpose_b=False,
+        weight_storage_shape=Slot.of(spec.nz_storage_shape),
+        weight_layout=NZ_LAYOUT,
+        group_list_encoding="count",
+        output_dtype=Slot.of(parse_dtype_code(spec.output_dtype)),
+        weight_dtype=Slot.of(parse_dtype_code(spec.weight_dtype)),
+        compute_dtype=Slot.of(parse_dtype_code(spec.x_dtype)),
+        accum_dtype=DTypeCode.INT32,
+        epilogue=Slot.of(epilogue),
+        tile_alignment=1,
+        name="grouped_matmul",
+        recipe=RECIPE_NAME,
+    )
+    (bridged,) = builder.emit_op_spec_bridge()
+    op = replace(
+        bridged,
         phase=spec.phase,
-        stage=0,
-        layer=0,
-        requests=(),
-        semantic_shape=(spec.rows, spec.n, spec.k),
-        local_shape=(spec.rows, spec.n, spec.k),
-        padded_shape=(spec.rows, spec.n, spec.k),
-        launch_shape=(spec.rows, spec.n, spec.k),
-        flops=2 * rows * cols * spec.k,
         hbm_bytes=rows * spec.k + activation_bytes + weight_bytes + count_bytes + rows * cols * BF16_BYTES,
         mte2_bytes=rows * spec.k + activation_bytes + weight_bytes,
         mte3_bytes=rows * cols * BF16_BYTES,
-        vector_ops=_EPILOGUE_VECTOR_OPS_PER_OUTPUT * spec.rows * spec.n,
-        deps=(),
-        recipe=RECIPE_NAME,
         coverage="analytic_tensor_dataflow",
-        quant=OpQuantContract(
-            activation_format=Slot.of(DTypeCode.INT8), weight_format=Slot.of(op_enums.parse_numeric_format(spec.weight_dtype)),
-            weight_layout=Slot.of(op_enums.parse_tensor_layout(NZ_LAYOUT)), output_format=Slot.of(op_enums.parse_numeric_format(spec.output_dtype)),
-            compute_format=Slot.of(op_enums.parse_numeric_format(spec.x_dtype)), accum_dtype=Slot.of(DTypeCode.INT32),
+        quant=replace(
+            bridged.quant,
+            output_format=Slot.of(op_enums.parse_numeric_format(spec.output_dtype)),
             activation_scale_format=Slot.of(op_enums.parse_scale_format(spec.per_token_scale_dtype)),
-            activation_scale_bytes=Slot.of(float(activation_bytes)), activation_scale_shape=Slot.of((rows,)),
-            weight_scale_format=Slot.of(op_enums.parse_scale_format(spec.scale_dtype)), weight_scale_shape=Slot.of((spec.experts, cols)),
+            activation_scale_bytes=Slot.of(float(activation_bytes)),
+            activation_scale_shape=Slot.of((rows,)),
+            weight_scale_format=Slot.of(op_enums.parse_scale_format(spec.scale_dtype)),
+            weight_scale_shape=Slot.of((spec.experts, cols)),
             packed_weight_bytes=Slot.of(weight_bytes),
-            matrix_epilogue=Slot.of(MatrixEpilogueContract(
-                activation_bytes, scale_bytes, _EPILOGUE_VECTOR_OPS_PER_OUTPUT,
-            )),
         ),
-        ports=OpPortContract(
-            output_shape=Slot.of((rows, cols)), tensor_inputs=(
-                TensorGeometry(
-                    PortName("weight"), dtype=Slot.of(DTypeCode.INT8), shape=Slot.of(weight_shape),
-                    layout=Slot.of(TensorLayoutDeclaration(
-                        shape=Slot.of(weight_shape), storage_shape=Slot.of(spec.nz_storage_shape), format=NZ_LAYOUT,
-                    )),
-                ),
-            ),
-        ),
-        execution=OpExecutionContract(
-            lowering=OpLoweringContract(
-                api=Slot.of(API), program_kind=Slot.of("matmul"), matrix_groups=Slot.of(spec.groups),
+        execution=replace(
+            bridged.execution,
+            lowering=replace(
+                bridged.execution.lowering,
+                api=Slot.of(API),
                 source=Slot.of(DeclarationSource("capture_producer", path=PRODUCER_PATH, sha256=PRODUCER_SHA256)),
             ),
-            matrix=Slot.of(MatrixExecutionDeclaration(
-                variant=Slot.of("grouped_gemm"), expert_rows=Slot.of(spec.expert_rows),
-                group_list_values=Slot.of(spec.expert_rows),
-                grouped=Slot.of(GroupedMatrixParams(
-                    group_rows=spec.expert_rows, group_list=spec.expert_rows,
-                    group_list_type="count", allocated_rows=rows,
-                )),
-            )),
             operands=Slot.of(OperandExecutionDeclaration(
                 group_list_dtype=Slot.of("int64"), group_list_shape=Slot.of((spec.experts,)),
                 group_list_scan_bytes=Slot.of(float(count_bytes)),
@@ -481,7 +486,6 @@ def build_quantized_grouped_call(arguments: Mapping[str, GroupedCallbackValue]) 
             "full weight bank residency is distinct from active payload",
             "fused epilogue vector work executes after final K in the common core",
         ),
-        dtype="int8",
         layout=NZ_LAYOUT,
     )
     MatrixEpilogue.from_op(op)

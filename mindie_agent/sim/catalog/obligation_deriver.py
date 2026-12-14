@@ -837,8 +837,11 @@ def derive_source_ledger(
     count = request.sequences if isinstance(request.sequences, int) else sum(request.sequences)
     scope = request.scope
     geometry = StepBoundary(request.phase, request.tokens, request.context, count, scope)
+    geometry_fields = (geometry.phase, geometry.tokens, geometry.context, geometry.sequences, geometry.scope)
     for legacy in (env, boundary):
-        if isinstance(legacy, StepBoundary) and replace(legacy, commit_outputs=()) != geometry:
+        if isinstance(legacy, StepBoundary) and (
+            legacy.phase, legacy.tokens, legacy.context, legacy.sequences, legacy.scope
+        ) != geometry_fields:
             raise ModelingError("source_step_boundary_geometry_mismatch")
     if request.state_version < 0:
         raise ModelingError("source_state_version_invalid")

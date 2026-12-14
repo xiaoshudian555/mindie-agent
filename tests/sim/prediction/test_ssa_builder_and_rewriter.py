@@ -103,9 +103,12 @@ from mindie_agent.sim.prediction.ssa_builder import (
     PermuteParams,
     QuantPair,
     ReshapeParams,
+    SsaShardingFactor,
     build_affine_realization,
+    emit_logical_nodes,
     emit_op_spec_bridge,
     infer_outputs,
+    logical_nodes_to_ops_bridge,
 )
 from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
 
@@ -861,3 +864,759 @@ def test_replace_subgraph_fail_closed_validations() -> None:
                 (PortRef(NodeId("fc.b"), PortName("output")), PortRef(NodeId("fc.b2"), PortName("other"))),
             ),
         )
+
+
+@pytest.mark.tier0
+def test_values_typed_and_uses_native_logical_ssa() -> None:
+    """Native LogicalOpNode values/typed and values/uses def-use + view projections."""
+    from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract
+    from mindie_agent.sim.ir.op_extended_contracts import OperandExecutionDeclaration
+    from mindie_agent.sim.prediction.values import (
+        LoweringValue,
+        consumer_index_logical,
+        consumer_value_uses_logical,
+        index_selection_value_logical,
+        produced_values_logical,
+        producer_input_values_logical,
+        project_consumer_input_views_logical,
+        project_matmul_input_view_logical,
+        rebind_op_precision_logical,
+    )
+    from mindie_agent.sim.schema.operators import TensorPrecisionABI
+
+    g = LogicalGraphBuilder(prefix="val", layer_idx=0, role="decode")
+    x = g.input("x", (8, 128), DTypeCode.BF16, producer=NodeId("entry"))
+    res = g.input("res", (8, 128), DTypeCode.BF16, producer=NodeId("entry_r"))
+    norm = g.norm(x, kind="add_rmsnorm", residual=res, name="norm")
+    q = g.dynamic_mx_quant(norm.normed, dtype=DTypeCode.FP8_E4M3, group=32, name="quant")
+    mm = g.matmul(q.payload, weight_shape=(256, 128), output_dtype=Slot.of(DTypeCode.BF16), name="proj")
+    g.norm(mm, kind="rmsnorm", name="tail")
+    nodes = g.nodes
+    by_id = {node.op_id: node for node in nodes}
+
+    # produced_values_logical preserves multi-output SSA ports natively
+    norm_vals = produced_values_logical(by_id["val.norm"])
+    assert tuple(v["output"] for v in norm_vals) == ("output", "residual")
+    assert norm_vals[0]["value_id"] == "val.norm.output"
+    assert norm_vals[0]["dtype"] == "bf16"
+    assert norm_vals[0]["logical_shape"] == [8, 128]
+
+    q_vals = produced_values_logical(by_id["val.quant"])
+    assert tuple(v["output"] for v in q_vals) == ("payload", "activation_scales")
+    assert q_vals[0]["dtype"] == "fp8_e4m3"
+    assert q_vals[1]["dtype"] == "fp8_e8m0"
+
+    # rebind_op_precision_logical updates TensorSpec dtype & logical_bytes on LogicalOpNode
+    fp16_abi = TensorPrecisionABI(linear_method="fp8", input_dtype="fp8_e4m3", output_dtype="fp16", weight_dtype="fp8_e4m3")
+    rebound_mm = rebind_op_precision_logical(by_id["val.proj"], fp16_abi)
+    assert rebound_mm.logical_outputs[0].dtype == DTypeCode.FP16
+    assert rebound_mm.logical_outputs[0].logical_bytes == 8 * 256 * 2
+    assert rebound_mm.quant.output_format == Slot.of("fp16")
+    fp32_abi = TensorPrecisionABI(linear_method="dense", input_dtype="bf16", output_dtype="fp32")
+    rebound_fp32 = rebind_op_precision_logical(by_id["val.proj"], fp32_abi)
+    assert rebound_fp32.logical_outputs[0].dtype == DTypeCode.FP32
+    assert rebound_fp32.logical_outputs[0].logical_bytes == 8 * 256 * 4
+
+    # index_selection_value_logical resolves selected index tensor when selection_output_dtype differs
+    from mindie_agent.sim.ir.op_contracts import OpQuantContract
+    idx_node = LogicalOpNode(
+        "val.router", "moe_gating_topk", 0, "decode", (),
+        (TensorSpec("scores", (8, 64), DTypeCode.BF16, 1024),),
+        (), (), "none",
+        quant=OpQuantContract(selection_output_dtype=Slot.of(DTypeCode.INT32)),
+        execution=OpExecutionContract(operands=Slot.of(OperandExecutionDeclaration(selection_capacity=Slot.of(2)))),
+    )
+    idx_primary = produced_values_logical(idx_node)[0]
+    idx_val = index_selection_value_logical(idx_node, idx_primary)
+    assert idx_val["value_id"] == "val.router.scores"
+    assert idx_val["dtype"] == "int32"
+    assert idx_val["logical_shape"] == [8, 2]
+
+    # consumer_index_logical / consumer_value_uses_logical / producer_input_values_logical
+    idx_by_id, consumers = consumer_index_logical(nodes)
+    assert set(idx_by_id) == {"val.norm", "val.quant", "val.proj", "val.tail"}
+    assert [n.op_id for _, n in consumers["val.norm"]] == ["val.quant"]
+    assert [n.op_id for _, n in consumers["val.quant"]] == ["val.proj"]
+    assert [n.op_id for _, n in consumers["val.proj"]] == ["val.tail"]
+
+    produced_map = {n.op_id: produced_values_logical(n) for n in nodes}
+    uses = consumer_value_uses_logical(by_id["val.proj"], {"val.norm", "val.quant"}, produced_map)
+    assert ("val.quant", "payload") in uses
+
+    prod_inputs = producer_input_values_logical(by_id["val.proj"], outputs_by_id=produced_map)
+    assert any(v["value_id"] == "val.quant.payload" for v in prod_inputs)
+
+    # project_matmul_input_view_logical & project_consumer_input_views_logical
+    mm_with_view = replace(
+        by_id["val.proj"],
+        ports=OpPortContract(tensor_inputs=(TensorGeometry(PortName("a"), Slot.of(DTypeCode.FP8_E4M3), Slot.of((2, 4, 128))),)),
+    )
+    proj_val: LoweringValue = {**q_vals[0]}
+    project_matmul_input_view_logical(mm_with_view, proj_val, (8, 128))
+    assert list(proj_val["storage_shape"]) == [2, 4, 128]
+    views_list: list[LoweringValue] = [{**q_vals[0]}]
+    project_consumer_input_views_logical(
+        replace(by_id["val.tail"], ports=OpPortContract(tensor_outputs=(TensorGeometry(PortName("output"), Slot.of(DTypeCode.BF16), Slot.of((2, 4, 128))),))),
+        views_list, (8, 128),
+    )
+    assert list(views_list[0]["storage_shape"]) == [2, 4, 128]
+
+
+@pytest.mark.tier0
+def test_values_rewrite_native_logical_ssa() -> None:
+    """Native LogicalOpNode value graph rewiring preserves operands, ports, and access slots."""
+    from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
+    from mindie_agent.sim.ir.op_extended_contracts import OperandExecutionDeclaration, PortByteCount
+    from mindie_agent.sim.prediction.values import (
+        attach_quantized_ports_logical,
+        produced_values_logical,
+        rewire_replacements_logical,
+        rewire_value_graph_logical,
+        set_input_ports_logical,
+    )
+
+    g = LogicalGraphBuilder(prefix="vr", layer_idx=0, role="decode")
+    x = g.input("x", (8, 128), DTypeCode.BF16, producer=NodeId("entry"))
+    n1 = g.norm(x, kind="rmsnorm", name="n1").normed
+    q1 = g.dynamic_mx_quant(n1, dtype=DTypeCode.FP8_E4M3, group=32, name="q1")
+    g.matmul(q1.payload, weight_shape=(256, 128), output_dtype=Slot.of(DTypeCode.BF16), name="mm")
+    n1_node, q1_node, mm_node = g.nodes
+
+    # set_input_ports_logical + attach_quantized_ports_logical
+    rebound_n1 = set_input_ports_logical(n1_node, ({"op": "entry", "output": "x"},))
+    assert rebound_n1.ports.input_bindings == Slot.of((PortBindingRecord(NodeId("entry"), PortName("x")),))
+    assert rebound_n1.input_producers == ((0, "entry", "x"),)
+
+    mm_quant = replace(
+        mm_node,
+        execution=OpExecutionContract(
+            lowering=OpLoweringContract(program_kind=Slot.of("matmul")),
+            operands=Slot.of(OperandExecutionDeclaration(activation_scale_in_mte2=Slot.of(True))),
+        ),
+    )
+    attached_nodes = attach_quantized_ports_logical((n1_node, q1_node, mm_quant), {"vr.q1": q1_node})
+    attached_mm = attached_nodes[2]
+    assert attached_mm.ports.input_bindings == Slot.of((
+        PortBindingRecord(NodeId("vr.q1"), PortName("payload")),
+        PortBindingRecord(NodeId("vr.q1"), PortName("activation_scales")),
+    ))
+
+    # rewire_value_graph_logical moves operand producers, control edges, and operand_read_bytes
+    fused = LogicalOpNode(
+        "vr.fused_nq", "rmsnorm", 0, "decode",
+        n1_node.logical_inputs, q1_node.logical_outputs,
+        ("entry",), (), "norm",
+        input_producers=((0, "entry", "x"),),
+        ports=OpPortContract(input_bindings=Slot.of((PortBindingRecord(NodeId("entry"), PortName("x")),))),
+    )
+    mm_rich = replace(
+        attached_mm,
+        control_deps=("vr.q1",),
+        ports=replace(
+            attached_mm.ports,
+            control_edges=Slot.of((ControlEdgeRecord(NodeId("vr.q1")),)),
+        ),
+        execution=OpExecutionContract(
+            lowering=OpLoweringContract(program_kind=Slot.of("matmul")),
+            operands=Slot.of(OperandExecutionDeclaration(
+                activation_scale_producer=Slot.of(NodeId("vr.q1")),
+                group_list_producer=Slot.of(NodeId("vr.q1")),
+                inverse_index_producer=Slot.of(NodeId("vr.n1")),
+                operand_read_bytes=Slot.of((PortByteCount(PortName("payload"), 1024.0),)),
+            )),
+        ),
+    )
+    vals_by_id = {n.op_id: produced_values_logical(n) for n in (n1_node, q1_node, mm_rich)}
+    rewired = rewire_value_graph_logical(
+        (n1_node, q1_node, mm_rich),
+        replacements={"vr.q1": fused},
+        aliases={"vr.q1": "vr.fused_nq", "vr.n1": "vr.fused_nq"},
+        removed=("vr.n1",),
+        port_map={
+            ("vr.q1", "payload"): ("vr.fused_nq", "fused_payload"),
+            ("vr.q1", "activation_scales"): ("vr.fused_nq", "activation_scales"),
+            ("vr.q1", "group_list"): ("vr.fused_nq", "group_list"),
+            ("vr.n1", "inverse_index"): ("vr.fused_nq", "inverse_index"),
+        },
+        values_by_id=vals_by_id,
+    )
+    by_id = {n.op_id: n for n in rewired}
+    out_mm = by_id["vr.mm"]
+    assert "vr.fused_nq" in out_mm.data_deps
+    assert "vr.q1" not in out_mm.data_deps
+    assert out_mm.execution.operands.value.activation_scale_producer == Slot.of(NodeId("vr.fused_nq"))
+    assert out_mm.execution.operands.value.group_list_producer == Slot.of(NodeId("vr.fused_nq"))
+    assert out_mm.execution.operands.value.inverse_index_producer == Slot.of(NodeId("vr.fused_nq"))
+    assert out_mm.ports.control_edges == Slot.of((ControlEdgeRecord(NodeId("vr.fused_nq"), "control_deps", Slot.of(NodeId("vr.q1"))),))
+    read_ports = {entry.port.value: entry.bytes for entry in out_mm.execution.operands.value.operand_read_bytes.value}
+    assert read_ports["fused_payload"] == 1024.0
+
+    # rewire_replacements_logical convenience wrapper
+    rewired2 = rewire_replacements_logical(
+        (n1_node, q1_node, mm_rich),
+        replacements={"vr.q1": fused},
+        aliases={"vr.q1": "vr.fused_nq", "vr.n1": "vr.fused_nq"},
+        removed=("vr.n1",),
+        ports={"vr.q1": {"payload": "payload", "activation_scales": "activation_scales"}},
+    )
+    assert rewired2[1].execution.operands.value.activation_scale_producer == Slot.of(NodeId("vr.fused_nq"))
+
+
+@pytest.mark.tier0
+def test_fusion_control_rewrite_and_typed_graph_native_logical_ssa() -> None:
+    """Native LogicalOpNode control-boundary classification, TypedGraph, and cycle fail-closed."""
+    from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+    from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
+    from mindie_agent.sim.prediction.fusion import (
+        TypedGraph,
+        apply_incoming_controls_logical,
+        external_control_names_logical,
+        external_declared_control_names_logical,
+        incoming_boundary_controls_logical,
+    )
+    from mindie_agent.sim.prediction.fusion.control_rewrite import (
+        _rewrite_consumers_logical,
+        rewrite_control_edges,
+    )
+    from mindie_agent.sim.prediction.fusion.graph import external_readers, is_convex
+
+    evt = LogicalOpNode("f.evt", "event", 0, "decode", (), (), (), (), "none")
+    src = LogicalOpNode(
+        "f.src", "rmsnorm", 0, "decode", (),
+        (TensorSpec("output", (8, 128), DTypeCode.BF16, 2048),),
+        (), (), "norm",
+    )
+    mid_a = LogicalOpNode(
+        "f.a", "rmsnorm", 0, "decode",
+        (TensorSpec("x", (8, 128), DTypeCode.BF16, 2048),),
+        (TensorSpec("output", (8, 128), DTypeCode.BF16, 2048),),
+        ("f.src", "f.evt"), ("f.evt",), "norm",
+        input_producers=((0, "f.src", "output"),),
+        ports=OpPortContract(
+            input_bindings=Slot.of((PortBindingRecord(NodeId("f.src"), PortName("output")),)),
+            control_edges=Slot.of((ControlEdgeRecord(NodeId("f.evt")),)),
+        ),
+    )
+    mid_b = LogicalOpNode(
+        "f.b", "rmsnorm", 0, "decode",
+        (TensorSpec("x", (8, 128), DTypeCode.BF16, 2048),),
+        (TensorSpec("output", (8, 128), DTypeCode.BF16, 2048),),
+        ("f.a",), (), "norm",
+        input_producers=((0, "f.a", "output"),),
+        ports=OpPortContract(input_bindings=Slot.of((PortBindingRecord(NodeId("f.a"), PortName("output")),))),
+    )
+    sink = LogicalOpNode(
+        "f.sink", "rmsnorm", 0, "decode",
+        (TensorSpec("x", (8, 128), DTypeCode.BF16, 2048),),
+        (TensorSpec("output", (8, 128), DTypeCode.BF16, 2048),),
+        ("f.b",), ("f.a",), "norm",
+        input_producers=((0, "f.b", "output"),),
+        ports=OpPortContract(
+            input_bindings=Slot.of((PortBindingRecord(NodeId("f.b"), PortName("output")),)),
+            control_edges=Slot.of((ControlEdgeRecord(NodeId("f.a")), ControlEdgeRecord(NodeId("f.b")))),
+        ),
+        execution=OpExecutionContract(
+            lowering=OpLoweringContract(resource_work=Slot.of(ResourceWorkTerms(aiv_ops=1024.0, hbm_read_bytes=2048.0))),
+        ),
+    )
+    nodes = (evt, src, mid_a, mid_b, sink)
+    by_id = {n.op_id: n for n in nodes}
+    members = {"f.a", "f.b"}
+
+    # TypedGraph.from_logical_nodes builds and validates natively on LogicalOpNode
+    tg = TypedGraph.from_logical_nodes(nodes, rows=8, public_outputs=("f.sink.output",))
+    tg.validate()
+    assert is_convex(tg, members)
+    assert external_readers(tg, members) == {"f.b.output": ("f.sink",)}
+    assert dict((w.resource, w.amount) for w in tg.ops["f.sink"].work) == {"vector": 1024.0, "hbm": 2048.0}
+
+    # Control classification & apply_incoming_controls_logical
+    assert external_control_names_logical((mid_a, mid_b), members, by_id) == ("f.evt",)
+    assert external_declared_control_names_logical((mid_a, mid_b), members, by_id) == ("f.evt",)
+    deps, pure = incoming_boundary_controls_logical((mid_a, mid_b), members, (("f.src", "output"),), by_id)
+    assert deps == ("f.src", "f.evt") and pure == ("f.evt",)
+
+    fused = LogicalOpNode(
+        "f.ab", "rmsnorm", 0, "decode",
+        mid_a.logical_inputs, mid_b.logical_outputs,
+        ("f.src",), (), "norm",
+        input_producers=((0, "f.src", "output"),),
+        ports=OpPortContract(input_bindings=Slot.of((PortBindingRecord(NodeId("f.src"), PortName("output")),))),
+    )
+    fused = apply_incoming_controls_logical(fused, (mid_a, mid_b), members, (("f.src", "output"),), by_id)
+    assert fused.data_deps == ("f.src", "f.evt")
+    assert fused.control_deps == ("f.evt",)
+    assert fused.ports.control_edges == Slot.of((ControlEdgeRecord(NodeId("f.evt")),))
+
+    # rewrite_control_edges redirects and deduplicates
+    deduped_ports = rewrite_control_edges(sink.ports, {"f.a": "f.ab", "f.b": "f.ab"})
+    assert deduped_ports.control_edges == Slot.of((ControlEdgeRecord(NodeId("f.ab"), "control_deps", Slot.of(NodeId("f.a"))),))
+
+    # _rewrite_consumers_logical rewires sink and anchors fused node topologically
+    layout = {
+        "f.evt": (), "f.src": (), "f.a": (("f.src", "output"),),
+        "f.b": (("f.a", "output"),), "f.sink": (("f.b", "output"),),
+    }
+    survivors, anchor = _rewrite_consumers_logical(nodes, members, layout, fused, {"output": "output"}, by_id)
+    placed = (*survivors[:anchor], fused, *survivors[anchor:])
+    assert [n.op_id for n in placed] == ["f.evt", "f.src", "f.ab", "f.sink"]
+    out_sink = placed[-1]
+    assert out_sink.data_deps == ("f.ab",)
+    assert out_sink.control_deps == ("f.ab",)
+    assert out_sink.input_producers == ((0, "f.ab", "output"),)
+
+    # Genuine cycle raises fusion_boundary_order_invalid
+    cyclic_fused = replace(fused, data_deps=("f.src", "f.sink"))
+    with pytest.raises(ValueError, match="fusion_boundary_order_invalid"):
+        _rewrite_consumers_logical(nodes, members, layout, cyclic_fused, {"output": "output"}, by_id)
+
+
+@pytest.mark.tier0
+def test_fusion_bridge_prefetch_native_logical_and_legacy_roundtrip() -> None:
+    """Native LogicalOpNode prefetch splice/settle/apply + legacy CanonicalPlan bridge parity."""
+    from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+    from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
+    from mindie_agent.sim.prediction.execution.weight_prefetch import PrefetchDecision
+    from mindie_agent.sim.prediction.fusion.bridge import (
+        CanonicalPlan,
+        HardwareProfile,
+        LogicalPrefetchPlan,
+        PrefetchRewrite,
+        add_prefetch,
+        add_prefetch_logical,
+        apply_prefetch_rewrite,
+        apply_prefetch_rewrite_logical,
+        settle_prefetch_rewrite,
+        settle_prefetch_rewrite_logical,
+    )
+    from mindie_agent.sim.prediction.program.recipes import ExecutionPrograms
+    from mindie_agent.sim.schema.operators import OpSpec
+
+    g = LogicalGraphBuilder(prefix="pf", layer_idx=0, role="decode")
+    x = g.input("x", (8, 128), DTypeCode.BF16, producer=NodeId("entry"))
+    n0 = g.norm(x, kind="rmsnorm", name="norm").normed
+    mm = g.matmul(n0, weight_shape=(256, 128), output_dtype=Slot.of(DTypeCode.BF16), name="proj")
+    g.norm(mm, kind="rmsnorm", name="tail")
+    norm_node, mm_node, tail_node = g.nodes
+    mm_node = replace(
+        mm_node,
+        execution=OpExecutionContract(
+            lowering=OpLoweringContract(resource_work=Slot.of(ResourceWorkTerms(hbm_read_bytes=65536.0))),
+        ),
+    )
+
+    decision = PrefetchDecision(
+        op_id=mm_node.op_id, weight_ids=("w0",), weight_bytes=65536, target_bytes=32768,
+        bytes_prefetched=0, hbm_read_bytes=65536, onchip_read_bytes=0, window_ms=1.0,
+        spare_bytes_per_ms=1e9, estimated_gain_ms=0.1, allowed=True, reason="", constraints=(),
+    )
+    hw = HardwareProfile(hbm_bytes_per_ms=1e9, prefetch_units=4)
+    lplan = LogicalPrefetchPlan(nodes=(norm_node, mm_node, tail_node), book=ExecutionPrograms())
+
+    added = add_prefetch_logical(lplan, decision, hw)
+    assert added is not None
+    lplan2, pf_id = added
+    assert pf_id == "prefetch_W_pf.proj"
+    assert [n.op_id for n in lplan2.nodes] == ["pf.norm", pf_id, "pf.proj", "release_W_pf.proj", "pf.tail"]
+    pf_node = lplan2.nodes[1]
+    rel_node = lplan2.nodes[3]
+    assert pf_node.semantic_kind == "prefetch" and pf_node.stream == "prefetch"
+    assert pf_node.logical_outputs[0].logical_bytes == 32768
+    assert pf_node.execution.lowering.resource_work.value.hbm_read_bytes == 32768.0
+    assert rel_node.semantic_kind == "release" and rel_node.control_deps == ("pf.proj", pf_id)
+    assert not hasattr(pf_node, "recipe")
+    assert pf_id in dict(lplan2.pool_holders)
+    assert pf_id in lplan2.book.recipes and "release_W_pf.proj" in lplan2.book.recipes
+
+    settled = settle_prefetch_rewrite_logical(lplan2, decision, pf_id, 16384)
+    assert settled is not None
+    lplan3 = apply_prefetch_rewrite_logical(lplan2, settled, pf_id)
+    by_id = {n.op_id: n for n in lplan3.nodes}
+    assert by_id["pf.proj"].execution.lowering.resource_work.value.mte1_bytes == 16384.0
+    assert by_id["pf.proj"].execution.lowering.resource_work.value.hbm_read_bytes == 65536.0 - 16384.0
+    assert pf_id in by_id["pf.proj"].data_deps
+    assert (1, pf_id, f"{pf_id}:out") in by_id["pf.proj"].input_producers
+    assert by_id[pf_id].logical_outputs[0].logical_bytes == 16384
+    assert by_id[pf_id].execution.lowering.resource_work.value.hbm_read_bytes == 16384.0
+
+    # Legacy CanonicalPlan bridge parity
+    legacy_ops = (
+        OpSpec(
+            op_id="pf.norm", family="rmsnorm", phase="decode", stage=0, layer=0, requests=(),
+            semantic_shape=(8, 128), local_shape=(8, 128), padded_shape=(8, 128), launch_shape=(8, 128),
+            dtype="bf16", precision_abi=EMPTY_SLOT,
+        ),
+        OpSpec(
+            op_id="pf.proj", family="matmul", phase="decode", stage=0, layer=0, requests=(),
+            semantic_shape=(8, 256), local_shape=(8, 256), padded_shape=(8, 256), launch_shape=(8, 256),
+            deps=("pf.norm",), hbm_bytes=65536.0, dtype="bf16", layout="fractal_nz", precision_abi=EMPTY_SLOT,
+        ),
+    )
+    cplan = CanonicalPlan(ops=legacy_ops, book=ExecutionPrograms())
+    c_added = add_prefetch(cplan, decision, hw)
+    assert c_added is not None
+    cplan2, c_pf_id = c_added
+    assert [op.op_id for op in cplan2.ops] == ["pf.norm", c_pf_id, "pf.proj", "release_W_pf.proj"]
+    c_settled = settle_prefetch_rewrite(cplan2, decision, c_pf_id, 16384)
+    assert isinstance(c_settled, PrefetchRewrite) and not hasattr(c_settled, "recipe")
+    cplan3 = apply_prefetch_rewrite(cplan2, c_settled, c_pf_id)
+    c_by_id = {op.op_id: op for op in cplan3.ops}
+    assert c_by_id["pf.proj"].hbm_bytes == 65536.0 - 16384.0
+    assert c_by_id["pf.proj"].execution.lowering.resource_work.value.mte1_bytes == 16384.0
+    assert c_by_id[c_pf_id].hbm_bytes == 16384.0
+    assert c_by_id[c_pf_id].layout == "nz"
+
+
+@pytest.mark.tier0
+def test_subgraph_rewrite_session_cross_window_affine_and_transform_boundary_lineage() -> None:
+    """Verify SubgraphRewriteSession matches full-graph rewrite + cross-window affine checks, and fold_fusion_execution_logical retains transform_boundary sources."""
+    from mindie_agent.sim.ir.affine_legalize import AffinePortRealization, AffinePortReference
+    from mindie_agent.sim.ir.bindings import BitAffineIndexMap
+    from mindie_agent.sim.ir.graph_rewriter import SubgraphRewriteSession
+    from mindie_agent.sim.ir.op_contracts import ControlEdgeRecord, PortBindingRecord
+    from mindie_agent.sim.ir.op_domain_contracts import FusionBoundaryDeclaration
+    from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpFusionContract
+    from mindie_agent.sim.prediction.fusion_regions import fold_fusion_execution_logical
+
+    dense_bf16 = BitAffineIndexMap((4, 16), 0, (256, 16), 16)
+    src = LogicalOpNode("src", "rmsnorm", 0, "decode", (), (TensorSpec("output", (4, 16), DTypeCode.BF16, 128),), (), (), "norm")
+    spacer = LogicalOpNode("spacer", "elementwise", 0, "decode", (), (TensorSpec("output", (4, 16), DTypeCode.BF16, 128),), ("src",), (), "vector")
+    dst = LogicalOpNode("dst", "fill", 0, "decode", (), (TensorSpec("buf", (4, 16), DTypeCode.BF16, 128),), (), (), "vector")
+    consumer = LogicalOpNode(
+        "copy_op", "tensor_copy", 0, "decode", (TensorSpec("output", (4, 16), DTypeCode.BF16, 128),),
+        (TensorSpec("output", (4, 16), DTypeCode.BF16, 128),), ("src",), ("dst",), "vector",
+        input_producers=((0, "src", "output"),),
+        ports=OpPortContract(
+            input_bindings=Slot.of((PortBindingRecord(NodeId("src"), PortName("output")),)),
+            control_edges=Slot.of((ControlEdgeRecord(NodeId("dst")),)),
+            affine_realizations=(AffinePortRealization(
+                port_name="output", source=Slot.of(dense_bf16), destination=Slot.of(dense_bf16),
+                required_dtype=DTypeCode.BF16, intent="copy_into",
+                write_target=Slot.of(AffinePortReference("dst", "buf", Slot.of(0))),
+            ),),
+        ),
+    )
+    graph = (src, spacer, dst, consumer)
+    dst2 = LogicalOpNode("dst2", "fill", 0, "decode", (), (TensorSpec("buf2", (4, 16), DTypeCode.BF16, 128),), (), (), "vector")
+    redir = {PortRef(NodeId("dst"), PortName("buf")): PortRef(NodeId("dst2"), PortName("buf2"))}
+    full_rewritten, _ = replace_subgraph_nodes(graph, (NodeId("dst"),), (dst2,), redir)
+    sess = SubgraphRewriteSession(graph)
+    sess.replace_subgraph((NodeId("dst"),), (dst2,), redir)
+    assert sess.result() == full_rewritten
+
+    dst_fp32 = LogicalOpNode("dst_fp32", "fill", 0, "decode", (), (TensorSpec("buf", (4, 16), DTypeCode.FP32, 256),), (), (), "vector")
+    with pytest.raises(ModelingError, match="affine_write_target_dtype_mismatch"):
+        SubgraphRewriteSession(graph).replace_subgraph((NodeId("dst"),), (dst_fp32,), {NodeId("dst"): NodeId("dst_fp32")}, preserve_dtype=False)
+
+    # fold_fusion_execution_logical must retain transform_boundary.replaced_occurrences (e.g. expert_act)
+    gate = LogicalOpNode("s0.l0.expert_up", "grouped_gemm", 0, "decode", (), (TensorSpec("output", (4, 32), DTypeCode.BF16, 256),), (), (), "matrix")
+    tail = LogicalOpNode(
+        "s0.l0.expert_down.quantize", "quantize", 0, "decode", (), (TensorSpec("payload", (4, 16), DTypeCode.INT8, 64),), ("s0.l0.expert_up",), (), "quantize",
+        execution=OpExecutionContract(fusion=OpFusionContract(transform_boundary=Slot.of(
+            FusionBoundaryDeclaration(implementation=Slot.of("activation_quant"), replaced_occurrences=("s0.l0.expert_act", "s0.l0.expert_down.quantize")),
+        ))),
+    )
+    folded = fold_fusion_execution_logical(gate, (gate, tail), implementation="grouped_swiglu_quant")
+    assert folded.fusion.fusion_boundary.value.replaced_occurrences == ("s0.l0.expert_up", "s0.l0.expert_act", "s0.l0.expert_down.quantize")
+    assert folded.fusion.fusion_semantic_ids == ("s0.l0.expert_up", "s0.l0.expert_act", "s0.l0.expert_down.quantize")
+
+
+def _build_all_primitives_graph(*, recipe_tag: str = "") -> LogicalGraphBuilder:
+    from mindie_agent.sim.ir.leaf_specs import (
+        GdnParams,
+        MoeRoutingKernelSpec,
+        RecurrentKernelSpec,
+        SparseIndexerKernelSpec,
+    )
+    from mindie_agent.sim.ir.op_contracts import (
+        CacheRepresentation,
+        FusedExpertTransportGeometry,
+        SequenceLengthPair,
+    )
+    from mindie_agent.sim.ir.op_domain_contracts import (
+        MatrixEpilogueContract,
+        MoeTransportGeometry,
+    )
+    from mindie_agent.sim.ir.op_semantics import (
+        AttentionSemantics,
+        QuantPlaneSpec,
+        ReductionOrderKind,
+        ReductionTreeSpec,
+        RoundingMode,
+        SaturationMode,
+    )
+
+    g = LogicalGraphBuilder(prefix="nat", layer_idx=3, role="decode", stage=2, requests=("req_a", "req_b"))
+    x = g.input("x", (8, 128), DTypeCode.BF16, producer=NodeId("entry"))
+    res = g.input("res", (8, 128), DTypeCode.BF16, producer=NodeId("entry_res"))
+    cap = PhysicalCaptureDeclaration(epoch=7)
+
+    norm_res = g.norm(x, kind="add_rmsnorm", residual=res, eps=Slot.of(1e-5), gamma_offset=1.0, name="norm", recipe=recipe_tag)
+    q_pair = g.dynamic_mx_quant(norm_res.normed, name="q_mx", recipe=recipe_tag)
+    mm = g.matmul(
+        q_pair.payload, weight_shape=(64, 128), transpose_b=True,
+        weight_dtype=Slot.of(DTypeCode.FP8_E4M3), output_dtype=Slot.of(DTypeCode.BF16),
+        semantic_n=Slot.of(48), name="mm", recipe=recipe_tag, stream="cube0", capture=Slot.of(cap),
+    )
+    epilogue = MatrixEpilogueContract(row_scale_bytes=32.0, column_scale_bytes=256.0, operations_per_output=2.0)
+    g.grouped_matmul(
+        q_pair.payload, weight_shape=(2, 128, 64), group_rows=(4, 4), transpose_b=False,
+        capacity_rows=Slot.of(16), weight_dtype=Slot.of(DTypeCode.FP8_E4M3),
+        output_dtype=Slot.of(DTypeCode.BF16), epilogue=Slot.of(epilogue), name="gmm", recipe=recipe_tag,
+    )
+    g.split_matrix(norm_res.normed, weight_shape=(64, 128), axis="col", cut=32, name="split_col", recipe=recipe_tag)
+    a2av = g.collective(
+        norm_res.normed, kind="alltoallv", axis="ep", group_size=4, dim=0,
+        received_extent=Slot.of(12), padded_extent=Slot.of(16),
+        sharding_spec=Slot.of(SsaShardingFactor(axis=1, factor=2)), name="a2av", recipe=recipe_tag,
+    )
+    q_t = g.input("q", (4, 16, 192), DTypeCode.BF16, producer=NodeId("nat.q_src"))
+    k_t = g.input("k", (64, 1, 192), DTypeCode.BF16, producer=NodeId("nat.k_src"))
+    v_t = g.input("v", (64, 1, 128), DTypeCode.BF16, producer=NodeId("nat.v_src"))
+    plane = QuantPlaneSpec("unquantized", DTypeCode.BF16)
+    attn_sem = AttentionSemantics(
+        "mla_absorbed_decode", 16, 1, 128, 64, 128, Slot.of(64), 0.125,
+        ReductionTreeSpec((-1,), ReductionOrderKind.PAIRWISE_TREE, 1, DTypeCode.FP32, RoundingMode.RNE, SaturationMode.IEEE_OVERFLOW),
+        "causal", EMPTY_SLOT, False, "paged_slot_index", plane, plane, 0, EMPTY_SLOT,
+    )
+    g.attention(
+        q_t, k_t, v_t, kind="mla", return_lse=True, kv_layout="PA_NZ", semantics=Slot.of(attn_sem),
+        global_kv_rows=Slot.of(128), physical_query_rows=Slot.of(8), physical_heads=Slot.of(32),
+        physical_kv_rows=Slot.of(96), name="mla", recipe=recipe_tag,
+    )
+    idx_spec = SparseIndexerKernelSpec(
+        variant="minimax_indexer", batch_size=1, query_tokens=4, scanned_rows=33,
+        index_heads=8, index_dim=64, block_size=1, topk_items=16, fused_topk=False,
+        query_dtype=DTypeCode.BF16, cache_dtype=DTypeCode.BF16, output_dtype=DTypeCode.FP32,
+    )
+    g.sparse_indexer(
+        g.input("iq", (4, 8, 64), DTypeCode.BF16), g.input("ik", (33, 1, 64), DTypeCode.BF16),
+        kind="indexer", spec=idx_spec,
+        output_layout=Slot.of(replace(TensorLayout.contiguous((8, 4, 33)), storage_shape=(8, 4, 48))),
+        msa_head_major=True, name="idx", recipe=recipe_tag,
+    )
+    meta_out = TensorGeometry(PortName("metadata"), Slot.of(DTypeCode.INT32), Slot.of((512,)), storage_bytes=Slot.of(2048))
+    meta_call = NativeCallDeclaration(
+        abi_id=Slot.of(cann_symbols.SparseFlashMlaMetadata), implementation=Slot.of("sparse_mla_meta"),
+        batch=Slot.of(2), query_rows=Slot.of(4),
+        inputs=(TensorGeometry(PortName("cu_seqlens_q"), Slot.of(DTypeCode.INT32), Slot.of((3,))),),
+        outputs=(meta_out,),
+    )
+    g.attention_metadata(
+        (), metadata_call=meta_call, heads=16, head_dim=512, sel_topk=2048,
+        sequences=(SequenceLengthPair(2, 64),), batch_query_grid=True, name="meta", recipe=recipe_tag,
+    )
+    g.cache_store(
+        norm_res.normed, kind="cache_store",
+        cache_format=Slot.of(CacheRepresentation("mla_latent", DTypeCode.FP8_E4M3)),
+        kv_layout="PA_NZ", row_bytes=Slot.of(256), name="kv_store", recipe=recipe_tag,
+    )
+    mega_geom = FusedExpertTransportGeometry(
+        base=MoeTransportGeometry(kind=Slot.of("fused_dispatch_ffn_combine"), logical_rows=Slot.of(8), width=Slot.of(128), top_k=Slot.of(2), world_size=Slot.of(4)),
+        intermediate=64, shared_intermediate=64, routed_rows=16.0, dispatch_link_bytes=1024.0, combine_link_bytes=512.0,
+    )
+    g.moe_transport(
+        norm_res.normed, kind="megamoe", axis="ep", world_size=4, stage="fused_dispatch_ffn_combine",
+        megamoe_geometry=Slot.of(mega_geom), name="mega", recipe=recipe_tag,
+    )
+    counts = g.input("counts", (16,), DTypeCode.INT64, producer=NodeId("nat.pack"))
+    g.moe_routing(counts, kind="prefix_sum", name="prefix", recipe=recipe_tag)
+    g.moe_routing(
+        norm_res.normed, kind="routing",
+        routing_spec=Slot.of(MoeRoutingKernelSpec(variant="moe_gating_topk", tokens=8, hidden_size=128, num_experts=8, top_k=2)),
+        name="router", recipe=recipe_tag,
+    )
+    scan_spec = RecurrentKernelSpec(variant="gdn_prefill_chunk64", lengths=(8,), gdn=Slot.of(GdnParams(4, 4, 16, 128, 128, chunk_size=64)))
+    g.recurrent(
+        g.input("qkv", (8, 16, 128), DTypeCode.BF16), kind="recurrent_scan",
+        recurrent_spec=Slot.of(scan_spec),
+        output_layout=Slot.of(replace(TensorLayout.contiguous((8, 16, 128)), storage_shape=(16, 16, 128))),
+        name="rec_scan", recipe=recipe_tag,
+    )
+    g.native_vector(
+        {PortName("x"): norm_res.normed}, family=OpFamilyId("vector"), output_dtype=Slot.of(DTypeCode.FP32),
+        reduce_axes=(0,), sharding_spec=Slot.of(SsaShardingFactor(axis=0, factor=4)), name="nv_amax", recipe=recipe_tag,
+    )
+    sliced = g.narrow(mm, axis=1, start=0, length=24)
+    g.materialize_view(sliced, name="view_mat", recipe=recipe_tag)
+    vec = g.vector_ssa(
+        (VectorTermBinding("y", "unary", "sigmoid", ("x",), (8, 24), DTypeCode.BF16),),
+        {PortName("x"): sliced}, compute_dtype=Slot.of(DTypeCode.FP32),
+        native_call=Slot.of(NativeCallDeclaration(abi_id=Slot.of(cann_symbols.SwiGlu), native_kinds=("SwiGlu",))),
+        sharding_spec=Slot.of(SsaShardingFactor(axis=1, factor=2)),
+        name="vec_silu", recipe=recipe_tag, stream="vec0", capture=Slot.of(cap),
+    )
+    g.add_control_dep(vec, a2av)
+    g.mark_component_exit(vec, published_port=PortName("logits"))
+    return g
+
+
+@pytest.mark.tier0
+def test_emit_logical_nodes_all_primitives_recipe_independence_and_bridge() -> None:
+    """Native emit_logical_nodes populates all 13 typed Wave II-B1 fields with zero OpSpec/recipe dependence."""
+    g_clean = _build_all_primitives_graph(recipe_tag="")
+    g_tagged = _build_all_primitives_graph(recipe_tag="legacy_recipe_should_be_ignored")
+    nodes = g_clean.emit_logical_nodes()
+    nodes_via_fn = emit_logical_nodes(g_clean)
+    nodes_tagged = g_tagged.emit_logical_nodes()
+
+    # Exact parity between method and module-level helper, plus 100% recipe-independence
+    assert nodes == nodes_via_fn
+    assert tuple(canonical_sha256(n) for n in nodes) == tuple(canonical_sha256(n) for n in nodes_tagged)
+    assert all(isinstance(n, LogicalOpNode) for n in nodes)
+
+    # Pure SSA invariants: zero deprecated ports.input_shape/output_shape; builder defaults preserved
+    for node in nodes:
+        assert not node.ports.input_shape.present
+        assert not node.ports.output_shape.present
+        assert node.stage == 2
+        assert node.requests == ("req_a", "req_b")
+        assert node.role == "decode"
+        assert node.layer_idx == 3
+
+    by_id = {n.op_id: n for n in nodes}
+    # Matmul: ports.output_layout carries semantic_n vs storage_shape; quant/execution/capture/stream populated
+    mm_n = by_id["nat.mm"]
+    assert mm_n.stream == "cube0"
+    assert mm_n.capture == Slot.of(PhysicalCaptureDeclaration(epoch=7))
+    assert mm_n.quant.weight_dtype == Slot.of(DTypeCode.FP8_E4M3)
+    assert mm_n.quant.output_dtype == Slot.of(DTypeCode.BF16)
+    assert mm_n.execution.lowering.program_kind == Slot.of("matmul")
+    assert mm_n.ports.output_layout.present
+    assert mm_n.ports.output_layout.value.storage_shape == Slot.of((8, 64))
+
+    # Grouped matmul: weight geometry, capacity_rows, packed_weight_bytes, matrix_epilogue
+    gmm_n = by_id["nat.gmm"]
+    assert gmm_n.execution.matrix.value.variant == Slot.of("grouped_gemm")
+    assert gmm_n.execution.matrix.value.matrix_capacity_rows == Slot.of(16)
+    assert gmm_n.quant.packed_weight_bytes == Slot.of(2 * 128 * 64)
+    assert any(g.port == PortName("weight") for g in gmm_n.ports.tensor_inputs)
+
+    # DynamicQuant: primary_output=payload, empty tensor_outputs, scale contract
+    dq_n = by_id["nat.q_mx"]
+    assert dq_n.ports.primary_output == Slot.of(PortName("payload"))
+    assert dq_n.ports.tensor_outputs == ()
+    assert dq_n.quant.activation_scale_shape == Slot.of((8, 2, 2))
+    assert dq_n.execution.lowering.native_kind == Slot.of(SymbolName("DynamicMxQuant"))
+
+    # Collective + NativeVector + VectorSsa: sharding.assembled_shape carries unsharded extent
+    a2av_n = by_id["nat.a2av"]
+    assert a2av_n.sharding.collective == Slot.of("alltoallv")
+    assert a2av_n.sharding.assembled_shape == Slot.of((12, 256))
+    assert a2av_n.ports.output_layout.value.storage_shape == Slot.of((16, 128))
+    assert by_id["nat.nv_amax"].sharding.assembled_shape == Slot.of((512,))
+
+    # Attention: physical_kv_rows written to k input storage_shape + kv_layout on execution.attention
+    mla_n = by_id["nat.mla"]
+    assert mla_n.execution.attention.kv_layout == Slot.of("PA_NZ")
+    assert mla_n.execution.attention.context_rows == Slot.of(128)
+    k_geom = next(g for g in mla_n.ports.tensor_inputs if g.port == PortName("k"))
+    assert k_geom.layout.value.storage_shape == Slot.of((96, 1, 192))
+
+    # SparseIndexer, AttentionMetadata, CacheStore, MoeTransport, View
+    assert by_id["nat.idx"].execution.kernels.value.sparse_indexer.present
+    meta_n = by_id["nat.meta"]
+    assert meta_n.source_boundary == "kernel"
+    assert meta_n.execution.lowering.invocation_class == Slot.of("aicpu")
+    assert by_id["nat.kv_store"].execution.memory.cache_row_bytes == Slot.of(256.0)
+    mega_n = by_id["nat.mega"]
+    assert mega_n.source_boundary == "kernel"
+    assert mega_n.sharding.comm_group_size == Slot.of(4)
+    assert by_id["nat.view_mat"].ports.materialized == Slot.of(False)
+
+    # Post-emit control_dep and mark_component_exit reflected directly in ports & node fields
+    vec_n = by_id["nat.vec_silu"]
+    assert vec_n.stream == "vec0"
+    assert vec_n.control_deps == ("nat.a2av",)
+    assert vec_n.ports.control_edges == Slot.of((ControlEdgeRecord(NodeId("nat.a2av")),))
+    assert vec_n.is_component_exit is True
+    assert vec_n.ports.component_exit == Slot.of(True)
+    assert vec_n.published_call_output_port == Slot.of("logits")
+    assert vec_n.ports.published_call_output == Slot.of(PortName("logits"))
+    assert len(vec_n.ports.affine_realizations) == 1
+
+    # Emit-time overrides: phase normalization, stage, requests, layer_idx, default stream (preserves per-op stream)
+    overridden = g_clean.emit_logical_nodes(
+        stage=5, requests=("r_ov",), phase="draft_prefill", layer_idx=9, stream="default_s",
+    )
+    ov_by_id = {n.op_id: n for n in overridden}
+    assert ov_by_id["nat.norm"].role == "draft"
+    assert ov_by_id["nat.norm"].stage == 5
+    assert ov_by_id["nat.norm"].requests == ("r_ov",)
+    assert ov_by_id["nat.norm"].layer_idx == 9
+    assert ov_by_id["nat.norm"].stream == "default_s"
+    assert ov_by_id["nat.mm"].stream == "cube0"
+    assert g_clean.emit_logical_nodes(phase="denoise_step")[0].role == "denoise"
+
+    # Single-point # TEMP_B3_TO_B3B_BRIDGE logical_nodes_to_ops_bridge parity without _EmittedRecord
+    ops = logical_nodes_to_ops_bridge(nodes, phase="draft_prefill", recipes={"nat.mm": "mm_rec"})
+    ops_by_id = {op.op_id: op for op in ops}
+    assert ops_by_id["nat.mm"].phase == "draft_prefill"
+    assert ops_by_id["nat.mm"].recipe == "mm_rec"
+    assert ops_by_id["nat.mm"].semantic_shape == (8, 48, 128)
+    assert ops_by_id["nat.mm"].local_shape == (8, 64, 128)
+    assert ops_by_id["nat.gmm"].padded_shape == (16, 64, 128)
+    assert ops_by_id["nat.a2av"].semantic_shape == (12, 256)
+    assert ops_by_id["nat.a2av"].padded_shape == (16, 128)
+    assert ops_by_id["nat.a2av"].mte2_bytes == 0.0 and ops_by_id["nat.a2av"].link_bytes > 0.0
+    assert ops_by_id["nat.mla"].layout == "PA_NZ"
+    assert ops_by_id["nat.kv_store"].mte3_bytes == 8 * 256.0
+    assert ops_by_id["nat.meta"].local_shape == (2, 4) and ops_by_id["nat.meta"].mte3_bytes == 2048.0
+    assert not ops_by_id["nat.meta"].ports.output_shape.present
+    assert not ops_by_id["nat.idx"].ports.output_shape.present
+    assert ops_by_id["nat.prefix"].launch_shape == (1,)
+    assert ops_by_id["nat.nv_amax"].semantic_shape == (512,)
+    assert ops_by_id["nat.view_mat"].mte2_bytes == 0.0 and ops_by_id["nat.view_mat"].mte3_bytes == 0.0
+
+
+@pytest.mark.tier0
+def test_emit_logical_nodes_direct_to_stage3_compile_logical_program() -> None:
+    """Zero-mock end-to-end: LogicalGraphBuilder.emit_logical_nodes -> admit -> compile_logical_program -> evaluate."""
+    from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+    from mindie_agent.sim.compose import compose_case
+    from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+    from mindie_agent.sim.ir.conservation import VerifiedLogicalProgram
+    from mindie_agent.sim.prediction.structure import parse_case
+    from mindie_agent.sim.schema.step import StepRequest
+
+    probe = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+    case = parse_case(compose_case("qwen3-32b", "a3", admission_mode=probe, tp=1, layers=1))
+    spine = CanonicalOriginSpine(case)
+    request = StepRequest(admission_mode=probe, phase="decode", tokens=1, context=16, sequences=1, scope="subgraph")
+    environment = spine.resolve_environment(request)
+    hidden = case.model.hidden_size
+
+    builder = LogicalGraphBuilder(prefix="s0.l0", layer_idx=0, role="decode", stage=0, requests=("req0",))
+    x1 = builder.input("x1", (1, hidden), DTypeCode.BF16)
+    x2 = builder.input("x2", (1, hidden), DTypeCode.BF16)
+    added = builder.vector_ssa(
+        (VectorTermBinding("sum", "binary", "add", ("x1", "x2"), (1, hidden), DTypeCode.BF16),),
+        ((PortName("x1"), x1), (PortName("x2"), x2)),
+        family=OpFamilyId("add"), name="native_add",
+    )
+    normed = builder.norm(added, kind="rmsnorm", eps=Slot.of(1e-6), name="native_norm").normed
+    proj = builder.matmul(normed, weight_shape=(hidden, hidden), transpose_b=True, name="native_proj")
+    builder.mark_component_exit(proj, published_port=PortName("output"))
+
+    nodes = builder.emit_logical_nodes()
+    assert tuple(n.op_id for n in nodes) == ("s0.l0.native_add", "s0.l0.native_norm", "s0.l0.native_proj")
+    assert all(not n.ports.input_shape.present and not n.ports.output_shape.present for n in nodes)
+
+    exit_obligation = PublishedExitObligation(
+        NodeId("replica0.native_proj.exit"), PortName("output"), DTypeCode.BF16, (1, hidden),
+    )
+    ledger = replace(
+        derive_source_obligation_ledger(case.model.name, StepBoundary("decode", 1, 16, 1, "subgraph"), ()),
+        published_exits=(exit_obligation,),
+    )
+    program = spine.admit_logical_nodes(
+        request, ((0, nodes),), environment=environment, ledger=Slot.of(ledger),
+        published_outputs=(((0, "s0.l0.native_proj"), "output", "replica0.native_proj.exit", "output", (1, hidden)),),
+    )
+    assert isinstance(program, VerifiedLogicalProgram)
+    plan = spine.compile_logical_program(program, environment=environment, request=request)
+    assert plan.logical_graph_sha256 == program.graph.logical_graph_sha256
+    plan.validate_executable_abis()
+    assert plan.verify_work_conservation().value.is_clean
+    evaluated = spine.evaluate(plan)
+    assert evaluated.summary.step_span_ns > 0

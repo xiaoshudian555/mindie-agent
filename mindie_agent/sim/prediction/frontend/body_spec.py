@@ -22,29 +22,51 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 from mindie_agent.sim.catalog import implementation_evidence as evidence
-from mindie_agent.sim.catalog.ops import gemm_op, vector_op
-from mindie_agent.sim.ir.bindings import DTypeCode
-from mindie_agent.sim.ir.domain_types import NodeId, PortName
+from mindie_agent.sim.catalog.ops import (
+    compute_dtype_for,
+    gemm_op,
+    matrix_output_format,
+    packed_weight_bytes,
+    packed_weight_format,
+    precision_abi_for_gemm,
+    vector_op,
+)
+from mindie_agent.sim.ir import op_enums
+from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code
+from mindie_agent.sim.ir.domain_types import (
+    DTypeFlops,
+    NodeId,
+    OpFamilyId,
+    PortName,
+    ResourceKey,
+    SymbolName,
+)
 from mindie_agent.sim.ir.leaf_specs import (
     HyperConnKernelSpec,
     MhcParams,
     hyper_connection_gate_mix_work,
     rms_work,
 )
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract, PortBindingRecord
 from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry, TensorLayoutDeclaration
 from mindie_agent.sim.ir.op_execution_contracts import (
     OpExecutionContract,
+    OpLoweringContract,
     OpPointwiseContract,
     OpTokenWorkContract,
 )
-from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
+from mindie_agent.sim.ir.op_extended_contracts import (
+    KernelExecutionDeclarations,
+    MatrixExecutionDeclaration,
+)
 from mindie_agent.sim.ir.op_semantics import ActivationScalarSpec, NormPointwiseSemantics
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 from mindie_agent.sim.prediction.frontend.native_norm_builders import (
     declare_gemma_rmsnorm,
     uses_gemma_swigluoai_norm,
 )
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder, SsaBridgePhase
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.prediction.structure_groups import declare_group, source_reference
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
@@ -120,7 +142,12 @@ def norm(
     requests: tuple[str, ...], tokens: int, width: int, model: ModelSpec, mode: str,
 ) -> OpSpec:
     normalization = declared_field(model.catalog_facts, "normalization").value_or({})
-    offset = normalization.get("norm_weight_offset", 0) if isinstance(normalization, dict) else 0
+    draft_standard_norm = bool(model.layer_plans) and all(
+        p.scope == "draft" and p.noncausal_attention and not p.norm_unit_offset for p in model.layer_plans
+    )
+    offset = 0 if draft_standard_norm else (
+        normalization.get("norm_weight_offset", 0) if isinstance(normalization, dict) else 0
+    )
     if not isinstance(offset, (int, float)):
         raise ModelingError("invalid_norm_weight_offset")
     act_bytes = dtype_bytes(model.activation_dtype)
@@ -146,8 +173,13 @@ def norm(
         )),
         quant_contract=OpQuantContract(norm_weight_dtype=Slot.of(DTypeCode(gamma_format))),
     )
-    if (layer == 0 and name.endswith(".norm1") and model.layer_plans
-            and uses_gemma_swigluoai_norm(model, model.layer_plans[0])):
+    standalone_gemma = (
+        not draft_standard_norm and isinstance(normalization, dict) and normalization.get("standalone_gemma_rmsnorm") is True
+    )
+    if standalone_gemma or (
+        layer == 0 and name.endswith(".norm1") and model.layer_plans
+        and uses_gemma_swigluoai_norm(model, model.layer_plans[0])
+    ):
         op = declare_gemma_rmsnorm(op, rows=tokens, width=width, gamma_dtype=gamma_format)
     return op.with_semantics(NormPointwiseSemantics(
         op_kind="rmsnorm", eps=Slot.of(model.norm_eps), gamma_offset=float(offset),
@@ -175,8 +207,10 @@ class Residual:
             layer=c["plan"].index, requests=c["requests"], elements=c["tokens"] * c["model"].hidden_size,
             ops_per_element=1, dtype=c["model"].activation_dtype,
             family="elementwise", phase=c["mode"], recipe="residual_add",
+            shape=Slot.of((c["tokens"], c["model"].hidden_size)),
             read_bytes_override=Slot.of(c["tokens"] * c["model"].hidden_size * 2 * act_bytes),
             write_bytes_override=Slot.of(c["tokens"] * c["model"].hidden_size * act_bytes),
+            execution=OpExecutionContract(lowering=OpLoweringContract(native_kind=Slot.of(SymbolName("Add")))),
         )
         return [op], op.op_id
 
@@ -194,7 +228,8 @@ class HyperConnection:
             elements=tokens * hc * h, ops_per_element=1, dtype="fp32",
             family="cast", recipe="hc_values_fp32", shape=Slot.of((tokens, hc * h)),
             read_bytes_override=Slot.of(tokens * hc * h * act_bytes),
-            write_bytes_override=Slot.of(tokens * hc * h * _FP32_BYTES), **common,
+            write_bytes_override=Slot.of(tokens * hc * h * _FP32_BYTES),
+            execution=OpExecutionContract(pointwise=OpPointwiseContract(hc_role=Slot.of("values_fp32"))), **common,
         )
         project = gemm_op(
             op_id=c["prefix"] + ".hc_project", deps=(values.op_id,), m=tokens, n=mixed, k=hc * h,
@@ -207,14 +242,16 @@ class HyperConnection:
             vector_ops_override=Slot.of(tokens * (2 * hc * h + _HC_INVERSE_RMS_FINALIZE_OPS)),
             family="mhc", recipe="hc_inverse_rms", shape=Slot.of((tokens,)),
             read_bytes_override=Slot.of(tokens * hc * h * _FP32_BYTES),
-            write_bytes_override=Slot.of(tokens * _FP32_BYTES), **common,
+            write_bytes_override=Slot.of(tokens * _FP32_BYTES),
+            execution=OpExecutionContract(pointwise=OpPointwiseContract(hc_role=Slot.of("inverse_rms"))), **common,
         )
         affine = vector_op(
             op_id=c["prefix"] + ".hc_affine", deps=(project.op_id, inverse_rms.op_id),
             elements=tokens * mixed, ops_per_element=_HC_AFFINE_OPS_PER_ELEMENT, dtype="fp32", family="mhc",
             recipe="hc_normalize_scale_bias_gate", shape=Slot.of((tokens, mixed)),
             read_bytes_override=Slot.of((tokens * (mixed + 1) + mixed + _HC_AFFINE_SCALAR_PARAMETERS) * _FP32_BYTES),
-            write_bytes_override=Slot.of(tokens * mixed * _FP32_BYTES), **common,
+            write_bytes_override=Slot.of(tokens * mixed * _FP32_BYTES),
+            execution=OpExecutionContract(pointwise=OpPointwiseContract(hc_role=Slot.of("affine"))), **common,
         )
         mhc = MhcParams(hc, mixed, plan.hc_sinkhorn_iters)
         sinkhorn = vector_op(
@@ -222,11 +259,14 @@ class HyperConnection:
             ops_per_element=0, dtype="fp32", family="mhc",
             recipe="hc_sinkhorn", returns=("post", "comb"),
             vector_ops_override=Slot.of(sum(mhc.split_sinkhorn_work(tokens))),
-            execution=OpExecutionContract(kernels=Slot.of(KernelExecutionDeclarations(
-                hyper_connection=Slot.of(HyperConnKernelSpec(
-                    variant="mhc_sinkhorn", tokens=tokens, hidden_size=h, dtype=DTypeCode.FP32, mhc=Slot.of(mhc),
+            execution=OpExecutionContract(
+                pointwise=OpPointwiseContract(hc_role=Slot.of("sinkhorn")),
+                kernels=Slot.of(KernelExecutionDeclarations(
+                    hyper_connection=Slot.of(HyperConnKernelSpec(
+                        variant="mhc_sinkhorn", tokens=tokens, hidden_size=h, dtype=DTypeCode.FP32, mhc=Slot.of(mhc),
+                    )),
                 )),
-            ))),
+            ),
             read_bytes_override=Slot.of(tokens * mixed * _FP32_BYTES),
             write_bytes_override=Slot.of(tokens * mixed * _FP32_BYTES), **common,
         )
@@ -241,7 +281,7 @@ class HyperConnection:
             recipe="hc_pre_mix", read_bytes_override=Slot.of(tokens * hc * (h * act_bytes + _FP32_BYTES)),
             write_bytes_override=Slot.of(tokens * h * act_bytes), shape=Slot.of((tokens, h)), **common,
             execution=OpExecutionContract(pointwise=OpPointwiseContract(
-                hidden_size=Slot.of(h), hc_mult=Slot.of(hc),
+                hidden_size=Slot.of(h), hc_mult=Slot.of(hc), hc_role=Slot.of("pre_mix"),
             )),
         )
         ops = [values, project, inverse_rms, affine, sinkhorn, mix]
@@ -276,7 +316,7 @@ class HyperConnection:
             read_bytes_override=Slot.of(tokens * (h * act_bytes + hc * h * act_bytes + hc * _FP32_BYTES + hc * hc * _FP32_BYTES)),
             write_bytes_override=Slot.of(tokens * hc * h * act_bytes),
             execution=OpExecutionContract(
-                pointwise=OpPointwiseContract(hidden_size=Slot.of(h), hc_mult=Slot.of(hc)),
+                pointwise=OpPointwiseContract(hidden_size=Slot.of(h), hc_mult=Slot.of(hc), hc_role=Slot.of("post_mix")),
                 token_work=OpTokenWorkContract(tokens=Slot.of(tokens)),
             ),
         )
@@ -296,6 +336,68 @@ class HyperConnection:
             coverage={"kind": "complete_subgraph", "limitations": []},
         )
         return ops, op.op_id
+
+
+def _ssa_phase_pair(phase: str) -> tuple[LogicalRole, SsaBridgePhase]:
+    if phase == "draft_prefill":
+        return "draft", "draft_prefill"
+    if phase == "denoise_step":
+        return "denoise", "denoise_step"
+    match phase:
+        case "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify":
+            return phase, phase
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
+
+
+def _hc_down_inject_ssa(
+    *, prefix: str, ready_id: str, stage: int, layer: int, requests: tuple[str, ...],
+    phase: str, tokens: int, down_width: int, padded_down: int, hc_dim: int, model: ModelSpec,
+) -> OpSpec:
+    cat = "linear_param_bf16"
+    q_spec = _gemm_quant(model).for_category(cat)
+    compute_dt, act_dt = compute_dtype_for(q_spec, cat)
+    out_dt = matrix_output_format(q_spec, cat, activation_dtype=act_dt, prequant=q_spec.native_format or "")
+    weight_fmt = packed_weight_format(q_spec, cat)
+    abi = precision_abi_for_gemm(
+        q_spec, cat, activation_dtype=act_dt, output_dtype=out_dt,
+        compute_dtype=compute_dt, prequant_dtype=q_spec.native_format or "",
+    )
+    role, bridge_phase = _ssa_phase_pair(phase)
+    builder = LogicalGraphBuilder(prefix=prefix, layer_idx=layer, role=role, stage=stage, requests=requests)
+    hc_in = builder.input("x", (tokens, hc_dim), parse_dtype_code(act_dt), producer=NodeId(ready_id))
+    builder.matmul(
+        hc_in, weight_shape=(padded_down, hc_dim), transpose_b=True,
+        output_dtype=Slot.of(parse_dtype_code(out_dt)), weight_dtype=Slot.of(parse_dtype_code(weight_fmt)),
+        compute_dtype=Slot.of(parse_dtype_code(compute_dt)), semantic_n=Slot.of(down_width),
+        tile_alignment=_HC_PROJECTION_ALIGNMENT, name="hc_down_inject", recipe="hc_lowrank_down_inject",
+    )
+    (bridged,) = builder.emit_op_spec_bridge(phase=bridge_phase)
+    weight_bytes = float(packed_weight_bytes(q_spec, padded_down, hc_dim, cat)) if tokens else 0.0
+    in_bytes = float(tokens * hc_dim) * dtype_bytes(act_dt)
+    unit_total = float(q_spec.matrix_bytes(padded_down, hc_dim, cat))
+    mat_decl = bridged.execution.matrix.value_or(MatrixExecutionDeclaration())
+    payload_slot = (
+        Slot.of(weight_bytes * q_spec.matrix_payload_bytes(padded_down, hc_dim, cat) / unit_total)
+        if unit_total > 0 else EMPTY_SLOT
+    )
+    return replace(
+        bridged, mte2_bytes=in_bytes + weight_bytes, hbm_bytes=in_bytes + weight_bytes + bridged.mte3_bytes,
+        precision_abi=Slot.of(abi),
+        matrix_flops_typed=(DTypeFlops(parse_dtype_code(compute_dt), bridged.flops),) if bridged.flops else (),
+        quant=replace(
+            bridged.quant, linear_method=Slot.of(abi.linear_method), precision_abi_signature=Slot.of(abi.abi_signature),
+            activation_format=Slot.of(parse_dtype_code(act_dt)), compute_format=Slot.of(op_enums.parse_numeric_format(compute_dt)),
+            compute_format_origin=Slot.of("catalog_default"), packed_weight_bytes=Slot.of(int(weight_bytes)),
+            weight_payload_bytes=payload_slot,
+        ),
+        execution=replace(
+            bridged.execution,
+            pointwise=replace(bridged.execution.pointwise, hc_role=Slot.of("lowrank_down_inject")),
+            lowering=replace(bridged.execution.lowering, semantic_family=Slot.of(OpFamilyId("gemm")), matrix_groups=Slot.of(1)),
+            matrix=Slot.of(replace(mat_decl, quant_category=Slot.of(ResourceKey(cat)))),
+        ),
+    )
 
 
 class LowRankHyperConnection:
@@ -331,26 +433,24 @@ class LowRankHyperConnection:
                     norm_weight_offset=Slot.of(1.0),
                 ),
             ), **common)
-        hc_down_inject = gemm_op(
-            op_id=c["prefix"] + ".hc_down_inject", deps=(hc_norm.op_id,),
-            m=tokens, n=padded_down, k=hc_dim, quant=_gemm_quant(model), category="linear_param_bf16",
-            semantic_shape=Slot.of((tokens, down_width, hc_dim)),
-            recipe="hc_lowrank_down_inject", family="gemm", **common)
-        down_flops = 2 * tokens * down_width * hc_dim
-        hc_down_inject = replace(hc_down_inject, flops=down_flops, matrix_flops_typed=tuple(
-            replace(term, flops=down_flops) for term in hc_down_inject.matrix_flops_typed
-        ))
+        hc_down_inject = _hc_down_inject_ssa(
+            prefix=c["prefix"], ready_id=hc_norm.op_id, stage=c["stage"], layer=plan.index,
+            requests=c["requests"], phase=c["mode"], tokens=tokens, down_width=down_width,
+            padded_down=padded_down, hc_dim=hc_dim, model=model,
+        )
         hc_silu = vector_op(
             op_id=c["prefix"] + ".hc_silu", deps=(hc_down_inject.op_id,),
             elements=tokens * lr, ops_per_element=_HC_SILU_OPS_PER_ELEMENT,
             dtype=model.activation_dtype, family="activation",
             recipe="hc_silu", shape=Slot.of((tokens, lr)),
             read_bytes_override=Slot.of(tokens * lr * act_bytes),
-            write_bytes_override=Slot.of(tokens * lr * act_bytes), **common)
+            write_bytes_override=Slot.of(tokens * lr * act_bytes),
+            execution=OpExecutionContract(pointwise=OpPointwiseContract(hc_role=Slot.of("lowrank_silu"))), **common)
         hc_up = gemm_op(
             op_id=c["prefix"] + ".hc_up", deps=(hc_silu.op_id,),
             m=tokens, n=hc_dim, k=lr, quant=_gemm_quant(model), category="linear_param_bf16",
-            recipe="hc_lowrank_up", family="gemm", **common)
+            recipe="hc_lowrank_up", family="gemm",
+            execution=OpExecutionContract(pointwise=OpPointwiseContract(hc_role=Slot.of("lowrank_up"))), **common)
         hc_gate_mix = vector_op(
             op_id=c["prefix"] + ".hc_gate_mix", deps=(hc_norm.op_id, hc_up.op_id),
             elements=tokens * h, ops_per_element=0,
@@ -358,7 +458,8 @@ class LowRankHyperConnection:
             dtype=model.activation_dtype, family="mhc",
             recipe="hc_gate_mix", shape=Slot.of((tokens, h)),
             read_bytes_override=Slot.of(2 * tokens * hc_dim * act_bytes),
-            write_bytes_override=Slot.of(tokens * h * act_bytes), **common)
+            write_bytes_override=Slot.of(tokens * h * act_bytes),
+            execution=OpExecutionContract(pointwise=OpPointwiseContract(hc_role=Slot.of("gate_mix"))), **common)
         ops = [hc_norm, hc_down_inject, hc_silu, hc_up, hc_gate_mix]
         _declare_text_gated(ops, c["prefix"], tokens, h, hc, lr, model.activation_dtype,
                             block=c.get("structure_block"))
@@ -382,7 +483,7 @@ class LowRankHyperConnection:
             read_bytes_override=Slot.of(tokens * (hc_dim + h + hc) * act_bytes),
             write_bytes_override=Slot.of(tokens * hc_dim * act_bytes),
             execution=OpExecutionContract(pointwise=OpPointwiseContract(
-                hidden_size=Slot.of(h), hc_mult=Slot.of(hc),
+                hidden_size=Slot.of(h), hc_mult=Slot.of(hc), hc_role=Slot.of("combine"),
             )))
         ops = [op]
         declare_group(
@@ -449,24 +550,28 @@ def lowrank_hyper_final_mixer(
     hc_head_down = gemm_op(
         op_id=prefix + ".hc_head_down", deps=(hc_head_norm.op_id,),
         m=tokens, n=lr, k=hc_dim, quant=_gemm_quant(model), category="linear_param_bf16",
-        recipe="hc_lowrank_head_down", family="gemm", **common)
+        recipe="hc_lowrank_head_down", family="gemm",
+        execution=OpExecutionContract(pointwise=OpPointwiseContract(hc_role=Slot.of("lowrank_head_down"))), **common)
     hc_head_silu = vector_op(
         op_id=prefix + ".hc_head_silu", deps=(hc_head_down.op_id,),
         elements=tokens * lr, ops_per_element=_HC_SILU_OPS_PER_ELEMENT,
         dtype=model.activation_dtype, family="activation", recipe="hc_silu",
         shape=Slot.of((tokens, lr)), read_bytes_override=Slot.of(tokens * lr * act_bytes),
-        write_bytes_override=Slot.of(tokens * lr * act_bytes), **common)
+        write_bytes_override=Slot.of(tokens * lr * act_bytes),
+        execution=OpExecutionContract(pointwise=OpPointwiseContract(hc_role=Slot.of("lowrank_silu"))), **common)
     hc_head_up = gemm_op(
         op_id=prefix + ".hc_head_up", deps=(hc_head_silu.op_id,),
         m=tokens, n=hc_dim, k=lr, quant=_gemm_quant(model), category="linear_param_bf16",
-        recipe="hc_lowrank_head_up", family="gemm", **common)
+        recipe="hc_lowrank_head_up", family="gemm",
+        execution=OpExecutionContract(pointwise=OpPointwiseContract(hc_role=Slot.of("lowrank_head_up"))), **common)
     hc_head_gate_mix = vector_op(
         op_id=prefix + ".hc_head_gate_mix", deps=(hc_head_norm.op_id, hc_head_up.op_id),
         elements=tokens * h, ops_per_element=0,
         vector_ops_override=Slot.of(hyper_connection_gate_mix_work(tokens, h, hc)),
         dtype=model.activation_dtype, family="mhc", recipe="hc_gate_mix",
         shape=Slot.of((tokens, h)), read_bytes_override=Slot.of(2 * tokens * hc_dim * act_bytes),
-        write_bytes_override=Slot.of(tokens * h * act_bytes), **common)
+        write_bytes_override=Slot.of(tokens * h * act_bytes),
+        execution=OpExecutionContract(pointwise=OpPointwiseContract(hc_role=Slot.of("gate_mix"))), **common)
     ops = [hc_head_norm, hc_head_down, hc_head_silu, hc_head_up, hc_head_gate_mix]
     _declare_text_gated(ops, prefix, tokens, h, hc, lr, model.activation_dtype)
     return ops, hc_head_gate_mix.op_id
@@ -488,7 +593,8 @@ class AttentionResidual(Residual):
             family="tensor_copy", recipe="attention_residual_concat",
             shape=Slot.of((tokens, len(sources), model.hidden_size)),
             read_bytes_override=Slot.of(elements * act_bytes),
-            write_bytes_override=Slot.of(elements * act_bytes), **common)
+            write_bytes_override=Slot.of(elements * act_bytes),
+            execution=OpExecutionContract(lowering=OpLoweringContract(tensor_copy_kind=Slot.of("contiguous_copy"))), **common)
         values = vector_op(
             op_id=c["prefix"] + ".residual_values_fp32", deps=(concat.op_id,),
             elements=elements, ops_per_element=1, dtype="fp32", family="cast",

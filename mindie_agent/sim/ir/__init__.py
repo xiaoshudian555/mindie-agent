@@ -254,6 +254,7 @@ from .logical_graph import (
     LogicalModelGraph,
     LogicalOpNode,
     ParallelTopology,
+    SourceBoundaryKind,
     SpeculativeContract,
     TensorSpec,
 )
@@ -270,6 +271,13 @@ from .memory_ledger import (
     StatePlaneResidency,
     TransientWorkspacePeak,
     WeightResidencyBreakdown,
+)
+from .op_enums import (
+    BarrierRole,
+    CacheStoreKind,
+    parse_barrier_role,
+    parse_cache_store_kind,
+    parse_state_obligation_plane,
 )
 from .op_semantics import (
     OP_SEMANTICS_FAMILY_TAGS,
@@ -591,8 +599,14 @@ __all__ = (
     "LeafStageSpec",
     "LinkCalibrationOverlay",
     "LinkSemantics",
+    "BarrierRole",
+    "CacheStoreKind",
     "LogicalModelGraph",
     "LogicalOpNode",
+    "SourceBoundaryKind",
+    "parse_barrier_role",
+    "parse_cache_store_kind",
+    "parse_state_obligation_plane",
     "LowerBoundFloor",
     "MambaCacheDtype",
     "MambaCacheMode",

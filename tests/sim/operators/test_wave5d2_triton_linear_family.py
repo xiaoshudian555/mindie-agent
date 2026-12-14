@@ -25,7 +25,7 @@ from mindie_agent.sim.ir.bindings import (
     parse_dtype_code,
 )
 from mindie_agent.sim.ir.leaf_linkage import SpeculativeStepContract, TensorPortContract
-from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram, ResourceWorkTerms
+from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram
 from mindie_agent.sim.ir.leaf_specs import (
     CacheCommitKernelSpec,
     CausalConvParams,
@@ -239,14 +239,15 @@ def test_linear_attention_schedules_native_gdn(
     assert program.memory_delta.hbm_write_bytes > 0
 
 
-def test_linear_attention_preserves_generic_vector_work(hw: ResolvedHardwareEnv) -> None:
+def test_linear_attention_derives_state_transfer_from_typed_spec_and_ignores_declared_work(hw: ResolvedHardwareEnv) -> None:
     kernel = "_gather_ssm_states_kernel"
-    op = _physical("linear_attention", kernel, kernel, VectorNormKernelSpec(), launch="triton")
-    op = replace(op, declared_work=ResourceWorkTerms(aiv_ops=2048, hbm_read_bytes=512, hbm_write_bytes=512))
-    program = LINEAR_ATTENTION_DESCRIPTOR.kernel.build_program(op, hw)
-    assert program.total_work.total_aiv_ops == 2048
-    assert program.total_work.mte2_aiv_bytes == 512
-    assert program.lineage.theoretical_bound.compute_floor_us > 0
+    spec = VectorNormKernelSpec(rows=8, width=16, input_dtype=DTypeCode.FP32, output_dtype=DTypeCode.FP32)
+    op = _physical("linear_attention", kernel, kernel, spec, launch="triton")
+    clean = LINEAR_ATTENTION_DESCRIPTOR.kernel.build_program(op, hw)
+    assert not hasattr(op, "declared_work")
+    assert clean.total_work.mte2_aiv_bytes == 512.0
+    assert clean.total_work.mte3_bytes == 512.0
+    assert clean.lineage.theoretical_bound.hbm_floor_us > 0
 
 
 def test_recurrent_prefill_keeps_wy_and_score_scratch_unbound(hw: ResolvedHardwareEnv) -> None:

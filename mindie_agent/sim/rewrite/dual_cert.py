@@ -67,7 +67,9 @@ from mindie_agent.sim.ir.ceiling_ir import (
     EventDagSpec,
     FarkasCertificate,
 )
+from mindie_agent.sim.ir.graph_rewriter import build_def_use_index
 from mindie_agent.sim.ir.linear_sharding import QuantFormatSpec
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_contracts import PackedProjectionSlice
 from mindie_agent.sim.ir.op_domain_contracts import StructureMembership
 from mindie_agent.sim.ir.op_extended_contracts import (
@@ -102,11 +104,7 @@ from mindie_agent.sim.schema.hardware_links import Link
 from mindie_agent.sim.schema.json_wire import plain_json_value
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.model_types import LayerPlan
-from mindie_agent.sim.schema.operators import (
-    OpSpec,
-    control_dependency_names,
-    input_port_entries,
-)
+from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec, ReshardAction
 from mindie_agent.sim.schema.scenario import BOUND_SCOPES as BOUND_SCOPES
 from mindie_agent.sim.schema.scenario import BoundScope
@@ -147,6 +145,31 @@ from .reload_bounds import (
     verify_epoch_trace,
 )
 from .schema import FuseRegion, PortRef
+from .step_compiler import (
+    LogicalRankNodes,
+    _BridgeWork,
+    _extract_logical_ranks,
+    _node_family_label,
+    ensure_logical_node,
+    logical_control_deps,
+    logical_input_port_entries,
+    logical_node_to_opspec,
+    node_deps,
+    node_dtype,
+    node_flops,
+    node_hbm_bytes,
+    node_layout,
+    node_link_bytes,
+    node_link_scope,
+    node_matrix_flops,
+    node_mte2_bytes,
+    node_mte3_bytes,
+    node_precision_abi,
+    node_shape,
+    node_vector_ops,
+    opspec_bridge_work,
+    opspec_to_logical_node,
+)
 
 build_band_collective_plan_from_reshard = CanonicalOriginSpine.build_band_collective_plan_from_reshard
 publish_evaluated_transport_receipt = CanonicalOriginSpine.publish_evaluated_transport_receipt
@@ -181,10 +204,12 @@ class _OpEvidence:
     operands: OperandExecutionDeclaration
     rewrite: RewriteExecutionDeclaration
     transport: TransportExecutionDeclaration
+    work: _BridgeWork | None = None
+    original: OpSpec | None = None
 
 
-_DeclaredOp: TypeAlias = tuple[OpSpec, _OpEvidence]
-_RankOp: TypeAlias = tuple[int, OpSpec, _OpEvidence]
+_DeclaredOp: TypeAlias = tuple[LogicalOpNode, _OpEvidence]
+_RankOp: TypeAlias = tuple[int, LogicalOpNode, _OpEvidence]
 _RankEntry: TypeAlias = "OpSpec | _RankOperators"
 _RankEntries: TypeAlias = "Iterable[_RankEntry] | Mapping[int | str, _RankEntry]"
 _OpContractKey: TypeAlias = tuple[str, int, int, tuple[str, ...], tuple[int, ...], str, str, str, str]
@@ -213,9 +238,13 @@ class _OperandBinding(TypedDict):
 
 
 _OperandPair: TypeAlias = tuple[_OperandBinding, _OperandBinding]
-_MatrixOpBase: TypeAlias = tuple[int, int, int, OpSpec, _OpEvidence]
-_MatrixOp: TypeAlias = "tuple[int, int, int, OpSpec, _OpEvidence, _OperandPair | None]"
-_SummaryResolver: TypeAlias = "Callable[[ResolvedScenario, RankOps, OpSpec, TemplateBinding | None, AppliedPlan, StreamPlan | None], FusedRegionSummary | None]"
+_MatrixOpBase: TypeAlias = tuple[int, int, int, LogicalOpNode, _OpEvidence]
+_MatrixOp: TypeAlias = "tuple[int, int, int, LogicalOpNode, _OpEvidence, _OperandPair | None]"
+_SummaryResolver: TypeAlias = (
+    "Callable[[ResolvedScenario, int, tuple[LogicalOpNode, ...], LogicalOpNode, "
+    "TemplateBinding | None, AppliedPlan, StreamPlan | None, Mapping[str, _BridgeWork], _BridgeWork | None], "
+    "FusedRegionSummary | None]"
+)
 _SummaryFactory: TypeAlias = Callable[[], _SummaryResolver]
 _IntervalBound: TypeAlias = Callable[[int, int, int, frozenset[_OpSite], bool], int]
 
@@ -246,6 +275,12 @@ class _OpIdentifier(Protocol):
 class _GraphOpSpecs(Protocol):
     @property
     def op_specs(self) -> _RankEntries: ...
+
+
+@runtime_checkable
+class _ScenarioLogicalNodes(Protocol):
+    @property
+    def logical_nodes(self) -> tuple[LogicalRankNodes, ...]: ...
 
 
 @runtime_checkable
@@ -377,6 +412,8 @@ class _LinkScope(Protocol):
 
 
 def _hoist_replicas(scenario: _T) -> set[int]:
+    if isinstance(scenario, _ScenarioLogicalNodes) and scenario.logical_nodes:
+        return {rep for rep, _ in scenario.logical_nodes}
     entries = scenario.atomic_ops if isinstance(scenario, _ScenarioReplicaOps) else ()
     return {entry.replica for entry in entries}
 
@@ -411,9 +448,9 @@ def _scenario_contractions(scenario: _ScenarioContractions) -> tuple[BilinearCon
 
 
 class _KdaParts(TypedDict, total=False):
-    composed: tuple[OpSpec, _OpEvidence, PackedProjectionSlice | None]
-    f_a: tuple[OpSpec, _OpEvidence, PackedProjectionSlice | None]
-    f_b: tuple[OpSpec, _OpEvidence]
+    composed: tuple[LogicalOpNode, _OpEvidence, PackedProjectionSlice | None]
+    f_a: tuple[LogicalOpNode, _OpEvidence, PackedProjectionSlice | None]
+    f_b: tuple[LogicalOpNode, _OpEvidence]
 
 
 _EMPTY_MATRIX = MatrixExecutionDeclaration()
@@ -424,8 +461,13 @@ _EMPTY_TRANSPORT = TransportExecutionDeclaration()
 _EMPTY_COLLECTIVE = CollectiveExecutionDeclaration()
 
 
-def _op_evidence(op: OpSpec) -> _OpEvidence:
-    execution = op.execution
+def _node_evidence(
+    node: LogicalOpNode,
+    *,
+    work: _BridgeWork | None = None,
+    original: OpSpec | None = None,
+) -> _OpEvidence:
+    execution = node.execution
     occurrence = _slot_entry(execution.lowering.occurrence) or _slot_entry(execution.lowering.op_occ)
     call = _slot_entry(execution.memory.memfabric_call)
     rank = _slot_entry(occurrence.rank) if occurrence is not None else None
@@ -435,7 +477,13 @@ def _op_evidence(op: OpSpec) -> _OpEvidence:
     return _OpEvidence(
         rank, matrix, matrix.backing.value_or(_EMPTY_BACKING), execution.operands.value_or(_EMPTY_OPERANDS),
         execution.rewrite.value_or(_EMPTY_REWRITE), execution.transport.value_or(_EMPTY_TRANSPORT),
+        work=work, original=original,
     )
+
+
+def _node_to_opspec(node: LogicalOpNode, meta: _OpEvidence) -> OpSpec:
+    """# TEMP_B2_TO_B4_BRIDGE: adapt one SSA node to OpSpec for unmigrated Wave B4 helpers."""
+    return logical_node_to_opspec(node, original=meta.original, work=meta.work)
 
 
 def _transport_mapping(value: _T) -> TypeGuard[Mapping[str, _ReceiptValue]]:
@@ -491,10 +539,6 @@ def _int_value(value: _T) -> int:
 
 def _numeric_amount(value: float) -> bool:
     return isinstance(value, (int, float))
-
-
-def _has_op_spec(value: OpSpec) -> bool:
-    return isinstance(value, OpSpec)
 
 
 _HARDWARE_RATE_METRICS: Mapping[str, tuple[tuple[str, str, Literal["aic_count", "aiv_count"] | None], ...]] = MappingProxyType({
@@ -618,9 +662,11 @@ def _link_switch_pipe(link_spec: Link) -> str | None:
     return f"link_switch_id:{sw_id}" if sw_id else f"link_switch:{link_spec.name}"
 
 
-def _eligible_links_for_op(demands: _Demands, die: int, op: OpSpec | None) -> tuple[Link, ...]:
+def _eligible_links_for_op(
+    demands: _Demands, die: int, node: LogicalOpNode | None, work: _BridgeWork | None = None,
+) -> tuple[Link, ...]:
     eligible = [lnk for lnk in demands.links.values() if not lnk.members or die in lnk.members]
-    scope = _trimmed_label(_declared_link_scope(op)).lower()
+    scope = _trimmed_label(node_link_scope(node, work) if node is not None else "").lower()
     if scope and scope not in {"any", "undeclared"}:
         scoped = [lnk for lnk in eligible if str(lnk.scope.value_or("") or "").strip().lower() == scope]
         if scoped:
@@ -637,8 +683,11 @@ __all__ = (
     "check_farkas_dual", "eval_checked_path", "check_optimality_certificate",
     "verify_epoch_trace", "inward_floor_ns", "solve_farkas_dual",
     "solve_checked_critical_path", "solve_dual_lower_bound",
-    "build_dual_inputs_from_scenario", "build_global_pre_lowering_inputs",
-    "solve_global_pre_lowering_bound", "compute_global_compulsory_lower_bound_ns",
+    "build_dual_inputs_logical", "build_dual_inputs_from_scenario",
+    "build_global_pre_lowering_inputs_logical", "build_global_pre_lowering_inputs",
+    "solve_global_pre_lowering_bound_logical", "solve_global_pre_lowering_bound",
+    "compute_global_compulsory_lower_bound_ns",
+    "semantic_vector_operations_logical",
     "canonical_region_summaries", "summary_matches_canonical",
     "_check_region_summary_bindings",
     "_pure_copy_boundary", "_weight_allocation_id", "_cold_weight_read",
@@ -1215,6 +1264,7 @@ def solve_dual_lower_bound(
 
 
 def _unique_ops(entries: _RankEntries | None) -> tuple[OpSpec, ...]:
+    """# TEMP_B2_TO_B4_BRIDGE: unique OpSpec collector for Wave B4 callers."""
     by_id: dict[str, OpSpec] = {}
     for entry in _rank_entry_values(entries):
         for op in _entry_ops(entry):
@@ -1224,6 +1274,7 @@ def _unique_ops(entries: _RankEntries | None) -> tuple[OpSpec, ...]:
 
 
 def _scenario_rank_ops(scenario: ResolvedScenario) -> Iterator[tuple[int, OpSpec]]:
+    """# TEMP_B2_TO_B4_BRIDGE: iterate legacy OpSpec rank entries."""
     entries = _scenario_entries(scenario)
     if entries is None:
         graph = scenario.atomic_graph if isinstance(scenario, _ScenarioAtomicGraph) else ()
@@ -1247,34 +1298,73 @@ def _scenario_rank_ops(scenario: ResolvedScenario) -> Iterator[tuple[int, OpSpec
                 yield rep_id, op
 
 
-def _atomic_ops(scenario: ResolvedScenario) -> tuple[tuple[int, OpSpec], ...]:
-    """Return deduplicated ``(replica, OpSpec)`` pairs preserving replica identity."""
-    by_key: dict[tuple[int, str], OpSpec] = {}
+def _scenario_rank_nodes(scenario: ResolvedScenario) -> Iterator[_RankOp]:
+    """Iterate canonical SSA ``(replica, LogicalOpNode, _OpEvidence)`` triples."""
+    logical = scenario.logical_nodes if isinstance(scenario, _ScenarioLogicalNodes) else ()
+    entries = _scenario_entries(scenario)
+    if logical:
+        if entries and isinstance(entries, Sequence) and all(isinstance(e, RankOps) for e in entries):
+            ranks, work_by_site, orig_by_site = _extract_logical_ranks(logical, entries)
+            for replica, nodes in ranks:
+                for node in nodes:
+                    site = (replica, node.op_id)
+                    yield replica, node, _node_evidence(node, work=work_by_site.get(site), original=orig_by_site.get(site))
+            return
+        if not entries:
+            for replica, nodes in logical:
+                for node in nodes:
+                    yield replica, node, _node_evidence(node)
+            return
+    by_replica: dict[int, list[OpSpec]] = defaultdict(list)
     for replica, op in _scenario_rank_ops(scenario):
-        by_key.setdefault((replica, op.op_id), op)
-    return tuple((replica, op) for (replica, _op_id), op in by_key.items())
+        by_replica[replica].append(op)
+    for replica, ops in by_replica.items():
+        by_id = {op.op_id: op for op in ops}
+        for op in ops:
+            node = opspec_to_logical_node(op, by_id=by_id)
+            yield replica, node, _node_evidence(node, work=opspec_bridge_work(op), original=op)
 
 
-def _op_contract_key(op: OpSpec) -> _OpContractKey | None:
-    rewrite = op.execution.rewrite.value if op.execution.rewrite.present else None
+def _atomic_nodes(scenario: ResolvedScenario) -> tuple[_RankOp, ...]:
+    """Return deduplicated SSA ``(replica, LogicalOpNode, _OpEvidence)`` tuples."""
+    by_key: dict[tuple[int, str], _RankOp] = {}
+    for replica, node, meta in _scenario_rank_nodes(scenario):
+        by_key.setdefault((replica, node.op_id), (replica, node, meta))
+    return tuple(by_key.values())
+
+
+def _atomic_ops(scenario: ResolvedScenario) -> tuple[tuple[int, OpSpec], ...]:
+    """# TEMP_B2_TO_B4_BRIDGE: return deduplicated ``(replica, OpSpec)`` pairs."""
+    return tuple((replica, _node_to_opspec(node, meta)) for replica, node, meta in _atomic_nodes(scenario))
+
+
+def _node_contract_key(node: LogicalOpNode, *, work: _BridgeWork | None = None) -> _OpContractKey | None:
+    rewrite = node.execution.rewrite.value if node.execution.rewrite.present else None
     if (
         rewrite is None
         or not rewrite.pure.value_or(False)
         or rewrite.load_time.value_or(False)
         or rewrite.state_effect.value_or(False)
-        or op.execution.attention.cache_visible.value_or(False)
-        or op.ports.output_port_aliases
-        or (isinstance(op.execution.memory, ReplayMemoryContract) and op.execution.memory.writes)
-        or op.link_bytes
+        or node.execution.attention.cache_visible.value_or(False)
+        or node.ports.output_port_aliases
+        or (isinstance(node.execution.memory, ReplayMemoryContract) and node.execution.memory.writes)
+        or node_link_bytes(node, work)
     ):
         return None
-    ports = op.ports.input_port_versions
-    if not op.semantics.present or not ports or any(not port.data_version.present for port in ports):
+    ports = node.ports.input_port_versions
+    if not node.semantics.present or not ports or any(not port.data_version.present for port in ports):
         return None
     return (
-        op.family, op.stage, op.layer, op.requests, op.local_shape, op.dtype, op.layout,
-        canonical_sha256(ports), canonical_sha256(op.semantics.value),
+        _node_family_label(node, work), node.stage, node.layer_idx, node.requests,
+        node_shape(node, work), node_dtype(node, work), node_layout(node, work),
+        canonical_sha256(ports), canonical_sha256(node.semantics.value),
     )
+
+
+def _op_contract_key(op: LogicalOpNode | OpSpec) -> _OpContractKey | None:
+    """# TEMP_B2_TO_B4_BRIDGE: accept LogicalOpNode or legacy OpSpec."""
+    node, work = ensure_logical_node(op)
+    return _node_contract_key(node, work=work)
 
 
 def _proven_hoisted_sites(scenario: ResolvedScenario, applied: AppliedPlan | None) -> frozenset[tuple[int, str]]:
@@ -1290,37 +1380,39 @@ def _proven_hoisted_sites(scenario: ResolvedScenario, applied: AppliedPlan | Non
     return frozenset((int(replica), str(op_id)) for replica in replicas for op_id in applied.hoisted_load_time)
 
 
-def _resolved_op_deps(op: OpSpec, meta: _OpEvidence, in_graph: AbstractSet[str] | None = None) -> tuple[str, ...]:
-    """Collect declared data/control prerequisite op IDs strictly from ``deps``, ports, and control edges."""
+def _resolved_op_deps(node: LogicalOpNode, meta: _OpEvidence, in_graph: AbstractSet[str] | None = None) -> tuple[str, ...]:
+    """Collect declared data/control prerequisite IDs strictly from SSA deps, ports, and control edges."""
+    del meta
     found: list[str] = []
     seen: set[str] = set()
 
     def _add(dep: str) -> None:
-        if (isinstance(dep, str) and dep and dep != op.op_id and dep not in seen
+        if (isinstance(dep, str) and dep and dep != node.op_id and dep not in seen
                 and (in_graph is None or dep in in_graph)):
             seen.add(dep)
             found.append(dep)
 
-    for dep in op.deps:
+    for dep in node_deps(node):
         _add(dep)
-    for producer, _ in input_port_entries(op):
+    for producer, _ in logical_input_port_entries(node):
         _add(producer)
-    for edge in op.ports.control_edges.value_or(()):
+    for edge in node.ports.control_edges.value_or(()):
         _add(edge.predecessor.value)
-    for port in op.ports.tensor_inputs:
+    for port in node.ports.tensor_inputs:
         if port.producer.present:
             _add(port.producer.value.value)
     return tuple(found)
 
 
-def _hoisted_source_port(op: OpSpec, meta: _OpEvidence, src_id: str) -> tuple[str, int]:
+def _hoisted_source_port(node: LogicalOpNode, meta: _OpEvidence, src_id: str) -> tuple[str, int]:
     """Resolve the ``(port_name, version)`` consumed from a single hoisted source op."""
-    for tensor in op.ports.tensor_inputs:
+    del meta
+    for tensor in node.ports.tensor_inputs:
         if tensor.producer.present and tensor.producer.value.value == src_id:
             name = tensor.producer_port.value_or(tensor.port).value
             version = tensor.data_version.value_or(0)
             return name, version if type(version) is int and version >= 0 else 0
-    for dep, port_ref in input_port_entries(op):
+    for dep, port_ref in logical_input_port_entries(node):
         if dep == src_id:
             suffix = port_ref.removeprefix(f"{src_id}:") if isinstance(port_ref, str) else "out"
             return (suffix or "out"), 0
@@ -1332,47 +1424,46 @@ def _semantic_ops(
     *,
     hoisted_sites: frozenset[tuple[int, str]] = frozenset(),
 ) -> tuple[list[_RankOp], dict[tuple[int, str], tuple[int, str]]]:
-    """Deduplicate pure identical-contract ops strictly within each replica."""
-    raw_ops = list(_atomic_ops(scenario))
+    """Deduplicate pure identical-contract SSA nodes strictly within each replica."""
+    raw_nodes = list(_atomic_nodes(scenario))
     by_replica: dict[int, list[_DeclaredOp]] = defaultdict(list)
-    for replica, op in raw_ops:
-        by_replica[replica].append((op, _op_evidence(op)))
+    for replica, node, meta in raw_nodes:
+        by_replica[replica].append((node, meta))
     valid_hoisted: set[tuple[int, str]] = set()
     for replica, items in by_replica.items():
-        in_graph = {op.op_id for op, _ in items}
+        in_graph = {node.op_id for node, _ in items}
         candidates = [
-            (op, meta, set(_resolved_op_deps(op, meta, in_graph)))
-            for op, meta in items
-            if (meta.rewrite.load_time.value_or(False) or (replica, op.op_id) in hoisted_sites)
-            and not op.link_bytes
+            (node, meta, set(_resolved_op_deps(node, meta, in_graph)))
+            for node, meta in items
+            if (meta.rewrite.load_time.value_or(False) or (replica, node.op_id) in hoisted_sites)
+            and not node_link_bytes(node, meta.work)
             and not meta.rewrite.state_effect.value_or(False)
         ]
         ready: set[str] = set()
         progressed = True
         while progressed:
             progressed = False
-            for op, _, deps in candidates:
-                if op.op_id not in ready and deps <= ready:
-                    ready.add(op.op_id)
+            for node, _, deps in candidates:
+                if node.op_id not in ready and deps <= ready:
+                    ready.add(node.op_id)
                     progressed = True
         for oid in ready:
             valid_hoisted.add((replica, oid))
     seen: dict[tuple[int, _OpContractKey], _OpSite] = {}
     aliases: dict[tuple[int, str], tuple[int, str]] = {}
     operations: list[_RankOp] = []
-    for replica, op in raw_ops:
-        evidence = _op_evidence(op)
-        if (replica, op.op_id) in valid_hoisted:
-            aliases[replica, op.op_id] = (replica, op.op_id)
+    for replica, node, evidence in raw_nodes:
+        if (replica, node.op_id) in valid_hoisted:
+            aliases[replica, node.op_id] = (replica, node.op_id)
             continue
-        key = _op_contract_key(op)
+        key = _node_contract_key(node, work=evidence.work)
         if key is not None:
             scoped_key = (replica, key)
             if scoped_key in seen:
-                aliases[replica, op.op_id] = seen[scoped_key]
+                aliases[replica, node.op_id] = seen[scoped_key]
                 continue
-            seen[scoped_key] = (replica, op.op_id)
-        operations.append((replica, op, evidence))
+            seen[scoped_key] = (replica, node.op_id)
+        operations.append((replica, node, evidence))
     return operations, aliases
 
 
@@ -1389,20 +1480,21 @@ def _weight_allocation_id(meta: _OpEvidence) -> str | None:
 
 
 def _cold_weight_read(
-    op: OpSpec, meta: _OpEvidence, die: int, *, require_explicit_id: bool = False,
+    node: LogicalOpNode, meta: _OpEvidence, die: int, *, require_explicit_id: bool = False,
 ) -> TensorRangeObligation | None:
-    if op.mte2_bytes <= 0 or op.family not in _COLD_WEIGHT_FAMILIES:
+    mte2 = node_mte2_bytes(node, meta.work)
+    if mte2 <= 0 or _node_family_label(node, meta.work) not in _COLD_WEIGHT_FAMILIES:
         return None
     explicit_id = _weight_allocation_id(meta)
-    residency = op.execution.memory.initial_residency.text_or("")
+    residency = node.execution.memory.initial_residency.text_or("")
     if explicit_id is not None:
         if residency != "hbm_cold":
             return None
         identity = explicit_id
     else:
-        if require_explicit_id or residency in {"l2_warm", "onchip_resident"} or op.hbm_bytes <= 0:
+        if require_explicit_id or residency in {"l2_warm", "onchip_resident"} or node_hbm_bytes(node, meta.work) <= 0:
             return None
-        identity = f"weight:{op.op_id}"
+        identity = f"weight:{node.op_id}"
     problem = _slot_entry(meta.matrix.catlass_problem)
     base = max(0, problem.b_base_byte.value_or(0)) if problem is not None else 0
     version = max(0, meta.backing.weight_tensor_version.value_or(meta.backing.tensor_version.value_or(0)))
@@ -1410,22 +1502,22 @@ def _cold_weight_read(
         version = max(0, problem.b_version.value_or(version))
     ranges = tuple((span.start, span.stop) for span in meta.backing.weight_ranges)
     if not ranges:
-        ranges = _derive_cold_weight_ranges(op, meta, op.mte2_bytes, explicit_id, base) or ()
+        ranges = _derive_cold_weight_ranges(node, meta, mte2, explicit_id, base) or ()
     return TensorRangeObligation(die, identity, version, ranges, "hbm_cold", "owner") if ranges else None
 
 
 def _derive_cold_weight_ranges(
-    op: OpSpec, meta: _OpEvidence, mte2_bytes: float, explicit_id: str | None, decl_base: int,
+    node: LogicalOpNode, meta: _OpEvidence, mte2_bytes: float, explicit_id: str | None, decl_base: int,
 ) -> tuple[tuple[int, int], ...] | None:
     """Resolve cold-weight byte ranges, preserving disjoint routed + shared weights."""
-    routed_raw = op.execution.moe.routed_weight_read_bytes.value_or(0.0)
+    routed_raw = node.execution.moe.routed_weight_read_bytes.value_or(0.0)
     total_raw = meta.operands.weight_bytes.value_or(0.0)
-    cap = min(mte2_bytes, op.hbm_bytes) if explicit_id is None else mte2_bytes
+    cap = min(mte2_bytes, node_hbm_bytes(node, meta.work)) if explicit_id is None else mte2_bytes
     l2_hit = max(0.0, meta.operands.admitted_l2_read_hit_bytes.value_or(0.0))
-    slot_rescaled = op.sharding.ep_alltoall_weight_scale.value_or(1.0) < 1.0
+    slot_rescaled = node.sharding.ep_alltoall_weight_scale.value_or(1.0) < 1.0
     if (
         total_raw > routed_raw > 0
-        and not (slot_rescaled and op.quant.packed_weight_bytes.value_or(0) == routed_raw)
+        and not (slot_rescaled and node.quant.packed_weight_bytes.value_or(0) == routed_raw)
     ):
         total_touched = int(min(total_raw, cap) - l2_hit)
         if total_touched < 1:
@@ -1438,7 +1530,7 @@ def _derive_cold_weight_ranges(
                 (decl_base + routed_touched, decl_base + routed_touched + shared_touched),
             )
         return ((decl_base, decl_base + total_touched),)
-    size = routed_raw or op.quant.packed_weight_bytes.value_or(0) or total_raw
+    size = routed_raw or node.quant.packed_weight_bytes.value_or(0) or total_raw
     touched = min(size, cap) - l2_hit
     if not touched >= 1:
         return None
@@ -1446,21 +1538,23 @@ def _derive_cold_weight_ranges(
 
 
 def _persistent_cache_write(
-    op: OpSpec, meta: _OpEvidence, die: int, replica: int, stage: int,
+    node: LogicalOpNode, meta: _OpEvidence, die: int, replica: int, stage: int,
 ) -> TensorRangeObligation | None:
     """Derive mandatory device-visible HBM write obligation for persistent KV cache stores."""
-    state_write = op.execution.recurrent.state_write_bytes
-    if not (op.execution.attention.cache_visible.value_or(False)
-            or state_write.present or op.family in _PERSISTENT_WRITE_FAMILIES):
+    state_write = node.execution.recurrent.state_write_bytes
+    if not (
+        node.execution.attention.cache_visible.value_or(False)
+        or state_write.present or _node_family_label(node, meta.work) in _PERSISTENT_WRITE_FAMILIES
+    ):
         return None
-    mte3 = int(state_write.value if state_write.present else op.mte3_bytes)
+    mte3 = int(state_write.value if state_write.present else node_mte3_bytes(node, meta.work))
     if mte3 <= 0:
         return None
-    hbm = int(op.hbm_bytes or 0)
+    hbm = int(node_hbm_bytes(node, meta.work) or 0)
     write_sz = min(mte3, hbm) if hbm > 0 else mte3
     if write_sz <= 0:
         return None
-    alloc_id = f"cache_store:r{replica}.p{stage}:{op.op_id}"
+    alloc_id = f"cache_store:r{replica}.p{stage}:{node.op_id}"
     version = max(0, meta.backing.tensor_version.value_or(0))
     return TensorRangeObligation(
         die, alloc_id, version, ((0, write_sz),), "onchip_resident", "device",
@@ -1468,21 +1562,21 @@ def _persistent_cache_write(
 
 
 def _pure_copy_boundary(
-    op: OpSpec, meta: _OpEvidence, die: int, replica: int, stage: int, consumed: set[tuple[int, str]],
+    node: LogicalOpNode, meta: _OpEvidence, die: int, replica: int, stage: int, consumed: set[tuple[int, str]],
     aliases: _Aliases | None = None,
     *,
     include_read: bool = True,
 ) -> tuple[TensorRangeObligation | None, TensorRangeObligation | None, int, int]:
     """Return ``(read_hbm_ob, write_hbm_ob, mte2_copy_bytes, write_copy_bytes)`` independently."""
-    hbm = int(op.hbm_bytes or 0)
-    mte2 = int(op.mte2_bytes or 0)
-    mte3 = int(op.mte3_bytes or 0)
-    warm = op.execution.memory.initial_residency.text_or("") == "l2_warm"
+    hbm = int(node_hbm_bytes(node, meta.work) or 0)
+    mte2 = int(node_mte2_bytes(node, meta.work) or 0)
+    mte3 = int(node_mte3_bytes(node, meta.work) or 0)
+    warm = node.execution.memory.initial_residency.text_or("") == "l2_warm"
     read_ob = write_ob = None
     mte2_copy = write_copy = 0
     read_claimed = 0
     alias_map = aliases or {}
-    full_deps = _resolved_op_deps(op, meta)
+    full_deps = _resolved_op_deps(node, meta)
     runtime_deps = tuple(
         dep for dep in full_deps
         if (replica, dep) not in alias_map or alias_map[replica, dep] != (replica, dep)
@@ -1493,11 +1587,11 @@ def _pure_copy_boundary(
     )
     if include_read and not runtime_deps:
         if len(hoisted_deps) == 1:
-            src_port, src_ver = _hoisted_source_port(op, meta, hoisted_deps[0])
+            src_port, src_ver = _hoisted_source_port(node, meta, hoisted_deps[0])
             read_alloc_id = f"hoisted:r{replica}:{hoisted_deps[0]}:{src_port}"
             read_ver = src_ver
         else:
-            read_alloc_id = f"boundary_in:r{replica}.p{stage}:{op.op_id}"
+            read_alloc_id = f"boundary_in:r{replica}.p{stage}:{node.op_id}"
             read_ver = 0
         if mte2 > 0:
             mte2_copy = mte2
@@ -1515,7 +1609,7 @@ def _pure_copy_boundary(
                 die, read_alloc_id, read_ver,
                 ((0, hbm),), "hbm_cold", "owner",
             )
-    if (replica, op.op_id) not in consumed:
+    if (replica, node.op_id) not in consumed:
         if mte3 > 0:
             write_copy = mte3
             rem_hbm = max(0, hbm - read_claimed)
@@ -1523,25 +1617,30 @@ def _pure_copy_boundary(
                 write_sz = min(mte3, rem_hbm)
                 if write_sz > 0:
                     write_ob = TensorRangeObligation(
-                        die, f"boundary_out:r{replica}.p{stage}:{op.op_id}", 0,
+                        die, f"boundary_out:r{replica}.p{stage}:{node.op_id}", 0,
                         ((0, write_sz),), "onchip_resident", "device",
                     )
         elif mte2 == 0 and hbm > 0 and not warm and read_ob is None:
             write_ob = TensorRangeObligation(
-                die, f"boundary_out:r{replica}.p{stage}:{op.op_id}", 0,
+                die, f"boundary_out:r{replica}.p{stage}:{node.op_id}", 0,
                 ((0, hbm),), "onchip_resident", "device",
             )
     return read_ob, write_ob, mte2_copy, write_copy
 
 
-def _needs_gather_boundary_write(op: OpSpec, is_sink: bool) -> bool:
-    return is_sink and op.family in _LAYOUT_GATHER_FAMILIES and op.mte3_bytes > 0
+def _needs_gather_boundary_write(node: LogicalOpNode, meta: _OpEvidence, is_sink: bool) -> bool:
+    return is_sink and _node_family_label(node, meta.work) in _LAYOUT_GATHER_FAMILIES and node_mte3_bytes(node, meta.work) > 0
 
 
-def _resolve_op_precision(op: OpSpec, stage_devices: Sequence[Device], policy: str) -> OpSpec:
-    if not stage_devices or not _has_op_spec(op):
-        return op
-    return resolve_matrix_precision(op, devices=stage_devices, policy=policy)
+def _resolve_node_precision(
+    node: LogicalOpNode, meta: _OpEvidence, stage_devices: Sequence[Device], policy: str,
+) -> tuple[LogicalOpNode, _OpEvidence]:
+    if not stage_devices:
+        return node, meta
+    # TEMP_B2_TO_B4_BRIDGE: resolve_matrix_precision lives in sim/backends (Wave B4).
+    resolved = resolve_matrix_precision(_node_to_opspec(node, meta), devices=stage_devices, policy=policy)
+    r_node, r_work = ensure_logical_node(resolved)
+    return r_node, _node_evidence(r_node, work=r_work, original=resolved)
 
 
 def _region_address_run(run: RegionAddressRun) -> AddressRun:
@@ -1561,13 +1660,13 @@ def _region_obligation(declaration: RegionTensorObligation) -> TensorRangeObliga
 
 
 def _declared_tensor_traffic(
-    op: OpSpec, meta: _OpEvidence, die: int, replica: int, stage: int,
+    node: LogicalOpNode, meta: _OpEvidence, die: int, replica: int, stage: int,
 ) -> tuple[tuple[TensorRangeObligation, ...], tuple[TensorRangeObligation, ...]]:
     """Collect explicit tensor coverage and required state publication."""
-    memory = op.execution.memory
+    memory = node.execution.memory
     reads = tuple(map(_region_obligation, memory.reads)) if isinstance(memory, ReplayMemoryContract) else ()
     writes = tuple(map(_region_obligation, memory.writes)) if isinstance(memory, ReplayMemoryContract) else ()
-    if (not writes and (publication := _persistent_cache_write(op, meta, die, replica, stage)) is not None):
+    if (not writes and (publication := _persistent_cache_write(node, meta, die, replica, stage)) is not None):
         writes = (publication,)
     return reads, writes
 
@@ -1628,14 +1727,14 @@ def _uncovered_obligations(
 
 
 def _adjusted_cold_weight_read(
-    op: OpSpec,
+    node: LogicalOpNode,
     meta: _OpEvidence,
     die: int,
     subtract_weight_bytes: int,
     canonical_alloc_id: str | None = None,
 ) -> TensorRangeObligation | None:
     """Derive cold-weight obligation after stripping choice-site weight bytes."""
-    cold = _cold_weight_read(op, meta, die)
+    cold = _cold_weight_read(node, meta, die)
     if cold is None:
         return None
     if subtract_weight_bytes <= 0 and canonical_alloc_id is None:
@@ -1654,36 +1753,47 @@ def _adjusted_cold_weight_read(
 
 
 def _mla_prolog_memory(
-    op: OpSpec, sources: Mapping[tuple[int, str], OpSpec], die: int, replica: int, stage: int,
+    node: LogicalOpNode, sources: Mapping[tuple[int, str], _DeclaredOp], die: int, replica: int, stage: int,
 ) -> tuple[tuple[TensorRangeObligation, ...], tuple[TensorRangeObligation, ...]]:
     """Keep source operands whose compulsory bytes fit the fused phase's HBM work."""
     reads: list[TensorRangeObligation] = []
     writes: list[TensorRangeObligation] = []
-    for phase in op.execution.fusion.fusion_phases:
-        source = sources.get((replica, domain_id_text(phase.source_id, phase.name)))
-        if source is None or phase.hbm_bytes.value_or(0.0) <= 0:
+    for phase in node.execution.fusion.fusion_phases:
+        entry = sources.get((replica, domain_id_text(phase.source_id, phase.name)))
+        if entry is None or phase.hbm_bytes.value_or(0.0) <= 0:
             continue
-        adjusted = replace(source, hbm_bytes=min(source.hbm_bytes, phase.hbm_bytes.value))
-        evidence = _op_evidence(adjusted)
-        read = _cold_weight_read(adjusted, evidence, die)
-        if read is not None and sum(stop - start for start, stop in read.ranges) <= adjusted.hbm_bytes:
+        source, src_meta = entry
+        src_hbm = node_hbm_bytes(source, src_meta.work)
+        capped_hbm = min(src_hbm, phase.hbm_bytes.value)
+        adj_work = (
+            replace(src_meta.work, hbm_bytes=capped_hbm)
+            if src_meta.work is not None
+            else _BridgeWork(
+                hbm_bytes=capped_hbm,
+                mte2_bytes=node_mte2_bytes(source),
+                mte3_bytes=node_mte3_bytes(source),
+                family=_node_family_label(source),
+            )
+        )
+        evidence = replace(src_meta, work=adj_work)
+        read = _cold_weight_read(source, evidence, die)
+        if read is not None and sum(stop - start for start, stop in read.ranges) <= capped_hbm:
             reads.append(read)
-        if write := _persistent_cache_write(adjusted, evidence, die, replica, stage):
+        if write := _persistent_cache_write(source, evidence, die, replica, stage):
             writes.append(write)
     return tuple(reads), tuple(writes)
 
 
 def derive_default_obligations(
-    scenario: ResolvedScenario, demands: _Demands, aliases: _Aliases, covered: AbstractSet[tuple[int, int, str]], rank_ops_fn: Callable[[ResolvedScenario], Iterable[tuple[int, OpSpec]]], *,
-    mem_covered: AbstractSet[tuple[int, int, str]] | None=None, summary_writes_by_site: Mapping[tuple[int, int, str], Sequence[TensorRangeObligation]] | None=None, pp_log: _PpIntervalOwnershipLog | None=None,
+    scenario: ResolvedScenario, demands: _Demands, aliases: _Aliases, covered: AbstractSet[tuple[int, int, str]],
+    rank_nodes_fn: Callable[[ResolvedScenario], Iterable[_RankOp]], *,
+    mem_covered: AbstractSet[tuple[int, int, str]] | None = None,
+    summary_writes_by_site: Mapping[tuple[int, int, str], Sequence[TensorRangeObligation]] | None = None,
+    pp_log: _PpIntervalOwnershipLog | None = None,
     suppressed_ops: set[tuple[int, str]] | frozenset[tuple[int, str]] = frozenset(),
     partial_adjustments: Mapping[tuple[int, str], tuple[int, int, str | None, tuple[int, int, int] | None]] | None = None,
 ) -> tuple[tuple[FusedRegionSummary, ...], dict[int, tuple[int, int]]]:
-    """Derive per-(replica, stage, die, op) default obligations and die placements.
-
-    [Cohesive-Pipeline] Single-pass current-op default compute, communication, and
-    interval-subtracted read/write obligation derivation.
-    """
+    """[Cohesive-Pipeline] Derive per-(replica, stage, die, op) default obligations and die placements over SSA nodes."""
     case = _scenario_case(scenario)
     dies = tuple(demands.devices)
     parallel = (case.runtime.parallel if case is not None else None)
@@ -1692,9 +1802,9 @@ def derive_default_obligations(
     default_dt = str((case.model.compute_dtype if case is not None else "") or "").strip()
     matrix_policy = str((case.runtime.matrix_compute_policy if case is not None else "auto") or "auto")
 
-    rank_ops = tuple(rank_ops_fn(scenario))
-    atomic_sources = {(replica, op.op_id): op for replica, op in _atomic_ops(scenario)}
-    consumed = {(replica, dep) for replica, op in rank_ops for dep in _resolved_op_deps(op, _op_evidence(op))}
+    rank_nodes = tuple(rank_nodes_fn(scenario))
+    atomic_sources = {(replica, node.op_id): (node, meta) for replica, node, meta in _atomic_nodes(scenario)}
+    consumed = {(replica, dep) for replica, node, meta in rank_nodes for dep in _resolved_op_deps(node, meta)}
     multi_rank = len(demands.devices) > 1
     mem_cov = covered if mem_covered is None else mem_covered
     summary_writes = summary_writes_by_site or {}
@@ -1704,14 +1814,13 @@ def derive_default_obligations(
     active_rank_ops: list[_RankOp] = []
     op_occurrences_by_stage_id: dict[tuple[int, str], set[OpOccurrence]] = defaultdict(set)
     all_replicas_set: set[int] = set()
-    for replica, op in rank_ops:
-        if (replica, op.op_id) in aliases or op.op_id in aliases or (replica, op.op_id) in suppressed_ops:
+    for replica, node, meta in rank_nodes:
+        if (replica, node.op_id) in aliases or node.op_id in aliases or (replica, node.op_id) in suppressed_ops:
             continue
-        meta = _op_evidence(op)
-        stage, die = _resolve_op_die(op, meta, replica, dies, tp_width, pp_stages)
-        occ = OpOccurrence(replica=replica, stage=stage, rank=EMPTY_SLOT if die is None else Slot.of(die), op_id=op.op_id)
-        active_rank_ops.append((replica, op, meta))
-        op_occurrences_by_stage_id[(stage, op.op_id)].add(occ)
+        stage, die = _resolve_op_die(node, meta, replica, dies, tp_width, pp_stages)
+        occ = OpOccurrence(replica=replica, stage=stage, rank=EMPTY_SLOT if die is None else Slot.of(die), op_id=node.op_id)
+        active_rank_ops.append((replica, node, meta))
+        op_occurrences_by_stage_id[(stage, node.op_id)].add(occ)
         all_replicas_set.add(replica)
     all_replicas = tuple(sorted(all_replicas_set))
     rank_actions_by_occ = _project_reshard_actions_by_occ(
@@ -1745,16 +1854,15 @@ def derive_default_obligations(
     seen_invocations: set[str] = set()
     charged_mc2_phases: set[tuple[int, int, str]] = set()
 
-    for replica, op in rank_ops:
-        if (replica, op.op_id) in aliases or op.op_id in aliases or (replica, op.op_id) in suppressed_ops:
+    for replica, node, meta in rank_nodes:
+        if (replica, node.op_id) in aliases or node.op_id in aliases or (replica, node.op_id) in suppressed_ops:
             continue
-        meta = _op_evidence(op)
-        stage, die = _resolve_op_die(op, meta, replica, dies, tp_width, pp_stages)
-        occ = OpOccurrence(replica=replica, stage=stage, rank=EMPTY_SLOT if die is None else Slot.of(die), op_id=op.op_id)
+        stage, die = _resolve_op_die(node, meta, replica, dies, tp_width, pp_stages)
+        occ = OpOccurrence(replica=replica, stage=stage, rank=EMPTY_SLOT if die is None else Slot.of(die), op_id=node.op_id)
         placements.setdefault(die, (replica, stage))
-        key = (replica, stage, op.op_id)
-        owners = frozenset(((replica, op.op_id),)) if pp_log is not None else frozenset()
-        adj = adj_map.get((replica, op.op_id))
+        key = (replica, stage, node.op_id)
+        owners = frozenset(((replica, node.op_id),)) if pp_log is not None else frozenset()
+        adj = adj_map.get((replica, node.op_id))
         sub_flops = adj[0] if adj is not None else 0
         sub_wt_bytes = adj[1] if adj is not None else 0
         canon_wt_alloc = adj[2] if adj is not None else None
@@ -1762,25 +1870,23 @@ def derive_default_obligations(
         if key not in seen and key not in covered:
             seen.add(key)
             has_matrix, has_vector = _accumulate_op_compute(
-                op, meta, demands=demands, replica=replica, stage=stage, die=die,
+                node, meta, demands=demands, replica=replica, stage=stage, die=die,
                 dies=dies, tp_width=tp_width, pp_stages=pp_stages, default_dt=default_dt,
                 matrix_policy=matrix_policy, stage_devices_cache=stage_devices_cache,
                 matrix_work=matrix_work, vector_work=vector_work, pp_log=pp_log,
                 subtract_flops=sub_flops,
             )
-        if occ not in seen_comm and key not in covered and (
-            multi_rank or bool(demands.links)
-        ):
+        if occ not in seen_comm and key not in covered and (multi_rank or bool(demands.links)):
             seen_comm.add(occ)
-            mc2_key = _mc2_dedup_key(replica, op, meta)
+            mc2_key = _mc2_dedup_key(replica, node, meta)
             if mc2_key is None or mc2_key not in charged_mc2_phases:
                 proj_act = rank_actions_by_occ.get(occ)
                 reg_act = _select_region_reshard(
-                    region_reshards_by_op.get(op.op_id, ()), occ, topology, all_replicas,
+                    region_reshards_by_op[node.op_id], occ, topology, all_replicas,
                 )
                 eff_act = _prefer_reshard_action(proj_act, reg_act)
                 charged = _charge_op_directed_comm(
-                    demands, topology, op, meta,
+                    demands, topology, node, meta,
                     occ=occ, action=eff_act,
                     op_occurrences_by_stage_id=op_occurrences_by_stage_id,
                     seen_invocations=seen_invocations, is_global=False,
@@ -1796,23 +1902,23 @@ def derive_default_obligations(
 
         has_explicit_mem = False
         has_host_transfer = False
-        for host_dir, host_bytes in _extract_op_host_transfers(op):
+        for host_dir, host_bytes in _extract_op_host_transfers(node):
             if demands.charge_host_transfer(
                 (replica, stage, die), host_dir, host_bytes, pp_log=pp_log, owners=owners,
             ):
                 has_host_transfer = True
-        req_pwrite = _persistent_cache_write(op, meta, die, replica, stage)
+        req_pwrite = _persistent_cache_write(node, meta, die, replica, stage)
         if key not in mem_cov:
             explicit_reads: tuple[TensorRangeObligation, ...] = ()
             explicit_writes: tuple[TensorRangeObligation, ...] = ()
-            memory = op.execution.memory
+            memory = node.execution.memory
             if isinstance(memory, ReplayMemoryContract) and (memory.reads or memory.writes):
                 explicit_reads = tuple(map(_region_obligation, memory.reads))
                 explicit_writes = tuple(map(_region_obligation, memory.writes))
                 for obligation in (*explicit_reads, *explicit_writes):
                     placements.setdefault(obligation.die, (replica, stage))
-            elif op.family == "native_fusion" and op.execution.fusion.fusion_role.text_or() == "mla_prolog":
-                explicit_reads, explicit_writes = _mla_prolog_memory(op, atomic_sources, die, replica, stage)
+            elif _node_family_label(node, meta.work) == "native_fusion" and node.execution.fusion.fusion_role.text_or() == "mla_prolog":
+                explicit_reads, explicit_writes = _mla_prolog_memory(node, atomic_sources, die, replica, stage)
             has_explicit_mem = bool(explicit_reads or explicit_writes)
             read_obs.extend(explicit_reads)
             write_obs.extend(explicit_writes)
@@ -1821,7 +1927,7 @@ def derive_default_obligations(
                     pp_log.read_obs.append((owners, ob))
                 for ob in explicit_writes:
                     pp_log.write_obs.append((owners, ob))
-            cold = _adjusted_cold_weight_read(op, meta, die, sub_wt_bytes, canon_wt_alloc)
+            cold = _adjusted_cold_weight_read(node, meta, die, sub_wt_bytes, canon_wt_alloc)
             cold_res = _uncovered_obligations((cold,) if cold is not None else (), explicit_reads, direction="read")
             if cold_res:
                 read_obs.extend(cold_res)
@@ -1850,13 +1956,14 @@ def derive_default_obligations(
                         pp_log.write_obs.append((owners, ob))
 
         is_pure_copy = not (
-            has_explicit_mem or has_matrix or has_vector or has_link or has_host_transfer or op.vector_ops
+            has_explicit_mem or has_matrix or has_vector or has_link or has_host_transfer
+            or node_vector_ops(node, meta.work)
         )
         if key not in covered and key not in mem_cov and (
-            is_pure_copy or _needs_gather_boundary_write(op, (replica, op.op_id) not in consumed)
+            is_pure_copy or _needs_gather_boundary_write(node, meta, (replica, node.op_id) not in consumed)
         ):
             b_read, b_write, b_mte2, b_mte3 = _pure_copy_boundary(
-                op, meta, die, replica, stage, consumed, aliases, include_read=is_pure_copy,
+                node, meta, die, replica, stage, consumed, aliases, include_read=is_pure_copy,
             )
             if b_read is not None:
                 read_obs.append(b_read)
@@ -1925,16 +2032,16 @@ def derive_default_obligations(
     ).with_obligations(tuple(read_obs), tuple(write_obs)),), placements
 
 
-def _extract_op_host_transfers(op: OpSpec) -> tuple[tuple[str, float], ...]:
+def _extract_op_host_transfers(node: LogicalOpNode) -> tuple[tuple[str, float], ...]:
     """Extract host DMA payloads from typed lowering work and memory calls."""
     by_dir: dict[str, float] = {}
-    work = op.execution.lowering.resource_work
+    work = node.execution.lowering.resource_work
     if work.present:
         for term in work.value.extended:
             if term.pipe in {"h2d_dma", "d2h_dma"} and term.unit == "bytes":
                 direction = term.pipe.removesuffix("_dma")
                 by_dir[direction] = by_dir.get(direction, 0.0) + term.amount
-    call = op.execution.memory.memfabric_call
+    call = node.execution.memory.memfabric_call
     if call.present:
         direction = call.value.direction.value_or("read")
         payload = call.value.payload_bytes.value_or(0.0)
@@ -1943,14 +2050,17 @@ def _extract_op_host_transfers(op: OpSpec) -> tuple[tuple[str, float], ...]:
     return tuple((d, by_dir[d]) for d in ("h2d", "d2h") if by_dir.get(d, 0.0) > 0.0)
 
 
-def _host_transfer_required_pre_lowering(op: OpSpec, *, case_obj: Case | None, direction: str) -> bool:
+def _host_transfer_required_pre_lowering(
+    node: LogicalOpNode, meta: _OpEvidence, *, case_obj: Case | None, direction: str,
+) -> bool:
     """Require semantic host placement before charging DMA in the global bound."""
-    memory = op.execution.memory
+    memory = node.execution.memory
     if memory.storage_mode.text_or("").strip().lower().startswith("host"):
         return True
-    if direction == "h2d" and op.family == "engram_rh2d":
+    fam = _node_family_label(node, meta.work)
+    if direction == "h2d" and fam == "engram_rh2d":
         return case_obj is not None and bool(case_obj.runtime.engram_cpu_offload)
-    if op.family != f"kv_offload_{direction}" or not memory.memfabric_call.present:
+    if fam != f"kv_offload_{direction}" or not memory.memfabric_call.present:
         return False
     call = memory.memfabric_call.value
     host_scope = call.source_scope if direction == "h2d" else call.destination_scope
@@ -2472,7 +2582,7 @@ def _operand_k_injective(bind: _OperandBinding, outer_u: int, red_k: int) -> boo
 
 
 def _prove_k_injective_contraction(
-    op: OpSpec,
+    node: LogicalOpNode,
     meta: _OpEvidence,
     m: int,
     n: int,
@@ -2482,8 +2592,8 @@ def _prove_k_injective_contraction(
     """Fail-closed proof that (i, k) and (j, k) map injectively without broadcast or grouping."""
     if operand_pair is None:
         return False
-    lowering = op.execution.lowering
-    semantics = op.semantics.value if op.semantics.present else None
+    lowering = node.execution.lowering
+    semantics = node.semantics.value if node.semantics.present else None
     if isinstance(semantics, LinearSemantics) and semantics.group_mode != "none":
         return False
     if lowering.matrix_groups.value_or(1) != 1 or meta.matrix.grouped.present:
@@ -2494,7 +2604,7 @@ def _prove_k_injective_contraction(
 
 
 def _matrix_op_contraction(
-    op: OpSpec,
+    node: LogicalOpNode,
     meta: _OpEvidence,
     *,
     replica: int,
@@ -2503,30 +2613,33 @@ def _matrix_op_contraction(
     capacity_bytes: int,
     operand_pair: _OperandPair | None = None,
 ) -> BilinearContractionSpec | None:
-    if capacity_bytes <= 0 or op.execution.lowering.program_kind.text_or("") != "matmul":
+    if capacity_bytes <= 0 or node.execution.lowering.program_kind.text_or("") != "matmul":
         return None
-    shape = op.local_shape
+    shape = node_shape(node, meta.work)
     if len(shape) != _MATRIX_SHAPE_RANK:
         return None
     m, n, k = (int(shape[0]), int(shape[1]), int(shape[2]))
-    if m <= 0 or n <= 0 or k <= 0 or int(round(op.flops or 0)) != 2 * m * n * k:
+    if m <= 0 or n <= 0 or k <= 0 or int(round(node_flops(node, meta.work) or 0)) != 2 * m * n * k:
         return None
-    bound_pair = operand_pair if operand_pair is not None else bind_contraction_operands((op,)).get(op.op_id)
+    bound_pair = (
+        operand_pair if operand_pair is not None
+        else bind_contraction_operands((_node_to_opspec(node, meta),)).get(node.op_id)
+    )
     if bound_pair is None:
         return None
     bits_a, bits_b = (port.get("elem_bits") for port in bound_pair)
-    p_abi = _slot_entry(op.precision_abi)
+    p_abi = _slot_entry(node_precision_abi(node, meta.work))
     accum_dtype = p_abi.accum_dtype if p_abi is not None else "fp32"
     bits_acc = int(dtype_bytes(accum_dtype) * 8)
     if not bits_acc or type(bits_a) is not int or type(bits_b) is not int or any(
         bits <= 0 or bits != _elem_bits_for_dtype(port.get("dtype", JsonNull.NULL))
         for bits, port in zip((bits_a, bits_b), bound_pair, strict=True)
     ):
-        raise ModelingError(f"contraction_operand_width_invalid:{op.op_id}")
+        raise ModelingError(f"contraction_operand_width_invalid:{node.op_id}")
     distinct = _prove_distinct_contraction_operands(bound_pair)
-    k_injective = _prove_k_injective_contraction(op, meta, m, n, k, bound_pair)
+    k_injective = _prove_k_injective_contraction(node, meta, m, n, k, bound_pair)
     return BilinearContractionSpec(
-        contraction_id=op.op_id,
+        contraction_id=node.op_id,
         die=die,
         m=m,
         n=n,
@@ -2882,34 +2995,43 @@ def _register_summary_resolver(factory: _SummaryFactory) -> _SummaryFactory:
     return factory
 
 
-def canonical_region_summaries(scenario: ResolvedScenario, applied: AppliedPlan, *, resolver: _SummaryResolver | None=None) -> dict[tuple[int, int, str], FusedRegionSummary]:
-    """Derive canonical per-site summaries for catalog-bound regions."""
+def canonical_region_summaries(
+    scenario: ResolvedScenario, applied: AppliedPlan, *, resolver: _SummaryResolver | None = None,
+) -> dict[tuple[int, int, str], FusedRegionSummary]:
+    """Derive canonical per-site summaries for catalog-bound regions over SSA nodes."""
     templates = {
         (_entry_replica(binding, 0), binding.target_op): binding
         for binding in applied.template_bindings
     }
-    atomic = {entry.replica: entry for entry in scenario.atomic_ops}
+    atomic_ranks, atomic_work, _ = _extract_logical_ranks(scenario.logical_nodes, scenario.atomic_ops)
+    applied_ranks, applied_work, _ = _extract_logical_ranks(applied.logical_nodes, applied.executable)
+    atomic = dict(atomic_ranks)
     streams = {stream.rank: stream for stream in applied.streams}
     if resolver is None:
         if _DEFAULT_SUMMARY_RESOLVER_FACTORY is None:
             raise RuntimeError("Canonical summary resolver is not registered")
         resolver = _DEFAULT_SUMMARY_RESOLVER_FACTORY()
     canonical = {}
-    for entry in applied.executable:
-        rank_atomic = atomic.get(entry.replica)
+    for replica, nodes in applied_ranks:
+        rank_atomic = atomic.get(replica)
         if rank_atomic is None:
             continue
-        stream = streams.get(entry.replica)
-        for op in entry.ops:
+        stream = streams.get(replica)
+        rank_atomic_work = {oid: w for (rep, oid), w in atomic_work.items() if rep == replica}
+        for node in nodes:
             summary = resolver(
-                scenario, rank_atomic, op, templates.get((entry.replica, op.op_id)), applied, stream,
+                scenario, replica, rank_atomic, node, templates.get((replica, node.op_id)),
+                applied, stream, rank_atomic_work, applied_work.get((replica, node.op_id)),
             )
             if summary is not None:
-                canonical[entry.replica, op.stage, op.op_id] = summary
+                canonical[replica, node.stage, node.op_id] = summary
     return canonical
 
 
-def _check_region_summary_bindings(scenario: ResolvedScenario, applied: AppliedPlan, summaries: Sequence[FusedRegionSummary], *, require_catalog: bool = False) -> None:
+def _check_region_summary_bindings(
+    scenario: ResolvedScenario, applied: AppliedPlan, summaries: Sequence[FusedRegionSummary], *,
+    require_catalog: bool = False,
+) -> None:
     if not summaries:
         return
     from .apply import _die
@@ -2923,12 +3045,13 @@ def _check_region_summary_bindings(scenario: ResolvedScenario, applied: AppliedP
         for binding in applied.template_bindings
         if binding.target_op not in members
     )
+    applied_ranks, _, _ = _extract_logical_ranks(applied.logical_nodes, applied.executable)
     bound: defaultdict[tuple[str, tuple[str, ...]], set[_Scope]] = defaultdict(set)
-    for rank in applied.executable:
-        for op in rank.ops:
-            if op.op_id in members and (op.op_id not in fusions or op.family == "rewrite_fused"):
-                die = resolve_die(scenario, rank.replica, op.stage).rank
-                bound[op.op_id, members[op.op_id]].add((rank.replica, op.stage, die))
+    for replica, nodes in applied_ranks:
+        for node in nodes:
+            if node.op_id in members and (node.op_id not in fusions or node.semantic_kind == "rewrite_fused"):
+                die = resolve_die(scenario, replica, node.stage).rank
+                bound[node.op_id, members[node.op_id]].add((replica, node.stage, die))
     canonical = canonical_region_summaries(scenario, applied)
     for summary in summaries:
         work_sites = {(item.replica, item.pp_stage, item.die) for item in summary.semantic_work}
@@ -2956,26 +3079,26 @@ def _summary_is_aliased(summary: FusedRegionSummary, aliases: Mapping[tuple[int,
     return any((rep, op_id) in aliases for rep in replicas for op_id in summary.op_ids)
 
 
-def _op_has_scenario_compute_or_comm(op: OpSpec, meta: _OpEvidence) -> bool:
-    """Return True iff scenario op already declares compute, communication, or semantic work."""
+def _op_has_scenario_compute_or_comm(node: LogicalOpNode, meta: _OpEvidence) -> bool:
+    """Return True iff scenario SSA node already declares compute, communication, or semantic work."""
     return bool(
-        (op.flops or 0) > 0
-        or any(fl > 0 for _, fl in (op.matrix_flops or ()))
-        or _semantic_vector_operations(op) > 0
-        or int(op.link_bytes or 0) > 0
+        (node_flops(node, meta.work) or 0) > 0
+        or any(fl > 0 for _, fl in node_matrix_flops(node, meta.work))
+        or semantic_vector_operations_logical(node, work=meta.work) > 0
+        or int(node_link_bytes(node, meta.work) or 0) > 0
     )
 
 
-def _op_has_scenario_hbm_proof(op: OpSpec, meta: _OpEvidence) -> bool:
-    """Return whether the scenario supplies compulsory HBM evidence for this op."""
-    if _cold_weight_read(op, meta, 0, require_explicit_id=True) is not None:
+def _op_has_scenario_hbm_proof(node: LogicalOpNode, meta: _OpEvidence) -> bool:
+    """Return whether the scenario supplies compulsory HBM evidence for this SSA node."""
+    if _cold_weight_read(node, meta, 0, require_explicit_id=True) is not None:
         return True
-    if _persistent_cache_write(op, meta, 0, 0, 0) is not None:
+    if _persistent_cache_write(node, meta, 0, 0, 0) is not None:
         return True
     return (
-        not _op_has_scenario_compute_or_comm(op, meta)
-        and op.execution.memory.initial_residency.text_or("") != "l2_warm"
-        and int(op.hbm_bytes or 0) > 0
+        not _op_has_scenario_compute_or_comm(node, meta)
+        and node.execution.memory.initial_residency.text_or("") != "l2_warm"
+        and int(node_hbm_bytes(node, meta.work) or 0) > 0
     )
 
 
@@ -3049,11 +3172,11 @@ def _layer_plan_map(case_obj: Case | None) -> dict[int, LayerPlan]:
     return {int(plan.index): plan for plan in plans}
 
 
-def _op_model_scope(op: OpSpec, meta: _OpEvidence) -> str:
+def _op_model_scope(node: LogicalOpNode, meta: _OpEvidence) -> str:
     layer_scope = meta.rewrite.model_scope.text_or("").strip().lower()
-    if op.phase in {"draft", "draft_prefill"} or op.op_id.startswith("draft") or layer_scope in {"draft", "mtp", "dspark"}:
+    if node.role == "draft" or node.op_id.startswith("draft") or layer_scope in {"draft", "mtp", "dspark"}:
         return "draft"
-    if op.op_id.startswith("media") or op.family.startswith("vision_"):
+    if node.op_id.startswith("media") or _node_family_label(node, meta.work).startswith("vision_"):
         return "vision"
     return "target"
 
@@ -3127,7 +3250,7 @@ def _extract_kda_decay_sites(
         slices = {part.port.value: part for part in op.ports.packed_projection_slices}
         cat = domain_id_text(meta.matrix.quant_category)
         scope_tag = _op_model_scope(op, meta)
-        skey = (scope_tag, int(op.layer), replica, stage, die)
+        skey = (scope_tag, int(op.layer_idx), replica, stage, die)
         f_slice = slices.get("kda.f") or slices.get("f")
         if f_slice is not None or cat == "kda.f":
             by_site.setdefault(skey, {})["composed"] = (op, meta, f_slice)
@@ -3148,9 +3271,10 @@ def _extract_kda_decay_sites(
         owners: set[tuple[int, str]] = set()
         if "composed" in parts:
             op, composed_fields, f_slice = parts["composed"]
-            if len(op.local_shape) != _MATRIX_SHAPE_RANK:
+            op_shape = node_shape(op, composed_fields.work)
+            if len(op_shape) != _MATRIX_SHAPE_RANK:
                 continue
-            tokens, total_n, hidden = (int(op.local_shape[0]), int(op.local_shape[1]), int(op.local_shape[2]))
+            tokens, total_n, hidden = (int(op_shape[0]), int(op_shape[1]), int(op_shape[2]))
             d_local = f_slice.columns.stop - f_slice.columns.start if f_slice is not None else total_n
             r_dim = int(((plan.linear_key_head_dim or plan.linear_head_dim) if plan is not None else 0) or 0)
             w_f = _kda_term_packed_bytes(plan, model, parallel, "kda_composed_f")
@@ -3193,12 +3317,14 @@ def _extract_kda_decay_sites(
         if "f_a" not in parts or "f_b" not in parts:
             continue
         fa_op, fa_meta, fa_slice = parts["f_a"]
-        fb_op, _ = parts["f_b"]
-        if len(fa_op.local_shape) != _MATRIX_SHAPE_RANK or len(fb_op.local_shape) != _MATRIX_SHAPE_RANK:
+        fb_op, fb_meta = parts["f_b"]
+        fa_shape = node_shape(fa_op, fa_meta.work)
+        fb_shape = node_shape(fb_op, fb_meta.work)
+        if len(fa_shape) != _MATRIX_SHAPE_RANK or len(fb_shape) != _MATRIX_SHAPE_RANK:
             continue
-        tokens, total_n, hidden = (int(fa_op.local_shape[0]), int(fa_op.local_shape[1]), int(fa_op.local_shape[2]))
+        tokens, total_n, hidden = (int(fa_shape[0]), int(fa_shape[1]), int(fa_shape[2]))
         r_dim = fa_slice.columns.stop - fa_slice.columns.start if fa_slice is not None else total_n
-        d_local = int(fb_op.local_shape[1])
+        d_local = int(fb_shape[1])
         w_fa = _kda_term_packed_bytes(plan, model, parallel, "kda_f_a")
         w_fb = _kda_term_packed_bytes(plan, model, parallel, "kda_f_b")
         packed_with_others = fa_slice is not None and total_n > r_dim
@@ -3251,7 +3377,7 @@ def _attnres_slot_name(group_key: str, op_id: str) -> str:
 
 
 def _native_attnres_choice_site(
-    op: OpSpec,
+    node: LogicalOpNode,
     meta: _OpEvidence,
     *,
     scope_tag: str,
@@ -3265,11 +3391,12 @@ def _native_attnres_choice_site(
     is_global: bool,
     suppressed_ops: set[tuple[int, str]],
 ) -> _RepresentationChoiceSite:
-    """Build one representation-choice site from a native ``attn_res_prefix`` op."""
-    kernels = op.execution.kernels
+    """Build one representation-choice site from a native ``attn_res_prefix`` SSA node."""
+    kernels = node.execution.kernels
     hyper = _slot_entry(kernels.value.hyper_connection) if kernels.present else None
-    tokens = hyper.tokens if hyper is not None else (op.local_shape[0] if op.local_shape else 1)
-    hidden = hyper.hidden_size if hyper is not None else (op.local_shape[-1] if op.local_shape else 0)
+    n_shape = node_shape(node, meta.work)
+    tokens = hyper.tokens if hyper is not None else (n_shape[0] if n_shape else 1)
+    hidden = hyper.hidden_size if hyper is not None else (n_shape[-1] if n_shape else 0)
     has_out_norm = bool(hyper is not None and hyper.attn_res.present and hyper.attn_res.value.output_norm)
     native_vec_floor = tokens * (
         _ATTNRES_BYPASS_OPS_PER_ELEM * hidden
@@ -3279,8 +3406,8 @@ def _native_attnres_choice_site(
         0 if hyper is None or (is_global and slot_name == "attn_res:final" and not has_out_norm)
         else native_vec_floor
     )
-    cold = _cold_weight_read(op, meta, die)
-    suppressed_ops.add((replica, op.op_id))
+    cold = _cold_weight_read(node, meta, die)
+    suppressed_ops.add((replica, node.op_id))
     mode_native = _ChoiceModeSpec(
         "attn_res_native",
         (("vector", "fp32", native_vec),) if native_vec > 0 else (),
@@ -3306,7 +3433,7 @@ def _native_attnres_choice_site(
         modes = (mode_generic, mode_native)
     return _RepresentationChoiceSite(
         (scope_tag, layer_idx, slot_name, replica, stage, die),
-        frozenset(((replica, op.op_id),)), (replica, stage, die), modes,
+        frozenset(((replica, node.op_id),)), (replica, stage, die), modes,
     )
 
 
@@ -3344,37 +3471,40 @@ def _generic_attnres_choice_site(
         norm_op, norm_meta = by_rep_id[replica, post_consumers[0]]
         norm_stage, norm_die = _resolve_op_die(norm_op, norm_meta, replica, dies, tp_width, pp_stages)
         if (
-            norm_op.family == "rmsnorm"
-            and int(norm_op.layer) == layer_idx
+            _node_family_label(norm_op, norm_meta.work) == "rmsnorm"
+            and int(norm_op.layer_idx) == layer_idx
             and (norm_stage, norm_die) == (stage, die)
             and (replica, norm_stage, norm_op.op_id) not in covered
         ):
             site_ids.append(norm_op.op_id)
             has_out_norm = True
-    anchor = by_rep_id[replica, anchor_id][0]
-    tokens = anchor.local_shape[0] if anchor.local_shape else 1
-    hidden = anchor.local_shape[-1] if len(anchor.local_shape) >= _MATRIX_2D_RANK else 0
+    anchor, anchor_meta = by_rep_id[replica, anchor_id]
+    anchor_shape = node_shape(anchor, anchor_meta.work)
+    tokens = anchor_shape[0] if anchor_shape else 1
+    hidden = anchor_shape[-1] if len(anchor_shape) >= _MATRIX_2D_RANK else 0
     mat_flops_by_dt: dict[str, int] = defaultdict(int)
     gen_vec = 0
     gen_reads: list[TensorRangeObligation] = []
     for oid in site_ids:
         m_op, m_meta = by_rep_id[replica, oid]
         suppressed_ops.add((replica, oid))
-        if not (is_global and m_op.family in _PRE_LOWERING_NON_COMPUTE_FAMILIES):
-            pairs = m_op.matrix_flops or ((m_op.dtype, m_op.flops),)
+        if not (is_global and _node_family_label(m_op, m_meta.work) in _PRE_LOWERING_NON_COMPUTE_FAMILIES):
+            m_mat = node_matrix_flops(m_op, m_meta.work)
+            pairs = m_mat or ((node_dtype(m_op, m_meta.work), node_flops(m_op, m_meta.work)),)
             for dt, fl in pairs:
                 if fl > 0:
                     if not dt:
                         raise ModelingError(f"dual_obligations_dtype_missing:{m_op.op_id}")
                     mat_flops_by_dt[dt] += int(fl)
-            vec = _semantic_vector_operations(m_op)
+            vec = semantic_vector_operations_logical(m_op, work=m_meta.work)
             if vec > 0:
                 gen_vec += vec
         cold = _cold_weight_read(m_op, m_meta, die)
         if cold is not None:
             gen_reads.append(replace(cold, allocation_id=proj_alloc))
-            if hidden <= 0 and len(m_op.local_shape) == _MATRIX_SHAPE_RANK:
-                hidden = int(m_op.local_shape[2])
+            m_shape = node_shape(m_op, m_meta.work)
+            if hidden <= 0 and len(m_shape) == _MATRIX_SHAPE_RANK:
+                hidden = int(m_shape[2])
     compute_items: list[tuple[str, str, int]] = [
         ("matrix", dt, fl) for dt, fl in sorted(mat_flops_by_dt.items()) if fl > 0
     ]
@@ -3438,17 +3568,18 @@ def _extract_attnres_sites(
              if group.role.text_or("") == "attn_res_prefix_point"),
             None,
         )
-        if matched_group is None and op.family != "attn_res_prefix":
+        fam = _node_family_label(op, meta.work)
+        if matched_group is None and fam != "attn_res_prefix":
             continue
         group_key = (matched_group.key or op.op_id) if matched_group is not None else op.op_id
         if (replica, group_key) in seen_groups:
             continue
         seen_groups.add((replica, group_key))
         scope_tag = _op_model_scope(op, meta)
-        layer_idx = int(op.layer)
+        layer_idx = int(op.layer_idx)
         slot_name = _attnres_slot_name(group_key, op.op_id)
         proj_alloc = f"attn_res_proj:{scope_tag}:r{replica}.p{stage}.l{layer_idx}:{slot_name}"
-        if op.family == "attn_res_prefix":
+        if fam == "attn_res_prefix":
             sites.append(_native_attnres_choice_site(
                 op, meta,
                 scope_tag=scope_tag, layer_idx=layer_idx, slot_name=slot_name,
@@ -3522,30 +3653,33 @@ def _canonical_dtype_token(raw: str) -> str:
     return _DTYPE_ALIASES.get(tok, tok)
 
 
-def _declared_op_output_dtype(op: OpSpec) -> str:
+def _declared_op_output_dtype(node: LogicalOpNode, meta: _OpEvidence) -> str:
     return _canonical_dtype_token(
-        next((tensor.dtype.value.value for tensor in op.ports.tensor_outputs if tensor.dtype.present), "")
-        or (op.quant.output_dtype.value.value if op.quant.output_dtype.present else "")
-        or op.quant.output_format.text_or("") or op.dtype
+        next((tensor.dtype.value.value for tensor in node.ports.tensor_outputs if tensor.dtype.present), "")
+        or (node.quant.output_dtype.value.value if node.quant.output_dtype.present else "")
+        or node.quant.output_format.text_or("") or node_dtype(node, meta.work)
     )
 
 
-def _declared_op_input_dtype(op: OpSpec, pred_id: str, pred_out_dt: str) -> str:
+def _declared_op_input_dtype(node: LogicalOpNode, meta: _OpEvidence, pred_id: str, pred_out_dt: str) -> str:
     port_dtype = next((
-        tensor.dtype.value.value for tensor in op.ports.tensor_inputs
+        tensor.dtype.value.value for tensor in node.ports.tensor_inputs
         if tensor.dtype.present and (not tensor.producer.present or tensor.producer.value.value == pred_id)
     ), "")
-    abi_dtype = op.precision_abi.value.input_dtype if op.precision_abi.present else ""
-    dtype_slot = op.quant.input_dtype if op.quant.input_dtype.present else op.quant.activation_format
+    p_abi = node_precision_abi(node, meta.work)
+    abi_dtype = p_abi.value.input_dtype if p_abi.present else ""
+    dtype_slot = node.quant.input_dtype if node.quant.input_dtype.present else node.quant.activation_format
     declared = _canonical_dtype_token(
-        port_dtype or abi_dtype or (dtype_slot.value.value if dtype_slot.present else "") or op.quant.input_format.text_or("")
+        port_dtype or abi_dtype or (dtype_slot.value.value if dtype_slot.present else "") or node.quant.input_format.text_or("")
     )
     if declared and pred_out_dt and declared != pred_out_dt:
         return ""
     return declared or pred_out_dt
 
 
-def _bijective_shape_match(child: OpSpec, parent: OpSpec) -> bool:
+def _bijective_shape_match(
+    child: LogicalOpNode, child_meta: _OpEvidence, parent: LogicalOpNode, parent_meta: _OpEvidence,
+) -> bool:
     for tensor in (*child.ports.tensor_inputs, *child.ports.tensor_outputs):
         if tensor.layout.present and tensor.shape.present and tensor.layout.value.strides:
             strides, shape = tensor.layout.value.strides, tensor.shape.value
@@ -3553,21 +3687,19 @@ def _bijective_shape_match(child: OpSpec, parent: OpSpec) -> bool:
                 stride == 0 and extent > 1 for stride, extent in zip(strides, shape, strict=True)
             ):
                 return False
-    sh_c = tuple(int(d) for d in (child.local_shape or ()))
-    sh_p = tuple(int(d) for d in (parent.local_shape or ()))
+    sh_c = tuple(int(d) for d in node_shape(child, child_meta.work))
+    sh_p = tuple(int(d) for d in node_shape(parent, parent_meta.work))
     if not sh_c or not sh_p:
         return True
     if any(d <= 0 for d in sh_c) or any(d <= 0 for d in sh_p):
         return False
-    if child.family in _CAST_LOWERING_FAMILIES and sh_c != sh_p:
-        return prod(sh_c) == prod(sh_p)
     return prod(sh_c) == prod(sh_p)
 
 
-def _has_lossy_conversion(op: OpSpec) -> bool:
-    semantics = op.semantics.value if op.semantics.present else None
+def _has_lossy_conversion(node: LogicalOpNode, meta: _OpEvidence) -> bool:
+    semantics = node.semantics.value if node.semantics.present else None
     if not isinstance(semantics, NormPointwiseSemantics) or not semantics.cast_spec.present:
-        return op.family in _CAST_LOWERING_FAMILIES
+        return _node_family_label(node, meta.work) in _CAST_LOWERING_FAMILIES
     return semantics.cast_spec.value.saturation_mode != SaturationMode.IEEE_OVERFLOW
 
 
@@ -3577,32 +3709,36 @@ def _propagate_lossless_cast_roundtrips(
 ) -> set[tuple[int, str]]:
     """Contract terminal lossless identity cast/view chains onto canonical producers in ``L_global``."""
     by_replica: dict[int, list[_DeclaredOp]] = defaultdict(list)
-    for replica, op, meta in operations:
-        by_replica[replica].append((op, meta))
+    for replica, node, meta in operations:
+        by_replica[replica].append((node, meta))
     contracted: set[tuple[int, str]] = set()
 
     for replica, items in by_replica.items():
-        by_id = {op.op_id: (op, meta) for op, meta in items}
-        ops_map = {op.op_id: op for op, _ in items}
+        by_id = {node.op_id: (node, meta) for node, meta in items}
+        nodes_map = {node.op_id: node for node, _ in items}
+        _ = build_def_use_index(tuple(nodes_map.values()))
         in_graph = set(by_id)
         data_deps: dict[str, tuple[str, ...]] = {}
         consumers: dict[str, list[str]] = defaultdict(list)
-        for op, meta in items:
-            controls = control_dependency_names(op, ops_map)
+        for node, meta in items:
+            controls = logical_control_deps(node, nodes_map)
             resolved: list[str] = []
-            for dep in _resolved_op_deps(op, meta):
+            for dep in _resolved_op_deps(node, meta):
                 if dep in controls:
                     continue
                 canon = aliases.get((replica, dep), (replica, dep))
-                if canon[0] == replica and canon[1] in in_graph and ops_map[canon[1]].family not in _CONTROL_DEP_FAMILIES:
+                if (
+                    canon[0] == replica and canon[1] in in_graph
+                    and _node_family_label(*by_id[canon[1]][0:1], by_id[canon[1]][1].work) not in _CONTROL_DEP_FAMILIES
+                ):
                     resolved.append(canon[1])
-            data_deps[op.op_id] = tuple(resolved)
+            data_deps[node.op_id] = tuple(resolved)
             for dep in resolved:
-                consumers[dep].append(op.op_id)
-        out_dt = {oid: _declared_op_output_dtype(op) for oid, (op, meta) in by_id.items()}
+                consumers[dep].append(node.op_id)
+        out_dt = {oid: _declared_op_output_dtype(node, meta) for oid, (node, meta) in by_id.items()}
 
-        for term_id, (term_op, _) in by_id.items():
-            if consumers.get(term_id) or term_op.family not in (_CAST_LOWERING_FAMILIES | _PURE_VIEW_FAMILIES):
+        for term_id, (term_node, term_meta) in by_id.items():
+            if consumers.get(term_id) or _node_family_label(term_node, term_meta.work) not in (_CAST_LOWERING_FAMILIES | _PURE_VIEW_FAMILIES):
                 continue
             chain: list[str] = []
             cur_id = term_id
@@ -3610,12 +3746,13 @@ def _propagate_lossless_cast_roundtrips(
             visited_chain: set[str] = set()
             while cur_id not in visited_chain:
                 visited_chain.add(cur_id)
-                cur_op, cur_meta = by_id[cur_id]
-                if cur_op.family not in (_CAST_LOWERING_FAMILIES | _PURE_VIEW_FAMILIES):
+                cur_node, cur_meta = by_id[cur_id]
+                cur_fam = _node_family_label(cur_node, cur_meta.work)
+                if cur_fam not in (_CAST_LOWERING_FAMILIES | _PURE_VIEW_FAMILIES):
                     break
                 if (
-                    cur_meta.rewrite.state_effect.value_or(False) or cur_op.execution.attention.cache_visible.value_or(False)
-                    or cur_op.link_bytes or _has_lossy_conversion(cur_op)
+                    cur_meta.rewrite.state_effect.value_or(False) or cur_node.execution.attention.cache_visible.value_or(False)
+                    or node_link_bytes(cur_node, cur_meta.work) or _has_lossy_conversion(cur_node, cur_meta)
                 ):
                     break
                 deps = data_deps.get(cur_id, ())
@@ -3624,19 +3761,19 @@ def _propagate_lossless_cast_roundtrips(
                 if cur_id != term_id and consumers.get(cur_id) != [chain[-1]]:
                     break
                 pred_id = deps[0]
-                pred_op, _ = by_id[pred_id]
-                if not _bijective_shape_match(cur_op, pred_op):
+                pred_node, pred_meta = by_id[pred_id]
+                if not _bijective_shape_match(cur_node, cur_meta, pred_node, pred_meta):
                     break
                 c_out = out_dt[cur_id]
-                c_in = _declared_op_input_dtype(cur_op, pred_id, out_dt[pred_id])
+                c_in = _declared_op_input_dtype(cur_node, cur_meta, pred_id, out_dt[pred_id])
                 if not c_out or not c_in:
                     break
-                if cur_op.family in _PURE_VIEW_FAMILIES and c_in != c_out:
+                if cur_fam in _PURE_VIEW_FAMILIES and c_in != c_out:
                     break
                 chain.append(cur_id)
                 src_dt = out_dt[pred_id]
                 dst_dt = out_dt[term_id]
-                has_cast = any(by_id[cid][0].family in _CAST_LOWERING_FAMILIES for cid in chain)
+                has_cast = any(_node_family_label(by_id[cid][0], by_id[cid][1].work) in _CAST_LOWERING_FAMILIES for cid in chain)
                 intermediates = chain[1:]
                 if (
                     has_cast and src_dt and src_dt == dst_dt
@@ -3652,7 +3789,7 @@ def _propagate_lossless_cast_roundtrips(
     return contracted
 
 
-def build_dual_inputs_from_scenario(
+def build_dual_inputs_logical(
     scenario: ResolvedScenario,
     *,
     region_summaries: tuple[FusedRegionSummary, ...] = (),
@@ -3662,11 +3799,7 @@ def build_dual_inputs_from_scenario(
     verify_summaries: bool = True,
     semantic_origin: ResolvedScenario | None = None,
 ) -> tuple[ResourceChoiceProgram, EventDagSpec, tuple[str, ...]]:
-    """Build replica-preserving resource-choice and event-DAG dual lower-bound inputs.
-
-    [Cohesive-Pipeline] Single-pass current-op dual demand, semantic-site specialization,
-    unified interval-coverage cut, and separator-keyed causal event-DAG assembly.
-    """
+    """Single pure SSA ``LogicalOpNode`` builder for resource-choice and event-DAG dual inputs."""
     if applied is not None and verify_summaries:
         _check_region_summary_bindings(scenario, applied, region_summaries, require_catalog=True)
     elif applied is None and not region_summaries:
@@ -3677,17 +3810,17 @@ def build_dual_inputs_from_scenario(
     summaries = tuple(summary for summary in region_summaries if not _summary_is_aliased(summary, aliases))
     contractions = _scenario_contractions(scenario)
     placements = dict(_scenario_placements(scenario))
-    op_meta_by_site = {(replica, op.op_id): (op, meta) for replica, op, meta in operations}
+    op_meta_by_site = {(replica, node.op_id): (node, meta) for replica, node, meta in operations}
     op_meta_by_id: dict[str, list[_DeclaredOp]] = defaultdict(list)
-    for _replica, op, meta in operations:
-        op_meta_by_id[op.op_id].append((op, meta))
+    for _replica, node, meta in operations:
+        op_meta_by_id[node.op_id].append((node, meta))
     work_summaries: list[FusedRegionSummary] = []
     grounded_mem: list[FusedRegionSummary] = []
     for summary in summaries:
         matched = _matched_summary_ops(summary, op_meta_by_site, op_meta_by_id)
-        if not matched or not any(_op_has_scenario_compute_or_comm(op, meta) for op, meta in matched):
+        if not matched or not any(_op_has_scenario_compute_or_comm(node, meta) for node, meta in matched):
             work_summaries.append(summary)
-        if not matched or any(_op_has_scenario_hbm_proof(op, meta) for op, meta in matched):
+        if not matched or any(_op_has_scenario_hbm_proof(node, meta) for node, meta in matched):
             grounded_mem.append(summary)
     covered = {
         (item.replica, item.pp_stage, op_id)
@@ -3715,10 +3848,10 @@ def build_dual_inputs_from_scenario(
         is_global=False,
         covered=covered | mem_covered,
     )
-    has_pp_p2p = any(op.family == "pp_p2p" for _, op, _ in operations)
+    has_pp_p2p = any(_node_family_label(node, meta.work) == "pp_p2p" for _, node, meta in operations)
     pp_log = _PpIntervalOwnershipLog() if has_pp_p2p else None
     defaults, derived_places = derive_default_obligations(
-        scenario, demands, aliases, covered, _scenario_rank_ops,
+        scenario, demands, aliases, covered, _scenario_rank_nodes,
         mem_covered=mem_covered, summary_writes_by_site=summary_writes_by_site, pp_log=pp_log,
         suppressed_ops=suppressed_ops, partial_adjustments=partial_adjustments,
     )
@@ -3727,7 +3860,7 @@ def build_dual_inputs_from_scenario(
             if summary.op_ids:
                 reps = {item.replica for item in summary.semantic_work} or {0}
                 pp_log.mem_summaries.append((frozenset((r, oid) for r in reps for oid in summary.op_ids), summary))
-        in_graph_sites = {(rep, op.op_id) for rep, op, _ in operations}
+        in_graph_sites = {(rep, node.op_id) for rep, node, _ in operations}
         for spec in contractions:
             if (spec.replica, spec.contraction_id) in in_graph_sites:
                 pp_log.contractions.append((frozenset(((spec.replica, spec.contraction_id),)), spec))
@@ -3785,25 +3918,47 @@ def build_dual_inputs_from_scenario(
     return program, EventDagSpec((0,) * anchors, ()), names
 
 
+def build_dual_inputs_from_scenario(
+    scenario: ResolvedScenario,
+    *,
+    region_summaries: tuple[FusedRegionSummary, ...] = (),
+    primitive_table: PrimitiveTable | None = None,
+    rate_mode: str = "engine_ceiling",
+    applied: AppliedPlan | None = None,
+    verify_summaries: bool = True,
+    semantic_origin: ResolvedScenario | None = None,
+) -> tuple[ResourceChoiceProgram, EventDagSpec, tuple[str, ...]]:
+    """# TEMP_B2_TO_B4_BRIDGE: delegate dual-input construction to ``build_dual_inputs_logical``."""
+    return build_dual_inputs_logical(
+        scenario,
+        region_summaries=region_summaries,
+        primitive_table=primitive_table,
+        rate_mode=rate_mode,
+        applied=applied,
+        verify_summaries=verify_summaries,
+        semantic_origin=semantic_origin,
+    )
+
+
 def _resolve_op_die(
-    op: OpSpec, meta: _OpEvidence, replica: int, dies: tuple[int, ...], tp_width: int, pp_stages: int,
+    node: LogicalOpNode, meta: _OpEvidence, replica: int, dies: tuple[int, ...], tp_width: int, pp_stages: int,
 ) -> tuple[int, int]:
-    stage = int(op.stage)
+    stage = int(node.stage)
     die_idx = (replica * pp_stages + stage) * tp_width
     default_die = dies[die_idx] if 0 <= die_idx < len(dies) else (dies[0] if dies else 0)
     die = meta.source_rank if meta.source_rank is not None and (not dies or meta.source_rank in dies) else default_die
     return stage, die
 
 
-def _op_has_declared_output_dtype(op: OpSpec, meta: _OpEvidence) -> bool:
+def _op_has_declared_output_dtype(node: LogicalOpNode, meta: _OpEvidence) -> bool:
     return bool(
-        op.dtype
-        or op.precision_abi.present
-        or op.quant.output_dtype.present
-        or op.quant.output_format.present
-        or op.ports.tensor_outputs
-        or op.quant.activation_format.present
-        or op.quant.input_format.present
+        node_dtype(node, meta.work)
+        or node_precision_abi(node, meta.work).present
+        or node.quant.output_dtype.present
+        or node.quant.output_format.present
+        or node.ports.tensor_outputs
+        or node.quant.activation_format.present
+        or node.quant.input_format.present
     )
 
 
@@ -3814,49 +3969,58 @@ def _collect_matrix_ops(
     tp_width: int,
     pp_stages: int,
     *,
-    quant_plan: RuntimeQuantPlan | None=None,
+    quant_plan: RuntimeQuantPlan | None = None,
     suppressed_ops: set[tuple[int, str]] | frozenset[tuple[int, str]] = frozenset(),
     partial_adjustments: Mapping[tuple[int, str], tuple[int, int, str | None, tuple[int, int, int] | None]] | None = None,
 ) -> tuple[_MatrixOp, ...]:
     del demands
     matmul_reps = {
-        replica for replica, op, meta in operations
-        if (replica, op.op_id) not in suppressed_ops and op.execution.lowering.program_kind.text_or("") == "matmul"
+        replica for replica, node, _ in operations
+        if (replica, node.op_id) not in suppressed_ops and node.execution.lowering.program_kind.text_or("") == "matmul"
     }
     if not matmul_reps:
         return ()
+    # TEMP_B2_TO_B4_BRIDGE: bind_contraction_operands lives in prediction/frontend/ports.py (Wave B4).
     by_replica: dict[int, list[OpSpec]] = defaultdict(list)
-    for replica, op, meta in operations:
-        if replica in matmul_reps and (op.execution.lowering.program_kind.text_or("") == "matmul" or _op_has_declared_output_dtype(op, meta)):
-            by_replica[replica].append(op)
+    for replica, node, meta in operations:
+        if replica in matmul_reps and (node.execution.lowering.program_kind.text_or("") == "matmul" or _op_has_declared_output_dtype(node, meta)):
+            by_replica[replica].append(_node_to_opspec(node, meta))
     bindings_by_rep = {
         rep: bind_contraction_operands(ops, quant_plan=quant_plan)
         for rep, ops in by_replica.items()
     }
     adj_map = partial_adjustments or {}
     out: list[_MatrixOp] = []
-    for replica, op, meta in operations:
-        if (replica, op.op_id) in suppressed_ops or op.execution.lowering.program_kind.text_or("") != "matmul":
+    for replica, node, meta in operations:
+        if (replica, node.op_id) in suppressed_ops or node.execution.lowering.program_kind.text_or("") != "matmul":
             continue
-        stage, die = _resolve_op_die(op, meta, replica, dies, tp_width, pp_stages)
-        eff_op = op
-        bound = bindings_by_rep.get(replica, {}).get(op.op_id)
-        adj = adj_map.get((replica, op.op_id))
+        stage, die = _resolve_op_die(node, meta, replica, dies, tp_width, pp_stages)
+        eff_meta = meta
+        bound = bindings_by_rep.get(replica, {}).get(node.op_id)
+        adj = adj_map.get((replica, node.op_id))
         if adj is not None and adj[3] is not None:
             rem_m, rem_n, rem_k = adj[3]
             if rem_m <= 0 or rem_n <= 0 or rem_k <= 0:
                 continue
-            eff_op = replace(
-                op,
-                local_shape=(rem_m, rem_n, rem_k),
-                flops=float(2 * rem_m * rem_n * rem_k),
+            rem_shape = (rem_m, rem_n, rem_k)
+            rem_flops = float(2 * rem_m * rem_n * rem_k)
+            new_work = (
+                replace(meta.work, shape_dims=rem_shape, flops=rem_flops)
+                if meta.work is not None
+                else _BridgeWork(
+                    shape_dims=rem_shape,
+                    flops=rem_flops,
+                    dtype=node_dtype(node),
+                    family=_node_family_label(node),
+                )
             )
+            eff_meta = replace(meta, work=new_work)
             if bound is not None:
                 bind_a, bind_b = bound
                 adj_b = bind_b.copy()
                 adj_b["shape"] = (rem_n, rem_k)
                 bound = (bind_a, adj_b)
-        out.append((replica, stage, die, eff_op, meta, bound))
+        out.append((replica, stage, die, node, eff_meta, bound))
     return tuple(out)
 
 
@@ -4096,7 +4260,7 @@ def _build_replica_pp_dag_nodes(
         return
     topo, parents, children = graph
     by_id = {op.op_id: (op, meta) for op, meta in items}
-    seps = [oid for oid in topo if by_id[oid][0].family == "pp_p2p"]
+    seps = [oid for oid in topo if _node_family_label(by_id[oid][0], by_id[oid][1].work) == "pp_p2p"]
     if not seps:
         return
     sep_idx = {oid: idx for idx, oid in enumerate(seps)}
@@ -4220,13 +4384,14 @@ def _charge_scoped_link_bytes(
     replica: int,
     stage: int,
     die: int,
-    op: OpSpec | None,
+    node: LogicalOpNode | None,
     byte_count: int,
     link_work: dict[tuple[int, int, int], int],
     switch_work: dict[str, int],
     shared_link_work: dict[str, int],
     pp_log: _PpIntervalOwnershipLog | None = None,
     owners: frozenset[tuple[int, str]] = frozenset(),
+    work: _BridgeWork | None = None,
 ) -> None:
     if byte_count <= 0:
         return
@@ -4234,7 +4399,7 @@ def _charge_scoped_link_bytes(
         link_work[replica, stage, die] += byte_count
         if pp_log is not None and owners:
             pp_log.fixed_charges.append((owners, (replica, stage, die), "link_egress", byte_count, ""))
-    eligible = _eligible_links_for_op(demands, die, op) if op is not None else tuple(
+    eligible = _eligible_links_for_op(demands, die, node, work) if node is not None else tuple(
         lnk for lnk in demands.links.values() if not lnk.members or die in lnk.members
     )
     sw_pipes = {_link_switch_pipe(lnk) for lnk in eligible}
@@ -4251,40 +4416,50 @@ def _charge_scoped_link_bytes(
             pp_log.fixed_charges.append((owners, (0, 0, -1), pipe_name, byte_count, ""))
 
 
-def _vector_rows_by_rank(op: OpSpec, ranks: tuple[int, ...], shape_rows: int) -> tuple[int, ...]:
+def _vector_rows_by_rank(node: LogicalOpNode, ranks: tuple[int, ...], shape_rows: int) -> tuple[int, ...]:
     """Read per-rank row extents where the sharding contract owns every rank."""
-    sharding = op.sharding
+    sharding = node.sharding
     if not sharding.group_rows or not sharding.group_ranks or len(sharding.group_ranks) != len(sharding.group_rows):
         return ()
     by_rank = dict(zip(sharding.group_ranks, sharding.group_rows, strict=True))
     if not set(ranks) <= by_rank.keys() or any(rows < 0 for rows in by_rank.values()):
-        raise ModelingError(f"dual_vector_rank_rows_invalid:{op.op_id}")
+        raise ModelingError(f"dual_vector_rank_rows_invalid:{node.op_id}")
     if sharding.rank_owned_rows.present and sharding.rank_owned_rows.value != shape_rows:
         return ()
     return tuple(by_rank[rank] for rank in ranks)
 
 
-def _semantic_vector_operations(op: OpSpec) -> int:
-    semantics = op.semantics.value if op.semantics.present else None
+def semantic_vector_operations_logical(node: LogicalOpNode, *, work: _BridgeWork | None = None) -> int:
+    """Return semantic vector operations derived strictly from typed SSA semantics and shape."""
+    semantics = node.semantics.value if node.semantics.present else None
     if isinstance(semantics, VectorSemantics):
         return sum(term.operations for term in semantics.terms)
-    if isinstance(semantics, NormPointwiseSemantics) and semantics.variance_reduction.present and op.local_shape:
-        rows = prod(op.local_shape[:-1])
-        return rows * max(0, op.local_shape[-1] - 1)
+    shape = node_shape(node, work)
+    if isinstance(semantics, NormPointwiseSemantics) and semantics.variance_reduction.present and shape:
+        rows = prod(shape[:-1])
+        return rows * max(0, shape[-1] - 1)
     return 0
 
 
+def _semantic_vector_operations(op: LogicalOpNode | OpSpec) -> int:
+    """# TEMP_B2_TO_B4_BRIDGE: accept LogicalOpNode or legacy OpSpec."""
+    node, work = ensure_logical_node(op)
+    return semantic_vector_operations_logical(node, work=work)
+
+
 def _global_vector_work(
-    op: OpSpec, operations: int, *, die: int, ranks: tuple[int, ...], parallel: ParallelSpec | None,
+    node: LogicalOpNode, operations: int, *, die: int, ranks: tuple[int, ...],
+    parallel: ParallelSpec | None, work: _BridgeWork | None = None,
 ) -> tuple[tuple[int, int], ...]:
     """Keep row-wise work on its owners, including uneven and replicated shards."""
     amount = Fraction(operations)
-    if not op.local_shape or parallel is None or not ranks:
+    shape = node_shape(node, work)
+    if not shape or parallel is None or not ranks:
         return ((die, int(amount)),)
-    shape_rows = prod(op.local_shape[:-1]) if len(op.local_shape) >= _MATRIX_2D_RANK else op.local_shape[0]
+    shape_rows = prod(shape[:-1]) if len(shape) >= _MATRIX_2D_RANK else shape[0]
     if shape_rows <= 0:
         return ((die, int(amount)),)
-    rows = _vector_rows_by_rank(op, ranks, shape_rows)
+    rows = _vector_rows_by_rank(node, ranks, shape_rows)
     if not rows:
         return ((die, int(amount)),)
     total_rows = sum(rows)
@@ -4296,7 +4471,7 @@ def _global_vector_work(
 
 
 def _accumulate_op_compute(
-    op: OpSpec,
+    node: LogicalOpNode,
     meta: _OpEvidence,
     *,
     demands: _Demands,
@@ -4315,9 +4490,12 @@ def _accumulate_op_compute(
     subtract_flops: int = 0,
     global_parallel: ParallelSpec | None = None,
 ) -> tuple[bool, bool]:
-    resolved_op = op
-    weight_fmt = str(op.quant.weight_format.text_or("") or (op.quant.weight_dtype.value.value if op.quant.weight_dtype.present else "")).strip().lower()
-    if weight_fmt in PACKED_FP4_FORMATS and isinstance(op, OpSpec):
+    resolved_node, resolved_meta = node, meta
+    weight_fmt = str(
+        node.quant.weight_format.text_or("")
+        or (node.quant.weight_dtype.value.value if node.quant.weight_dtype.present else "")
+    ).strip().lower()
+    if weight_fmt in PACKED_FP4_FORMATS:
         sd_key = (replica, stage)
         stage_devices = stage_devices_cache.get(sd_key)
         if stage_devices is None:
@@ -4329,16 +4507,17 @@ def _accumulate_op_compute(
             )
             stage_devices = tuple(demands.devices[r] for r in stage_ranks if r in demands.devices)
             stage_devices_cache[sd_key] = stage_devices
-        resolved_op = _resolve_op_precision(op, stage_devices, matrix_policy)
-    dtype = str(resolved_op.dtype or default_dt).strip()
-    pairs = resolved_op.matrix_flops or ((dtype, resolved_op.flops),)
+        resolved_node, resolved_meta = _resolve_node_precision(node, meta, stage_devices, matrix_policy)
+    dtype = str(node_dtype(resolved_node, resolved_meta.work) or default_dt).strip()
+    mat = node_matrix_flops(resolved_node, resolved_meta.work)
+    pairs = mat or ((dtype, node_flops(resolved_node, resolved_meta.work)),)
     has_matrix = has_vector = False
-    owners = frozenset(((replica, op.op_id),)) if pp_log is not None else frozenset()
+    owners = frozenset(((replica, node.op_id),)) if pp_log is not None else frozenset()
     rem_sub = max(0, int(subtract_flops))
     for dt, flops in pairs:
         if flops > 0:
             if not str(dt).strip():
-                raise ModelingError(f"dual_obligations_dtype_missing:{op.op_id}")
+                raise ModelingError(f"dual_obligations_dtype_missing:{node.op_id}")
             fl_int = int(flops)
             if rem_sub > 0:
                 take = min(fl_int, rem_sub)
@@ -4349,10 +4528,11 @@ def _accumulate_op_compute(
                 if pp_log is not None:
                     pp_log.matrix_work.append((owners, replica, stage, die, str(dt), fl_int))
                 has_matrix = True
-    if operations := _semantic_vector_operations(op):
+    if operations := semantic_vector_operations_logical(node, work=meta.work):
         offset = (replica * pp_stages + stage) * tp_width
         rank_work = _global_vector_work(
-            op, operations, die=die, ranks=dies[offset:offset + tp_width], parallel=global_parallel,
+            node, operations, die=die, ranks=dies[offset:offset + tp_width],
+            parallel=global_parallel, work=meta.work,
         )
         for rank, vec_ops in rank_work:
             if vec_ops <= 0:
@@ -4365,7 +4545,7 @@ def _accumulate_op_compute(
 
 
 def _speculative_recurrent_work_item(
-    op: OpSpec,
+    node: LogicalOpNode,
     meta: _OpEvidence,
     *,
     replica: int,
@@ -4375,16 +4555,16 @@ def _speculative_recurrent_work_item(
     path: DatapathCapabilitySpec | None,
 ) -> SemanticWorkItem | None:
     """Model linear-attention recurrence as a lowering-invariant Cube/AIV choice site."""
-    if op.family != "recurrent_scan" or path is None or int(path.aic_count) <= 0:
+    if _node_family_label(node, meta.work) != "recurrent_scan" or path is None or int(path.aic_count) <= 0:
         return None
-    kernels = op.execution.kernels
+    kernels = node.execution.kernels
     kernel = _slot_entry(kernels.value.recurrent) if kernels.present else None
-    raw_lengths = op.execution.attention.sequence_tokens or (kernel.lengths if kernel is not None else ())
+    raw_lengths = node.execution.attention.sequence_tokens or (kernel.lengths if kernel is not None else ())
     lengths = tuple(q for q in raw_lengths if q > 0)
     if not lengths:
         return None
-    semantics = op.semantics.value if op.semantics.present else None
-    recurrent = op.execution.recurrent
+    semantics = node.semantics.value if node.semantics.present else None
+    recurrent = node.execution.recurrent
     if not isinstance(semantics, RecurrentSemantics):
         return None
     heads = semantics.v_heads_local
@@ -4395,15 +4575,15 @@ def _speculative_recurrent_work_item(
     state_ops = 2 * sum(lengths) * int(heads) * int(dk) * int(dv)
     if state_ops <= 0:
         return None
-    raw_dt = (op.dtype or default_dt).strip().lower()
+    raw_dt = (node_dtype(node, meta.work) or default_dt).strip().lower()
     if not raw_dt:
-        raise ModelingError(f"dual_obligations_dtype_missing:{op.op_id}")
+        raise ModelingError(f"dual_obligations_dtype_missing:{node.op_id}")
     eff_dt = "bf16" if raw_dt in {"fp32", "float32"} else raw_dt
     engines: tuple[Literal["cube", "aiv_simd", "aiv_simt"], ...] = (
         ("cube", "aiv_simd", "aiv_simt") if path.simt_ub_carveout_bytes else ("cube", "aiv_simd")
     )
     return SemanticWorkItem(
-        f"pre_rec:r{replica}.p{stage}.d{die}:{op.op_id}", "matrix_mac", parse_dtype_code(eff_dt), state_ops, engines,
+        f"pre_rec:r{replica}.p{stage}.d{die}:{node.op_id}", "matrix_mac", parse_dtype_code(eff_dt), state_ops, engines,
         die=die, replica=replica, pp_stage=stage,
     )
 
@@ -4521,15 +4701,15 @@ def _directed_resource_ceiling_bps(
     return MS_PER_SECOND * eff_bpms if eff_bpms > 0 else Fraction(0)
 
 
-def _mc2_dedup_key(replica: int, op: OpSpec, meta: _OpEvidence) -> tuple[int, int, str] | None:
+def _mc2_dedup_key(replica: int, node: LogicalOpNode, meta: _OpEvidence) -> tuple[int, int, str] | None:
     """Identify MC2 dispatch/combine phase key so fused protocol+transport bill 1x."""
-    if op.family not in _MC2_DEDUP_FAMILIES:
+    if _node_family_label(node, meta.work) not in _MC2_DEDUP_FAMILIES:
         return None
     phase = meta.transport.mc2_phase
     mc2_phase = _slot_entry(phase.value.kind) if phase.present else None
     if mc2_phase not in {"dispatch", "combine"}:
         return None
-    return (int(replica), int(op.layer), mc2_phase)
+    return (int(replica), int(node.layer_idx), mc2_phase)
 
 
 def _prefer_reshard_action(
@@ -4560,10 +4740,11 @@ def _project_reshard_actions_by_occ(
     """Project per-occurrence ``ReshardAction``s using each occurrence's physical die rank."""
     if parallel is None:
         return {}
+    # TEMP_B2_TO_B4_BRIDGE: project_rank_reshard_actions lives in prediction/frontend/ports.py (Wave B4).
     by_die_group: dict[tuple[int, int, int], list[OpSpec]] = defaultdict(list)
-    for replica, op, meta in entries:
-        stage, die = _resolve_op_die(op, meta, replica, dies, tp_width, pp_stages)
-        by_die_group[(replica, stage, die)].append(op)
+    for replica, node, meta in entries:
+        stage, die = _resolve_op_die(node, meta, replica, dies, tp_width, pp_stages)
+        by_die_group[(replica, stage, die)].append(_node_to_opspec(node, meta))
     out: dict[OpOccurrence, ReshardAction] = {}
     for (replica, stage, die), ops in by_die_group.items():
         actions = project_rank_reshard_actions(ops, parallel=parallel, source_rank=die)
@@ -5104,18 +5285,18 @@ def _layout_gather_action(action: ReshardAction) -> bool:
     return action.kind in _LAYOUT_GATHER_FAMILIES and not (action.directed_peer_bytes or action.peer_matrix_bytes)
 
 
-def _relax_layout_gather(op: OpSpec, meta: _OpEvidence) -> bool:
+def _relax_layout_gather(node: LogicalOpNode, meta: _OpEvidence) -> bool:
     return (
-        op.family in _LAYOUT_GATHER_FAMILIES | _LAYOUT_GATHER_COMPUTE_FAMILIES
-        and not op.sharding.peer_traffic.present
-        and not op.execution.attention.cache_visible.value_or(False)
+        _node_family_label(node, meta.work) in _LAYOUT_GATHER_FAMILIES | _LAYOUT_GATHER_COMPUTE_FAMILIES
+        and not node.sharding.peer_traffic.present
+        and not node.execution.attention.cache_visible.value_or(False)
     )
 
 
 def _charge_op_directed_comm(
     demands: _Demands,
     topology: _DirectedTopology | None,
-    op: OpSpec,
+    node: LogicalOpNode,
     meta: _OpEvidence,
     *,
     occ: OpOccurrence,
@@ -5135,33 +5316,35 @@ def _charge_op_directed_comm(
     pp_log: _PpIntervalOwnershipLog | None = None,
     owners: frozenset[tuple[int, str]] = frozenset(),
 ) -> bool:
-    """Charge one op occurrence's directed transport obligations (1x per invocation)."""
-    if op.family == "barrier" or (relax_layout_gather and (action is None or _layout_gather_action(action))):
+    """Charge one SSA node occurrence's directed transport obligations (1x per invocation)."""
+    fam = _node_family_label(node, meta.work)
+    if fam == "barrier" or (relax_layout_gather and (action is None or _layout_gather_action(action))):
         return False
     replica = occ.replica
     stage = occ.stage
     die = int(occ.rank.value) if occ.rank.present else 0
     receipt = None
     plan = None
-    if op.execution.moe.megamoe_geometry.present:
+    if node.execution.moe.megamoe_geometry.present:
         if not isinstance(topology, Topology) or not occ.rank.present:
-            raise ModelingError(f"megamoe_transport_placement_required:{op.op_id}")
+            raise ModelingError(f"megamoe_transport_placement_required:{node.op_id}")
+        # TEMP_B2_TO_B4_BRIDGE: project_directed_transport_obligations lives in prediction/frontend/ports.py.
         projected = project_directed_transport_obligations(
-            (op,), topology=topology, replica=replica, source_rank=die,
+            (_node_to_opspec(node, meta),), topology=topology, replica=replica, source_rank=die,
         )
-        rec = projected.get(op.op_id)
+        rec = projected.get(node.op_id)
         if rec is None or rec["reshard"] is None or rec["plan"] is None or rec["receipt"] is None:
-            raise ModelingError(f"megamoe_transport_receipt_required:{op.op_id}")
+            raise ModelingError(f"megamoe_transport_receipt_required:{node.op_id}")
         action, plan, receipt = rec["reshard"], rec["plan"], rec["receipt"]
     elif action is not None:
         if not action.irreducible or not (action.directional_bytes_per_rank > 0 or action.directed_peer_bytes):
             return False
         if not isinstance(topology, Topology) or not occ.rank.present:
-            raise ModelingError(f"reshard_transport_placement_required:{op.op_id}")
+            raise ModelingError(f"reshard_transport_placement_required:{node.op_id}")
         collective = meta.transport.collective.value_or(_EMPTY_COLLECTIVE)
-        sharding = op.sharding
+        sharding = node.sharding
         plan = build_band_collective_plan_from_reshard(
-            topology, action, replica=replica, stage=stage, dtype=op.dtype or None,
+            topology, action, replica=replica, stage=stage, dtype=node_dtype(node, meta.work) or None,
             expansion_mode=_slot_entry(collective.hccl_expansion_mode),
             collective_algorithm=collective.protocol.value.algorithm if collective.protocol.present else None,
             metadata={
@@ -5172,7 +5355,7 @@ def _charge_op_directed_comm(
             },
         )
         if plan is None:
-            raise ModelingError(f"reshard_transport_receipt_required:{op.op_id}")
+            raise ModelingError(f"reshard_transport_receipt_required:{node.op_id}")
 
     if action is not None:
         assert topology is not None and plan is not None
@@ -5180,7 +5363,7 @@ def _charge_op_directed_comm(
         _consume_transport_receipt_for_dual(
             demands, topology, plan.ranks, plan.group_axis, plan.resolved_group_size,
             partial(publish_evaluated_transport_receipt, plan),
-            occ=occ, family=op.family, action=action,
+            occ=occ, family=fam, action=action,
             op_occurrences_by_stage_id=op_occurrences_by_stage_id,
             seen_invocations=seen_invocations, is_global=is_global,
             prepublished_receipt=receipt, require_positive=egress_b > 0,
@@ -5190,19 +5373,19 @@ def _charge_op_directed_comm(
         )
         if egress_b > 0:
             _charge_scoped_link_bytes(
-                demands, replica=replica, stage=stage, die=die, op=op, byte_count=egress_b,
+                demands, replica=replica, stage=stage, die=die, node=node, byte_count=egress_b,
                 link_work=link_work, switch_work=switch_work, shared_link_work=shared_link_work,
-                pp_log=pp_log, owners=owners,
+                pp_log=pp_log, owners=owners, work=meta.work,
             )
         return True
 
-    lb = int(op.link_bytes or 0)
+    lb = int(node_link_bytes(node, meta.work) or 0)
     if lb <= 0:
         return False
     _charge_scoped_link_bytes(
-        demands, replica=replica, stage=stage, die=die, op=op, byte_count=lb,
+        demands, replica=replica, stage=stage, die=die, node=node, byte_count=lb,
         link_work=link_work, switch_work=switch_work, shared_link_work=shared_link_work,
-        pp_log=pp_log, owners=owners,
+        pp_log=pp_log, owners=owners, work=meta.work,
     )
     return demands.engine_rate((replica, stage, die), "link_egress", "") > 0
 
@@ -5294,7 +5477,7 @@ def _charge_global_comm_demands(
                     charged_mc2_phases.add(mc2_key)
 
     for replica, op, meta in ordered_sites:
-        if op.family == "barrier":
+        if _node_family_label(op, meta.work) == "barrier":
             continue
         stage, die = _resolve_op_die(op, meta, replica, dies_tuple, tp_width, pp_stages)
         occ = OpOccurrence(replica=replica, stage=stage, rank=EMPTY_SLOT if die is None else Slot.of(die), op_id=op.op_id)
@@ -5332,8 +5515,8 @@ def _absorbed_kda_gate_sites(operations: Sequence[_RankOp]) -> set[tuple[int, st
     """Identify external KDA gate-prep ops absorbed into native in-kernel recurrent KDA."""
     absorbed: set[tuple[int, str]] = set()
     sites = {(replica, op.op_id) for replica, op, _ in operations}
-    for replica, op, _ in operations:
-        if op.family != "recurrent_scan":
+    for replica, op, meta in operations:
+        if _node_family_label(op, meta.work) != "recurrent_scan":
             continue
         for group in op.execution.lowering.structure_subgraphs:
             if group.role.text_or("") != "kda_recurrent":
@@ -5345,19 +5528,14 @@ def _absorbed_kda_gate_sites(operations: Sequence[_RankOp]) -> set[tuple[int, st
     return absorbed
 
 
-def build_global_pre_lowering_inputs(
+def build_global_pre_lowering_inputs_logical(
     scenario: ResolvedScenario,
     *,
     primitive_table: PrimitiveTable,
     rate_mode: str = "engine_ceiling",
     hardware_env: ResolvedHardwareEnv | None = None,
 ) -> tuple[ResourceChoiceProgram, EventDagSpec, tuple[str, ...]]:
-    """Build single-source pre-lowering ``L_global`` Farkas + PP-causal dual inputs.
-
-    [Cohesive-Pipeline] Single-pass pre-lowering demand assembly over semantic
-    representation-choice sites, lossless cast propagation, unified interval coverage,
-    bound contraction reload bounds, strict comm actions, and separator-keyed PP DAG.
-    """
+    """[Cohesive-Pipeline] Single pure SSA ``LogicalOpNode`` pre-lowering ``L_global`` Farkas + PP-causal builder."""
     if not isinstance(primitive_table, PrimitiveTable):
         raise ModelingError(f"primitive_table_type_invalid:{type(primitive_table).__name__}")
     demands = _Demands(scenario, primitive_table, rate_mode, hardware_env)
@@ -5374,10 +5552,12 @@ def build_global_pre_lowering_inputs(
 
     contracted_casts = _propagate_lossless_cast_roundtrips(operations, aliases)
     regions = tuple(_scenario_regions(scenario) or ())
-    mandatory_reshards = {action.op_id for region in regions for action in region.irreducible_reshards
-                          if action.irreducible and not _layout_gather_action(action)}
+    mandatory_reshards = {
+        action.op_id for region in regions for action in region.irreducible_reshards
+        if action.irreducible and not _layout_gather_action(action)
+    }
     graph_consumed = {
-        aliases.get((replica, dep), (replica, dep))
+        aliases[site] if (site := (replica, dep)) in aliases else site
         for replica, op, meta in operations
         for dep in _resolved_op_deps(op, meta)
     }
@@ -5389,7 +5569,7 @@ def build_global_pre_lowering_inputs(
     layout_gathers = {
         (replica, op.op_id): (replica, deps[0])
         for replica, op, meta in operations
-        if op.family in _LAYOUT_GATHER_FAMILIES and (replica, op.op_id) in relaxable_gathers
+        if _node_family_label(op, meta.work) in _LAYOUT_GATHER_FAMILIES and (replica, op.op_id) in relaxable_gathers
         if len(deps := _resolved_op_deps(op, meta)) == 1
     }
     aliases.update(layout_gathers)
@@ -5397,16 +5577,18 @@ def build_global_pre_lowering_inputs(
         while producer in layout_gathers and producer != site:
             producer = layout_gathers[producer]
         aliases[site] = producer
-    quotient_ops = [(r, op, m) for r, op, m in operations
-                    if (r, op.op_id) not in contracted_casts and (r, op.op_id) not in layout_gathers]
+    quotient_ops = [
+        (r, op, m) for r, op, m in operations
+        if (r, op.op_id) not in contracted_casts and (r, op.op_id) not in layout_gathers
+    ]
     op_by_site = {(replica, op.op_id): (op, meta) for replica, op, meta in quotient_ops}
     replicas = tuple(sorted({replica for replica, _, _ in quotient_ops})) or (0,)
     consumed = {
-        aliases.get((replica, dep), (replica, dep))
+        aliases[site] if (site := (replica, dep)) in aliases else site
         for replica, op, meta in quotient_ops
         for dep in _resolved_op_deps(op, meta)
     }
-    has_pp_p2p = any(op.family == "pp_p2p" for _, op, _ in quotient_ops)
+    has_pp_p2p = any(_node_family_label(op, meta.work) == "pp_p2p" for _, op, meta in quotient_ops)
     pp_log = _PpIntervalOwnershipLog() if has_pp_p2p else None
 
     ordered_sites: list[_RankOp] = []
@@ -5481,7 +5663,8 @@ def build_global_pre_lowering_inputs(
         sub_wt_bytes = adj[1] if adj is not None else 0
         canon_wt_alloc = adj[2] if adj is not None else None
         has_compute = False
-        if op.family not in _PRE_LOWERING_NON_COMPUTE_FAMILIES and (replica, op.op_id) not in absorbed_kda_gates:
+        fam = _node_family_label(op, meta.work)
+        if fam not in _PRE_LOWERING_NON_COMPUTE_FAMILIES and (replica, op.op_id) not in absorbed_kda_gates:
             rec_item = _speculative_recurrent_work_item(
                 op, meta, replica=replica, stage=stage, die=die, default_dt=default_dt,
                 path=demands.paths.get(die),
@@ -5519,23 +5702,23 @@ def build_global_pre_lowering_inputs(
 
         has_host_transfer = False
         for host_dir, host_bytes in _extract_op_host_transfers(op):
-            if (_host_transfer_required_pre_lowering(op, case_obj=case_obj, direction=host_dir)
+            if (_host_transfer_required_pre_lowering(op, meta, case_obj=case_obj, direction=host_dir)
                     and demands.charge_host_transfer(
                         (replica, stage, die), host_dir, host_bytes, pp_log=pp_log, owners=op_owners,
                     )):
                 has_host_transfer = True
                 semantic_obligations[f"host_transfer:r{replica}.p{stage}:{op.op_id}:{host_dir}"] = floor(host_bytes)
 
-        has_comm = op.link_bytes > 0
-        cast_boundary_only = op.family in _CAST_LOWERING_FAMILIES and not (is_root and is_sink)
+        has_comm = node_link_bytes(op, meta.work) > 0
+        cast_boundary_only = fam in _CAST_LOWERING_FAMILIES and not (is_root and is_sink)
         is_pure_copy = (
             not (has_compute or has_mem or has_comm or has_host_transfer)
-            and not (_op_has_scenario_compute_or_comm(op, meta) or op.vector_ops)
+            and not (_op_has_scenario_compute_or_comm(op, meta) or node_vector_ops(op, meta.work))
             and not cast_boundary_only
             and (is_root or is_sink)
         )
         if is_pure_copy or (
-            not explicit_writes and _needs_gather_boundary_write(op, is_sink)
+            not explicit_writes and _needs_gather_boundary_write(op, meta, is_sink)
         ):
             b_read, b_write, b_mte2, b_mte3 = _pure_copy_boundary(
                 op, meta, die, replica, stage, consumed, aliases, include_read=is_pure_copy,
@@ -5656,8 +5839,14 @@ def build_global_pre_lowering_inputs(
     if names and work_floor:
         obligation_ids = (*names, *(key for key, work in semantic_obligations.items() if work > 0))
         logical_sha = canonical_sha256(tuple(
-            (replica, op.op_id, op.family, op.deps, op.semantic_shape)
-            for replica, op, _ in ordered_sites
+            (
+                replica,
+                op.op_id,
+                _node_family_label(op, meta.work),
+                node_deps(op),
+                meta.work.semantic_dims if meta.work is not None and meta.work.semantic_dims else node_shape(op, meta.work),
+            )
+            for replica, op, meta in ordered_sites
         ))
         program = _FeasibleSpaceProgram(
             program.num_resources, program.global_work, program.site_modes, logical_sha, obligation_ids, work_floor,
@@ -5674,7 +5863,20 @@ def build_global_pre_lowering_inputs(
     return program, EventDagSpec((0,) * anchors, ()), names
 
 
-def solve_global_pre_lowering_bound(
+def build_global_pre_lowering_inputs(
+    scenario: ResolvedScenario,
+    *,
+    primitive_table: PrimitiveTable,
+    rate_mode: str = "engine_ceiling",
+    hardware_env: ResolvedHardwareEnv | None = None,
+) -> tuple[ResourceChoiceProgram, EventDagSpec, tuple[str, ...]]:
+    """# TEMP_B2_TO_B4_BRIDGE: delegate ``L_global`` assembly to ``build_global_pre_lowering_inputs_logical``."""
+    return build_global_pre_lowering_inputs_logical(
+        scenario, primitive_table=primitive_table, rate_mode=rate_mode, hardware_env=hardware_env,
+    )
+
+
+def solve_global_pre_lowering_bound_logical(
     scenario: ResolvedScenario,
     *,
     primitive_table: PrimitiveTable,
@@ -5683,7 +5885,7 @@ def solve_global_pre_lowering_bound(
     cert_cls: type[DualBoundCertificate] = DualBoundCertificate,
 ) -> tuple[DualBoundCertificate, DualSubgradientReport]:
     """Solve and check the single-source pre-lowering ``L_global`` lower-bound certificate."""
-    program, dag, names = build_global_pre_lowering_inputs(
+    program, dag, names = build_global_pre_lowering_inputs_logical(
         scenario, primitive_table=primitive_table, rate_mode=rate_mode, hardware_env=hardware_env,
     )
     cert, report = solve_dual_lower_bound(
@@ -5693,9 +5895,24 @@ def solve_global_pre_lowering_bound(
     mapped_report = replace(
         report,
         resource_names=names,
-        tight_resources=tuple(by_idx.get(name, name) for name in report.tight_resources),
+        tight_resources=tuple(by_idx.get(name) or name for name in report.tight_resources),
     )
     return cert, mapped_report
+
+
+def solve_global_pre_lowering_bound(
+    scenario: ResolvedScenario,
+    *,
+    primitive_table: PrimitiveTable,
+    rate_mode: str = "engine_ceiling",
+    hardware_env: ResolvedHardwareEnv | None = None,
+    cert_cls: type[DualBoundCertificate] = DualBoundCertificate,
+) -> tuple[DualBoundCertificate, DualSubgradientReport]:
+    """# TEMP_B2_TO_B4_BRIDGE: delegate ``solve_global_pre_lowering_bound`` to pure SSA core."""
+    return solve_global_pre_lowering_bound_logical(
+        scenario, primitive_table=primitive_table, rate_mode=rate_mode,
+        hardware_env=hardware_env, cert_cls=cert_cls,
+    )
 
 
 def compute_global_compulsory_lower_bound_ns(

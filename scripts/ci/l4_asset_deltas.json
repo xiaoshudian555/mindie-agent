@@ -1,7 +1,7 @@
 {
   "deltas": [
     {
-      "approval": "L4 §1.3 and Appendix A",
+      "approval": "L4 \u00a71.3 and Appendix A",
       "byte_length": 687442,
       "destination_path": "mindie_agent/profiler/data/ascend_op_abi_registry.json",
       "expected_production_test": "tests/profiler/test_op_abi_registry_v3.py",
@@ -12,70 +12,70 @@
       "source_sha256": "4bb9e001b3d4d09b68689f40e7c60459521895be39a41b254b2ed66b88d9017d"
     },
     {
-      "approval": "feat/dsv41-flagship-closure B2",
-      "byte_length": 1178,
+      "approval": "Wave II-B1 b1d-gate-fix (@rev-b1d ACK #47)",
+      "byte_length": 259392,
       "destination_path": "mindie_agent/sim/_data/abi/abi_schema_manifest.json",
-      "expected_production_test": "tests/sim/hub/test_dsv41_abi_lowering_parity.py",
-      "new_sha256": "6c7094075137e424dd64802135e5efc752668f7896fda0ac55d796d42895d11f",
+      "expected_production_test": "tests/sim/hub/test_feature_and_abi_resolver.py",
+      "new_sha256": "8d2d2cc314154c9d51af38acfdfe770798f258de7c9099c590ece054b99ae002",
       "old_sha256": "4faaa5d0e5a8688bb4c0ecf1fdd46401041d3af7214acf873408132eb7184aa9",
-      "reason": "DSV4.1 Track A B2: promote mqsmla_dsl_544_320 to merged with MqsmlaKernel on A5, update A5 npu_dynamic_quant to DynamicQuantV2, add 1/2-operand sqrtsoftplus MoeGatingTopKHash and fp16/fp32 ScatterNdUpdateSk tuples on A3/A5, and add aclnnNeg (Neg) on A3/A5. (sync abi_schema_manifest A5)",
-      "source_commit": "2ad011c3083c98e5d2ae3d7ff95599bd1c9cf373",
-      "source_sha256": "6c7094075137e424dd64802135e5efc752668f7896fda0ac55d796d42895d11f"
+      "reason": "Wave II-B1 b1d pure-structural routing (ffn_role/q_abi_id) and ideal_rules (gated_rmsnorm, routing, native_kind) closure",
+      "source_commit": "c7001b29bd2023e7263d967d9ac5358e18d62360",
+      "source_sha256": "8d2d2cc314154c9d51af38acfdfe770798f258de7c9099c590ece054b99ae002"
     },
     {
       "approval": "R7-B BUG-141 P6-C8 P6-SPEC BUG-150",
-      "byte_length": 649920,
+      "byte_length": 676398,
       "destination_path": "mindie_agent/sim/_data/abi/cann_abi_matrix_a2.json",
       "expected_production_test": "tests/property/test_pbt_abi_spec_and_catalog.py",
-      "new_sha256": "3339f234a6abebbd4c4cc2910554005323d584310ed13a939eb397d1755e6168",
+      "new_sha256": "e6e3539abeea9a53ffb5c85ac069a7f4542df94189ef54633622cb04a4784c8d",
       "old_sha256": "1a502d401bd45eb28aee8a57f5c63f228c8ff88e2b1bbe34cc2a2c7e2854aefe",
-      "reason": "Merge Gate 2: seal GLM-5.3-Flash MTP/KDA, Kimi-K3.1 Gated DSA/DSpark/DCP, and Nightly P253 isolated ABIs",
-      "source_commit": "021fd743ddb082597ff82a116d5b01612f3d6d3a",
-      "source_sha256": "3339f234a6abebbd4c4cc2910554005323d584310ed13a939eb397d1755e6168"
+      "reason": "Wave I-5a A2 a2_cann_index fix and A5 Mul/Dispatch/Cast/Slice launch shapes",
+      "source_commit": "ee4596a4b8c1d9eae864314387955976de48463a",
+      "source_sha256": "e6e3539abeea9a53ffb5c85ac069a7f4542df94189ef54633622cb04a4784c8d"
     },
     {
       "approval": "feat/dsv41-flagship-closure B2",
-      "byte_length": 881244,
+      "byte_length": 946835,
       "destination_path": "mindie_agent/sim/_data/abi/cann_abi_matrix_a3.json",
       "expected_production_test": "tests/sim/hub/test_dsv41_abi_lowering_parity.py",
-      "new_sha256": "fa0966bf3990e709dea674c0f8245bc41e0a2e1a96cfc43a2ff9f38c40630d0b",
+      "new_sha256": "340abe8077f82686ecf6b12b601d95211c1dedfea46ace9e905278fa73903929",
       "old_sha256": "dc8a2de46e004d364e520e26ea8c113f17b9dcaeadd42beee4b617c6b6b695c1",
-      "reason": "DSV4.1 Track A B2: promote mqsmla_dsl_544_320 to merged with MqsmlaKernel on A5, update A5 npu_dynamic_quant to DynamicQuantV2, add 1/2-operand sqrtsoftplus MoeGatingTopKHash and fp16/fp32 ScatterNdUpdateSk tuples on A3/A5, and add aclnnNeg (Neg) on A3/A5.",
-      "source_commit": "2ad011c3083c98e5d2ae3d7ff95599bd1c9cf373",
-      "source_sha256": "fa0966bf3990e709dea674c0f8245bc41e0a2e1a96cfc43a2ff9f38c40630d0b"
+      "reason": "Wave I-6b GroupedMatmulSituQuantMsd, MegaMoe tuple ports, and A5 W4A4 GMMSQV2 ABI seal",
+      "source_commit": "632f75ac920a3e4d572c5151101e5bb3985b6601",
+      "source_sha256": "340abe8077f82686ecf6b12b601d95211c1dedfea46ace9e905278fa73903929"
     },
     {
       "approval": "feat/dsv41-flagship-closure B2",
-      "byte_length": 1022116,
+      "byte_length": 1080280,
       "destination_path": "mindie_agent/sim/_data/abi/cann_abi_matrix_a5.json",
       "expected_production_test": "tests/sim/hub/test_dsv41_abi_lowering_parity.py",
-      "new_sha256": "633bcd458cf93a859814ecc85d733d5f7cfb20730eb641631c61c406fb7eedef",
+      "new_sha256": "8f2155cf3f88227eb97b8da5154a0ff0932f4f506cbb09557bba35f29fb93798",
       "old_sha256": "fd51647fe5e443be965acf877ede064eb4173dbe4ef71a0f97be283eec56ee59",
-      "reason": "DSV4.1 Track A B2: promote mqsmla_dsl_544_320 to merged with MqsmlaKernel on A5, update A5 npu_dynamic_quant to DynamicQuantV2, add 1/2-operand sqrtsoftplus MoeGatingTopKHash and fp16/fp32 ScatterNdUpdateSk tuples on A3/A5, and add aclnnNeg (Neg) on A3/A5.",
-      "source_commit": "2ad011c3083c98e5d2ae3d7ff95599bd1c9cf373",
-      "source_sha256": "633bcd458cf93a859814ecc85d733d5f7cfb20730eb641631c61c406fb7eedef"
+      "reason": "Wave I-6b GroupedMatmulSituQuantMsd, MegaMoe tuple ports, and A5 W4A4 GMMSQV2 ABI seal",
+      "source_commit": "632f75ac920a3e4d572c5151101e5bb3985b6601",
+      "source_sha256": "8f2155cf3f88227eb97b8da5154a0ff0932f4f506cbb09557bba35f29fb93798"
     },
     {
       "approval": "MP-22 WC-PUB",
       "byte_length": 6001,
       "destination_path": "mindie_agent/sim/_data/certification/five_tuple_ledger.json",
       "expected_production_test": "tests/sim/runtime/test_wave_5e_t0_hotmodels_real_artifacts.py",
-      "new_sha256": "72e685ca94a44e0edfc9fae049acfa994cf597abc904cadb2b383495b5ffac6d",
+      "new_sha256": "684fddef4eeb3c4af71844f554fc37e095a95154d49e846f6114d17f7eedc393",
       "old_sha256": "fd24c01057e68ca7cfdae199529ca0da69bb3c7ad7e5c3c0297f5d4d4f0330a9",
-      "reason": "Record T0 five-tuples as locked pending scoped calibration. Qwen4 uses the dedicated preview track because stock RC1 and nightly reject qwen4_moe (9382-QWEN4MOE-RC1 and 9382-QWEN4MOE-NIGHTLY).",
-      "source_commit": "9bd90f7844fa2e4ac6d8870d82a11238a7f8c82e",
-      "source_sha256": "72e685ca94a44e0edfc9fae049acfa994cf597abc904cadb2b383495b5ffac6d"
+      "reason": "Wave II-A1 P2: re-seal five_tuple_ledger.json checkpoints after Campaign I LayerPlan updates",
+      "source_commit": "8bec7abdf070b00b399c570209388be3cdc988fa",
+      "source_sha256": "684fddef4eeb3c4af71844f554fc37e095a95154d49e846f6114d17f7eedc393"
     },
     {
       "approval": "MP-22 WC-PUB",
-      "byte_length": 284400,
+      "byte_length": 329964,
       "destination_path": "mindie_agent/sim/_data/checkpoints/curated_checkpoints.json",
       "expected_production_test": "tests/sim/runtime/test_wave_5e_t0_hotmodels_real_artifacts.py",
-      "new_sha256": "97fb0e6f023660e59e9a07012e48dcd2bef460433b395f95de8c3c38fd9e556a",
+      "new_sha256": "c3689c937cb7f2e9ebb5328e89d9cc9b4bda87f6c85de7428b9dbc356b5a6028",
       "old_sha256": "b52011992540d3713470ccbfa9cb777783cc7d33e24ce28893093771aa1f4c22",
-      "reason": "Register the five publisher checkpoint revisions and the Ascend ModelSlim descriptors used by the T0 catalog.",
-      "source_commit": "9bd90f7844fa2e4ac6d8870d82a11238a7f8c82e",
-      "source_sha256": "97fb0e6f023660e59e9a07012e48dcd2bef460433b395f95de8c3c38fd9e556a"
+      "reason": "Campaign I Wave I-3: declarative tuple_core_types, MsaIndexScore/DequantSituQuant ABI, and core_F1 curated checkpoints",
+      "source_commit": "76bbd3aad2691f2a40940fd991f614c771a3cfd9",
+      "source_sha256": "c3689c937cb7f2e9ebb5328e89d9cc9b4bda87f6c85de7428b9dbc356b5a6028"
     },
     {
       "approval": "Flywheel A8 dual-acceptance (accept-physics-v2 + accept-guard-v2, 15/15 mutations killed)",

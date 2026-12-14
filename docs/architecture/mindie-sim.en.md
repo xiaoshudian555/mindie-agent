@@ -101,7 +101,7 @@ Distributed communication spans all four physical Ascend interconnect tiers—in
 
 ### 3.3 Single Track A Execution Core
 
-The frontend builders in `prediction/frontend/` assemble the logical graph (`LogicalModelGraph`). `hub/lowering.py` builds the physical kernel plan. `hub/abi_resolver.py` resolves the CANN ABI, and `hub/leaf_registry.py` binds the plan to the L3 operator leaf implementations. The leaf package under `prediction/operators/` contains 51 Python modules. Its boundary is designed for pure kernel modeling from typed inputs. `hub/evaluator.py` submits the lowered leaf programs to the discrete-event `Engine` in `prediction/runtime/engine.py`.
+The frontend builders in `prediction/frontend/` assemble the logical graph (`LogicalModelGraph`). The `hub/lowering/` package (20 modular files) builds the physical kernel plan. The `hub/abi/` package (9 modules, driven by the declarative spec in `_data/abi/abi_schema_manifest.json` and exposed via the `hub/abi_resolver.py` facade) resolves the CANN ABI, and `hub/leaf_registry.py` binds the plan to the L3 operator leaf implementations. The leaf package under `prediction/operators/` contains 51 Python modules. Its boundary is designed for pure kernel modeling from typed inputs. `hub/evaluator.py` submits the lowered leaf programs to the discrete-event `Engine` in `prediction/runtime/engine.py`.
 
 Wave 4B retired the Track B operator shell and three legacy registries (`prediction/operators/registry.py`, `prediction/operators/diffusion/registry.py`, and `prediction/physical_recipe_registry.py`). It refactored `prediction/program/implementation_registry.py` into the L4 frontend binding table `prediction/frontend/software_bindings.py`. Of the five affected files in `prediction/execution/`, `runner.py`, `lazy_submit.py`, `lazy_dag.py`, and `state.py` were retired, and `split_barrier.py` moved to `prediction/runtime/split_barrier.py`. `AG015-B` uses `hub/leaf_registry.py:_DEFAULT_DESCRIPTORS` as the witness root for leaf reachability.
 
@@ -321,9 +321,11 @@ The Sim pre-gate enforces the full module import DAG with strict L3 leaf purity.
         "mindie_agent/sim/prediction/streams.py",
         "mindie_agent/sim/prediction/tensors.py",
         "mindie_agent/sim/prediction/lowering.py",
+        "mindie_agent/sim/prediction/ssa/**",
         "mindie_agent/sim/prediction/ssa_builder.py",
         "mindie_agent/sim/prediction/structure_groups.py",
         "mindie_agent/sim/prediction/fusion_regions.py",
+        "mindie_agent/sim/prediction/superkernel_fusion.py",
         "mindie_agent/sim/prediction/ownership.py",
         "mindie_agent/sim/prediction/projections.py",
         "mindie_agent/sim/prediction/rewrite_mhc_rules.py",
@@ -565,6 +567,15 @@ The Sim pre-gate enforces the full module import DAG with strict L3 leaf purity.
       "layer": "L2",
       "selectors": [
         "mindie_agent/sim/hub/__init__.py",
+        "mindie_agent/sim/hub/abi/__init__.py",
+        "mindie_agent/sim/hub/abi/port_projection.py",
+        "mindie_agent/sim/hub/abi/query_attention.py",
+        "mindie_agent/sim/hub/abi/query_indexer.py",
+        "mindie_agent/sim/hub/abi/resolver.py",
+        "mindie_agent/sim/hub/abi/rule_engine.py",
+        "mindie_agent/sim/hub/abi/signatures.py",
+        "mindie_agent/sim/hub/abi/spec_loader.py",
+        "mindie_agent/sim/hub/abi/types.py",
         "mindie_agent/sim/hub/abi_resolver.py",
         "mindie_agent/sim/hub/feature_resolver.py",
         "mindie_agent/sim/hub/hardware_env.py",
@@ -584,7 +595,26 @@ The Sim pre-gate enforces the full module import DAG with strict L3 leaf purity.
         "mindie_agent/sim/hub/evaluator.py",
         "mindie_agent/sim/hub/graph_rewrite.py",
         "mindie_agent/sim/hub/leaf_registry.py",
-        "mindie_agent/sim/hub/lowering.py",
+        "mindie_agent/sim/hub/lowering/__init__.py",
+        "mindie_agent/sim/hub/lowering/abi_ports_core.py",
+        "mindie_agent/sim/hub/lowering/abi_ports_native.py",
+        "mindie_agent/sim/hub/lowering/abi_query.py",
+        "mindie_agent/sim/hub/lowering/affine.py",
+        "mindie_agent/sim/hub/lowering/companions.py",
+        "mindie_agent/sim/hub/lowering/compile.py",
+        "mindie_agent/sim/hub/lowering/contractions.py",
+        "mindie_agent/sim/hub/lowering/geometry.py",
+        "mindie_agent/sim/hub/lowering/kernel_spec.py",
+        "mindie_agent/sim/hub/lowering/logical.py",
+        "mindie_agent/sim/hub/lowering/physical_inputs.py",
+        "mindie_agent/sim/hub/lowering/scale_ports.py",
+        "mindie_agent/sim/hub/lowering/seal.py",
+        "mindie_agent/sim/hub/lowering/semantics.py",
+        "mindie_agent/sim/hub/lowering/semantics_vector.py",
+        "mindie_agent/sim/hub/lowering/specs_domain.py",
+        "mindie_agent/sim/hub/lowering/specs_matrix_attn.py",
+        "mindie_agent/sim/hub/lowering/types.py",
+        "mindie_agent/sim/hub/lowering/values.py",
         "mindie_agent/sim/hub/roofline.py",
         "mindie_agent/sim/hub/spine.py"
       ],
@@ -631,8 +661,8 @@ flowchart TD
     L5B_OPT_SOLVE_EXPORT_CLI["L5B_OPT_SOLVE_EXPORT_CLI (L5b)\noptimization/**, sweep/**, solve.py, reporting.py, export/{models,bundle,operator_matrix,matrix_writer,ooxml,*.py}, cli/{matrix,*.py}, public/**, onboarding/**, spine.py\nNeutral Spine (zero dup transport serializer; unconditional CaptureBucketRule projection normalizing graph_buckets & compilation_config), DualTrackBoundSummary,\nPlaced Per-Die ResidentGrantEntry Workspaces (fusion_witness/ladder), One-Way abi_attribution & framework_solver <- L3 Native Port Projectors (AG020), AG018-Pure Export,\nspine.py, reporting.py & export/{models,bundle}.py consume evaluated transport receipt, directional compute_compulsory_hbm_cut (no MTE proration) & HostStaging H2D/RootComplexKey cuts (retiring 5-slot fabric-last zeroing); operator_matrix.py exports BUILDER_TO_CANONICAL_FAMILY_MAP & structured geometry/ABI builder routing (inference/MLA attention, lightning_indexer, legal kv_kernel_block_size vs allocator, 2D vocab_embedding; no hardcoded ring/range(gsize))"]
     L5_OBSERVATIONS_SSOT["L5_OBSERVATIONS_SSOT (L5b)\nL5 observations/**, structure/**, calibration/**, reconciliation/** (incl. campaign_integrity.py), prediction/structure_*.py, study.py\nCANN 9.3 Profiler SSOT, Packaged mindie sim obs {scoreboard,subgraph-parity,bench-packets,reconcile-campaign,diff-campaigns},\ncampaign_reconcile.py sealed cache-alias resolution & CasePredictionReference binding (retiring replay_step_dag_us/L1-median step) consumed by verify_law5_silicon_bands.py with candidate-independent frozen M1/M2/M3b boundaries, cold L1 + same-Engine L2 + transitive Spine DAG check & witnessed ACTIVE=268/268 gate"]
 
-    L2_HUB_RESOLVERS["L2_HUB_RESOLVERS (L2)\nhub/abi_resolver.py resolves CANN ABIs.\nHardware, feature, and checkpoint quantization resolution"]
-    L4_HUB_SPINE["L4_HUB_SPINE (L4)\nTrack A: hub/lowering.py builds physical plans, leaf_registry.py binds L3 leaves,\nand evaluator.py submits programs to the Engine. AG015-B roots leaf reachability at _DEFAULT_DESCRIPTORS.\nGraph rewrites and roofline estimates"]
+    L2_HUB_RESOLVERS["L2_HUB_RESOLVERS (L2)\nhub/abi/** (via hub/abi_resolver.py facade) resolves CANN ABIs.\nHardware, feature, and checkpoint quantization resolution"]
+    L4_HUB_SPINE["L4_HUB_SPINE (L4)\nTrack A: hub/lowering/** builds physical plans, leaf_registry.py binds L3 leaves,\nand evaluator.py submits programs to the Engine. AG015-B roots leaf reachability at _DEFAULT_DESCRIPTORS.\nGraph rewrites and roofline estimates"]
 
     subgraph RETIRED["Retired Shims & Legacy Modules (Excluded from AG015-A Runtime Graph)"]
         W0_RET["Wave 4B retired the Track B operator shell and three legacy registries.\nprediction/program/implementation_registry.py became the L4 binding table prediction/frontend/software_bindings.py.\nFive prediction/execution/ files retired or moved. runner.py, lazy_submit.py, lazy_dag.py, and state.py retired. split_barrier.py moved to prediction/runtime/split_barrier.py."]

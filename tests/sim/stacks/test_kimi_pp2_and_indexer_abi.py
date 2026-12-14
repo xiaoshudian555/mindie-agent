@@ -18,7 +18,7 @@ from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.abi_registry.vllm_ascend_csrc import SHARDED_QUANT_INDEXER_CANN_ALIAS
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver, resolve_abi_registry
-from mindie_agent.sim.hub.lowering import _compile_rank, _rank_inputs
+from mindie_agent.sim.hub.lowering import _bind_situ_mx, _compile_rank, _rank_inputs
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.leaf_specs import MatrixKernelSpec
 from mindie_agent.sim.ir.total_values import Slot
@@ -81,7 +81,7 @@ def test_kimi_a5_dcp_indexer_scores(
     for replica, nodes in graph.nodes_by_rank:
         ops = spine.expand_source_calls(invocation.graphs[replica], bound_case.runtime.kernels)
         merge = next(position for position, op in enumerate(ops) if op.op_id.endswith(".candidate_merge"))
-        entry = RankOps(replica, ops[:merge + 1])
+        entry = _bind_situ_mx(RankOps(replica, ops[:merge + 1]), environment.abi_snapshot, bound_case.model)
         kernels = tuple(_compile_rank(
             entry, nodes, environment.hardware, environment.stack_policy, environment.abi_snapshot,
             DefaultAbiCapabilityResolver(leaf_registry=spine.leaf_registry), graph, topology,
@@ -94,7 +94,7 @@ def test_kimi_a5_dcp_indexer_scores(
         elements = prod(scores.logical_shape)
         assert scores.dtype == values_dtype
         assert scores.physical_bytes == elements * item_bytes
-        assert indexer.declared_work.mte3_bytes == elements * (4 + item_bytes)
+        assert sum(port.physical_bytes for port in indexer.output_ports) == elements * (4 + item_bytes)
         leaf = spine.lower_kernel(indexer, environment.hardware).source
         score_store, = (
             access for stage, _ in leaf.stage_runs() for access in stage.hbm_accesses
@@ -106,7 +106,7 @@ def test_kimi_a5_dcp_indexer_scores(
         assert kernels[-1].validate_executable_abi().aclnn_symbol == "_merge_owner_prefix"
         score_input, = (port for port in prepare.input_ports if port.producer_port_name == scores.port_name)
         assert (score_input.dtype, score_input.physical_bytes) == (values_dtype, scores.physical_bytes)
-        assert prepare.declared_work.hbm_read_bytes == elements * (4 + item_bytes)
+        assert sum(port.physical_bytes for port in prepare.input_ports) == elements * (4 + item_bytes)
         assert not any(
             op.abi_binding.aclnn_symbol == symbols.Cast
             and any(port.producer_port_name == scores.port_name for port in op.input_ports)
@@ -154,7 +154,12 @@ def test_indexer_caller_scores_match_sealed_matrices(abi: str, cache_dtype: str,
             output for entry in entries for outputs in entry.allowed_output_tuples
             for output in outputs if output.startswith("sparse_values:")
         }
-        assert matrix_scores == ({f"sparse_values:{score_dtype}:ND"} if score_dtype else set())
+        expected_scores = (
+            {"sparse_values:fp32:ND", "sparse_values:bf16:ND"}
+            if arch == "A5" and abi == SHARDED_QUANT_INDEXER_CANN_ALIAS and score_dtype == "fp32"
+            else ({f"sparse_values:{score_dtype}:ND"} if score_dtype else set())
+        )
+        assert matrix_scores == expected_scores
     caller = SparseIndexerContract(
         query_tokens=1, scanned_rows=_CTX, index_heads=32, index_dim=128, abi=abi, cache_dtype=cache_dtype,
     )
@@ -172,7 +177,7 @@ def test_kimi_a3_pp2_latent_moe() -> None:
         "admission_mode": _PROBE, "layers": 3, "pp": 2, "tp": 2, "dp": 1, "ep": 2, "sp": False,
         "graph_capture_mode": "none",
     })
-    _, _, even_graph, physical = compile_origin_step(
+    spine, environment, even_graph, physical = compile_origin_step(
         case, StepRequest("decode", 1, 256, _EVEN_ROWS, scope="model", admission_mode=_PROBE),
     )
     physical.validate_executable_abis()
@@ -194,7 +199,8 @@ def test_kimi_a3_pp2_latent_moe() -> None:
             assert (down_kernel.spec.m, down_kernel.spec.k) == (_EVEN_ROWS, hidden)
             assert (up_kernel.spec.m, up_kernel.spec.n, up_kernel.spec.k) == (_EVEN_ROWS, hidden, latent)
             assert gather_kernel.output_ports[0].logical_shape == (_EVEN_ROWS, latent)
-            assert gather_kernel.declared_work.hccl_bytes == (_EVEN_ROWS // 2) * latent * dtype_bytes(case.model.activation_dtype)
+            gather_leaf = spine.lower_kernel(gather_kernel, environment.hardware).source
+            assert gather_leaf.total_work.hccl_bytes == (_EVEN_ROWS // 2) * latent * dtype_bytes(case.model.activation_dtype)
     assert stages == {0, 1}
     odd_request = StepRequest("decode", 1, 256, _ROWS, scope="model", admission_mode=_PROBE)
     odd_graph = CanonicalOriginSpine(case).resolve_invocation(odd_request).logical_graph
@@ -215,17 +221,15 @@ def test_kimi_a3_pp2_latent_moe() -> None:
             logits = by_id[caller + "_logits_view"]
             gather = by_id[caller + "_tp_gather"]
             trim = by_id[caller + "_output_trim"]
-            norm = by_id[prefix + ".latent_norm"]
             up = by_id[prefix + ".latent_up"]
+            quantize = by_id[prefix + ".latent_up.quantize"]
             assert order[down.op_id] < order[activation.op_id] < order[gather.op_id]
-            assert order[gather.op_id] < order[trim.op_id] < order[norm.op_id] < order[up.op_id]
+            assert order[gather.op_id] < order[trim.op_id] < order[quantize.op_id] < order[up.op_id]
             assert by_id[activation.data_deps[0]].data_deps == (down.op_id,)
             assert by_id[logits.data_deps[0]].data_deps == (prefix + ".router",)
-            quantize = by_id[prefix + ".latent_up.quantize"]
             assert up.data_deps == (quantize.op_id,)
-            assert quantize.data_deps == (norm.op_id,)
-            assert norm.data_deps == (trim.op_id,)
-            assert down.logical_outputs[0].shape == norm.logical_outputs[0].shape == (_ROWS, latent)
+            assert quantize.data_deps == (trim.op_id,)
+            assert down.logical_outputs[0].shape == quantize.logical_outputs[0].shape == (_ROWS, latent)
             assert activation.logical_outputs[0].shape == (2, latent)
             assert logits.logical_outputs[0].shape == (2, layer.num_experts)
             assert gather.logical_outputs[0].shape == (4, latent)

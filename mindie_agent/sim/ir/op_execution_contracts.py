@@ -243,6 +243,8 @@ class OpAttentionContract(OpAttentionFields):
             "noncausal": encode(self.noncausal), "region_csa": encode(self.region_csa),
             "sharded_fused_sort": encode(self.sharded_fused_sort),
             "unabsorbed_mla_prefill": encode(self.unabsorbed_mla_prefill),
+            "current_chunk_non_mla": encode(self.current_chunk_non_mla),
+            "sequences_include_query": encode(self.sequences_include_query),
             "cache_index_dtype": encode(self.cache_index_dtype), "attention": encode(self.attention),
             "basis": encode(self.basis), "cache_epilog": encode(self.cache_epilog),
             "cache_kind": encode(self.cache_kind), "cache_producer": encode(self.cache_producer),
@@ -285,8 +287,8 @@ class OpAttentionContract(OpAttentionFields):
             wire(self.logical_pairs), wire(self.softmax_scale), wire(self.cache_visible),
             wire(self.direct_cache_write), wire(self.do_rope), wire(self.index_candidate_filter), wire(self.inverse),
             wire(self.k_eq_v_runtime_cloned_v), wire(self.noncausal), wire(self.region_csa),
-            wire(self.sharded_fused_sort), wire(self.unabsorbed_mla_prefill), wire(self.cache_index_dtype),
-            wire(self.attention), wire(self.basis), wire(self.cache_epilog), wire(self.cache_kind),
+            wire(self.sharded_fused_sort), wire(self.unabsorbed_mla_prefill), wire(self.current_chunk_non_mla),
+            wire(self.sequences_include_query), wire(self.cache_index_dtype), wire(self.attention), wire(self.basis), wire(self.cache_epilog), wire(self.cache_kind),
             wire(self.cache_producer), wire(self.index_head_reduction), wire(self.kv), wire(self.kv_layout),
             wire(self.pool_key_indexer), wire(self.sparse_mode), wire(self.attention_contract),
             wire(self.attention_execution), wire(self.attention_tensor_view), wire(self.attention_traffic_plan),
@@ -343,6 +345,7 @@ class OpMoeContract:
     peer_counts: Slot[tuple[tuple[int, ...], ...]] = EMPTY_SLOT
     peer_rank: Slot[int] = EMPTY_SLOT
     peer_basis: Slot[op_enums.MoeRoutingBasis] = EMPTY_SLOT
+    router_topk_mode: Slot[op_enums.RouterTopkMode] = EMPTY_SLOT
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -373,7 +376,8 @@ class OpMoeContract:
             "source_assignment_partitions": encode(self.source_assignment_partitions),
             "source_assignments": encode(self.source_assignments),
             "expected_active_experts": encode(self.expected_active_experts), "zero_experts": encode(self.zero_experts),
-            "peer_counts": encode(self.peer_counts), "peer_rank": encode(self.peer_rank), "peer_basis": encode(self.peer_basis),
+            "peer_counts": encode(self.peer_counts), "peer_rank": encode(self.peer_rank),
+            "peer_basis": encode(self.peer_basis), "router_topk_mode": encode(self.router_topk_mode),
         }
 
     def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
@@ -390,7 +394,7 @@ class OpMoeContract:
             wire(self.moe_route), wire(self.megamoe_geometry), wire(self.routing_realization),
             wire(self.assignment_ledger), wire(self.source_assignment_partitions), wire(self.source_assignments),
             wire(self.expected_active_experts), wire(self.zero_experts), wire(self.peer_counts),
-            wire(self.peer_rank), wire(self.peer_basis),
+            wire(self.peer_rank), wire(self.peer_basis), wire(self.router_topk_mode),
         )
 
 EMPTY_OP_MOE_CONTRACT = OpMoeContract()
@@ -725,6 +729,8 @@ class OpPointwiseContract:
     norm_gamma_runtime_bytes: Slot[float] = EMPTY_SLOT
     norm_weight_offset: Slot[float] = EMPTY_SLOT
     hc_mult: Slot[int] = EMPTY_SLOT
+    hc_role: Slot[op_enums.HyperConnOpRole] = EMPTY_SLOT
+    vocab_mask: Slot[bool] = EMPTY_SLOT
     hidden_size: Slot[int] = EMPTY_SLOT
     reduction_width: Slot[int] = EMPTY_SLOT
 
@@ -738,6 +744,7 @@ class OpPointwiseContract:
             "norm_eps": encode(self.norm_eps),
             "norm_gamma_runtime_bytes": encode(self.norm_gamma_runtime_bytes),
             "norm_weight_offset": encode(self.norm_weight_offset), "hc_mult": encode(self.hc_mult),
+            "hc_role": encode(self.hc_role), "vocab_mask": encode(self.vocab_mask),
             "hidden_size": encode(self.hidden_size), "reduction_width": encode(self.reduction_width),
         }
 
@@ -800,6 +807,7 @@ class OpTokenWorkContract:
     selected_token_rows: Slot[float] = EMPTY_SLOT
     source_rows: Slot[float] = EMPTY_SLOT
     parameter_id: Slot[ParameterSelectorId] = EMPTY_SLOT
+    embedding_role: Slot[op_enums.EmbeddingRole] = EMPTY_SLOT
     patch_embed_kind: Slot[op_enums.PatchEmbedKind] = EMPTY_SLOT
     table_id: Slot[int] = EMPTY_SLOT
     selected_request_ids: tuple[str, ...] = ()
@@ -818,8 +826,8 @@ class OpTokenWorkContract:
             "logical_flops": encode(self.logical_flops),
             "selected_token_rows": encode(self.selected_token_rows),
             "source_rows": encode(self.source_rows), "parameter_id": encode(self.parameter_id),
-            "patch_embed_kind": encode(self.patch_embed_kind), "table_id": encode(self.table_id),
-            "selected_request_ids": encode(self.selected_request_ids),
+            "embedding_role": encode(self.embedding_role), "patch_embed_kind": encode(self.patch_embed_kind),
+            "table_id": encode(self.table_id), "selected_request_ids": encode(self.selected_request_ids),
             "media_tokens_by_request": encode(self.media_tokens_by_request),
             "selected_tokens_by_request": encode(self.selected_tokens_by_request),
         }

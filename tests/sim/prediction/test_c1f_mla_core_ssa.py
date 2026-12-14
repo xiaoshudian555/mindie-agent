@@ -391,8 +391,12 @@ def test_live_glm53_and_k31_mla_pipelines_preserve_single_source_request_geometr
     assert attn_ops
     assert any(k.occurrence_key[-1].endswith(("latent_attention0", "latent_attention_batch")) for k in kernels)
     single_mla = [op for op in attn_ops if op.op_id.endswith(".latent_attention0")]
-    assert all(op.local_shape[1] <= op.semantic_shape[1] for op in single_mla)
+    assert all(
+        op.execution.attention.context_rows.value <= sum(seq.context for seq in op.execution.attention.sequences)
+        for op in single_mla
+    )
     if model == "deepseek-v3.2":
         assert len(single_mla) == 1
-        assert single_mla[0].semantic_shape[1] == _CONTEXT_4K + 1
-        assert single_mla[0].local_shape[1] < single_mla[0].semantic_shape[1]
+        assert len(single_mla[0].local_shape) == 3
+        assert single_mla[0].execution.attention.sequences[0].context == _CONTEXT_4K + 1
+        assert single_mla[0].execution.attention.context_rows.value < single_mla[0].execution.attention.sequences[0].context

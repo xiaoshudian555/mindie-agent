@@ -25,7 +25,12 @@ from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec
 from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import OpPortContract, OpShardingContract
 from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
-from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
+from mindie_agent.sim.ir.op_execution_contracts import (
+    OpExecutionContract,
+    OpLoweringContract,
+    OpPointwiseContract,
+    OpTokenWorkContract,
+)
 from mindie_agent.sim.ir.op_extended_contracts import (
     CollectiveExecutionDeclaration,
     TransportExecutionDeclaration,
@@ -166,6 +171,7 @@ def vocab_mask_embedding(embedding: OpSpec) -> OpSpec:
         recipe="vocab_embedding_mask", shape=Slot.of((rows, hidden)),
         elements=rows * hidden, ops_per_element=0,
         read_bytes_override=Slot.of(rows * hidden * dtype_bytes(embedding.dtype) + rows),
+        execution=OpExecutionContract(pointwise=OpPointwiseContract(vocab_mask=Slot.of(True))),
     )
 
 
@@ -188,7 +194,10 @@ def vocab_embedding(
         op_id="embedding", deps=(gathered.op_id,), stage=0, layer=-1, requests=requests,
         phase=phase, dtype=dtype, family="embedding", recipe="embedding",
         elements=lookup_rows * hidden, ops_per_element=1, shape=Slot.of((lookup_rows, hidden)),
-        execution=OpExecutionContract(lowering=OpLoweringContract(native_kind=Slot.of(SymbolName("GatherV2")))),
+        execution=OpExecutionContract(
+            lowering=OpLoweringContract(native_kind=Slot.of(SymbolName("GatherV2"))),
+            token_work=OpTokenWorkContract(embedding_role=Slot.of("vocab")),
+        ),
         ports=OpPortContract(
             tensor_inputs=(
                 TensorGeometry(

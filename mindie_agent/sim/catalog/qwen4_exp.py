@@ -61,7 +61,7 @@ from mindie_agent.sim.ir.bindings import (
     PortName,
     parse_dtype_code,
 )
-from mindie_agent.sim.ir.domain_types import AxisName
+from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
 from mindie_agent.sim.ir.leaf_specs import CausalConvParams, RecurrentKernelSpec
 from mindie_agent.sim.ir.op_contracts import OpPortContract, OpShardingContract, PortBindingRecord
 from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
@@ -135,6 +135,10 @@ PLE_CONV_OPS_FACTOR = 2
 PLE_CONV_BIAS_OPS = 2
 PLE_GATE_NORM_OPS_PER_ELEM = 4.0
 PLE_GATE_BLEND_OPS_PER_ELEM = 2.0
+PLE_NGRAM_IDS_KERNEL = "_ple_ngram_ids_kernel"
+PLE_GATE_KERNEL = "_ple_gate_kernel"
+PLE_CONV_DECODE_KERNEL = "_ple_conv_decode_kernel"
+PLE_CONV_SPEC_KERNEL = "_ple_conv_spec_kernel"
 
 QWEN4_EXP_PLE_SOURCE: dict[str, str] = SourceRef(
     repository="vllm-project/vllm-ascend",
@@ -527,7 +531,10 @@ def lower_ple(
             dtype="fp32", family="engram_query", phase=mode, recipe="ple_ngram_ids",
             shape=Slot.of((padded_tokens, engram.lookups_per_token_per_table)),
             provenance=OpaqueProvenance.from_pairs((("columns_per_table", str(columns)),)),
-            execution=OpExecutionContract(token_work=OpTokenWorkContract(table_id=Slot.of(table.table_id), lookups=Slot.of(lookups))),
+            execution=OpExecutionContract(
+                token_work=OpTokenWorkContract(table_id=Slot.of(table.table_id), lookups=Slot.of(lookups)),
+                lowering=OpLoweringContract(native_kind=Slot.of(SymbolName(PLE_NGRAM_IDS_KERNEL))),
+            ),
         )
         ops.append(query)
         lookup = _build_ple_table_lookup_op(
@@ -577,7 +584,14 @@ def lower_ple(
             shape=Slot.of((padded_tokens, PLE_GATE_WRITE_HC_FACTOR * hc_mult * h)),
             read_bytes_override=Slot.of(gate_read),
             write_bytes_override=Slot.of(gate_write),
-            execution=OpExecutionContract(token_work=OpTokenWorkContract(table_id=Slot.of(table.table_id)), lowering=OpLoweringContract(invocation_class=Slot.of('vector'), vector_submode=Slot.of('outer_axis_reduction'), launched_blocks=Slot.of(gate_sched.launched_owners), active_aivs=Slot.of(gate_sched.active_owners))),
+            execution=OpExecutionContract(
+                token_work=OpTokenWorkContract(table_id=Slot.of(table.table_id)),
+                lowering=OpLoweringContract(
+                    native_kind=Slot.of(SymbolName(PLE_GATE_KERNEL)),
+                    invocation_class=Slot.of("vector"), vector_submode=Slot.of("outer_axis_reduction"),
+                    launched_blocks=Slot.of(gate_sched.launched_owners), active_aivs=Slot.of(gate_sched.active_owners),
+                ),
+            ),
         )
         gate = replace(gate, owner_schedule=Slot.of(gate_sched))
         conv_ports = OpPortContract()
@@ -599,6 +613,16 @@ def lower_ple(
                                                          tuple(stride * bits for stride in permuted.strides), bits)),
                 ),),
             )
+        is_spec_decode = mode == "verify" or any(
+            not v.padding and v.phase in {"decode", "verify"} and int(v.q_len) > 1 for v in views
+        )
+        conv_lowering = (
+            OpLoweringContract()
+            if mode == "prefill"
+            else OpLoweringContract(native_kind=Slot.of(SymbolName(
+                PLE_CONV_SPEC_KERNEL if is_spec_decode else PLE_CONV_DECODE_KERNEL
+            )))
+        )
         conv = vector_op(
             op_id=f"{prefix}.ple_short_conv_t{table.table_id}",
             deps=(gate.op_id, deps), stage=stage, layer=plan.index,
@@ -609,16 +633,19 @@ def lower_ple(
             read_bytes_override=Slot.of(conv_input + outer_residual + state_bytes),
             write_bytes_override=Slot.of(gated_output + state_bytes),
             ports=conv_ports,
-            execution=OpExecutionContract(kernels=Slot.of(KernelExecutionDeclarations(
-                recurrent=Slot.of(RecurrentKernelSpec(
-                    variant="causal_conv_prefill" if mode == "prefill" else "causal_conv_update",
-                    lengths=(padded_tokens,), dtype=parse_dtype_code(act_dtype), state_dtype=parse_dtype_code(act_dtype),
-                    causal_conv=Slot.of(CausalConvParams(
-                        hc_mult * h, conv_k, "varlen" if mode == "prefill" else "incremental",
-                        activation="none", state_history_slots=conv_k - 1, has_residual_add=True,
+            execution=OpExecutionContract(
+                lowering=conv_lowering,
+                kernels=Slot.of(KernelExecutionDeclarations(
+                    recurrent=Slot.of(RecurrentKernelSpec(
+                        variant="causal_conv_prefill" if mode == "prefill" else "causal_conv_update",
+                        lengths=(padded_tokens,), dtype=parse_dtype_code(act_dtype), state_dtype=parse_dtype_code(act_dtype),
+                        causal_conv=Slot.of(CausalConvParams(
+                            hc_mult * h, conv_k, "varlen" if mode == "prefill" else "incremental",
+                            activation="none", state_history_slots=conv_k - 1, has_residual_add=True,
+                        )),
                     )),
                 )),
-            ))),
+            ),
         )
         ops.extend([kv, gate, conv])
         last = conv.op_id

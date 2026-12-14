@@ -10998,7 +10998,6 @@ def _stage_b_probe_diffusion_hccl_and_vector(
     from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
     from mindie_agent.sim.ir.bindings import DTypeCode
     from mindie_agent.sim.ir.domain_types import AxisName
-    from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
     from mindie_agent.sim.ir.leaf_specs import (
         DiffusionBlockParams,
         DiffusionKernelSpec,
@@ -11115,13 +11114,11 @@ def _stage_b_probe_diffusion_hccl_and_vector(
         hw = resolve_hardware_env(case_a5.machine)
         vector = VectorPhysicsKernel()
         for label, symbol in (("pointwise", cann_symbols.Add), ("copy", "aclnnInplaceCopy")):
-            spec = VectorNormKernelSpec(variant="elementwise_generic", rows=16, width=1024)
+            spec = VectorNormKernelSpec(
+                variant="pointwise_alu" if label == "pointwise" else "tensor_move",
+                rows=16, width=1024,
+            )
             op = _stage_b_leaf_op(f"stage_b.{label}", "vector", symbol, spec)
-            op = replace(op, declared_work=ResourceWorkTerms(
-                aiv_ops_by_dtype=(("bf16", 16384),) if label == "pointwise" else (),
-                hbm_read_bytes=32768, hbm_write_bytes=32768,
-                mte2_aiv_bytes=32768, mte3_bytes=32768,
-            ))
             vector.build_program(op, hw)
         ring = VectorNormKernelSpec(variant="ring_attention_update", rows=256, width=128,
                                     num_heads=16, head_dim=128,

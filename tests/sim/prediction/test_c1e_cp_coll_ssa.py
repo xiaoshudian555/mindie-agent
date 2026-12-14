@@ -373,6 +373,6 @@ def test_ag025_migrated_files_clean_and_honest_retentions_exact() -> None:
     op_counts = Counter(item.path.as_posix() for item in opspecs)
     prefix = "mindie_agent/sim/prediction/frontend"
     assert (shape_counts[f"{prefix}/collective_builders.py"], op_counts[f"{prefix}/collective_builders.py"]) == (0, 0)
-    assert (shape_counts[f"{prefix}/context_parallel_geometry.py"], op_counts[f"{prefix}/context_parallel_geometry.py"]) == (9, 1)
-    assert (shape_counts[f"{prefix}/context_parallel_ops.py"], op_counts[f"{prefix}/context_parallel_ops.py"]) == (18, 4)
-    assert (shape_counts[f"{prefix}/context_parallel_attention.py"], op_counts[f"{prefix}/context_parallel_attention.py"]) == (9, 1)
+    assert (shape_counts[f"{prefix}/context_parallel_geometry.py"], op_counts[f"{prefix}/context_parallel_geometry.py"]) == (0, 0)
+    assert (shape_counts[f"{prefix}/context_parallel_ops.py"], op_counts[f"{prefix}/context_parallel_ops.py"]) == (0, 0)
+    assert (shape_counts[f"{prefix}/context_parallel_attention.py"], op_counts[f"{prefix}/context_parallel_attention.py"]) == (0, 0)

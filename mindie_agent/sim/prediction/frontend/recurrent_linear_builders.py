@@ -353,16 +353,20 @@ def _kda_prefill(
     if not beta_preprocessed:
         beta = _emit_vector(b, "linear_beta_sigmoid", (beta,), tokens * heads, KDA_BETA_OPS,
                         family="sigmoid", dtype="fp32", shape=Slot.of((tokens, heads)))
-    gated = _emit_vector(b, "delta_gates", (decay, beta), tokens * heads * dk, KDA_DECAY_OPS,
-                     dtype=dtype, shape=Slot.of((tokens, heads, dk)))
+    gated = _emit_vector(
+        b, "delta_gates", (decay, beta), tokens * heads * dk, KDA_DECAY_OPS,
+        dtype=dtype, shape=Slot.of((tokens, heads, dk)),
+        execution=OpExecutionContract(recurrent=OpRecurrentContract(dk=Slot.of(dk))),
+    )
     out_dtype = Slot.of(parse_dtype_code(dtype))
     ports = OpPortContract(tensor_outputs=(
         TensorGeometry(PortName("output"), out_dtype, Slot.of(shape)),
     ))
+    product_exec = replace(execution, lowering=replace(execution.lowering, native_kind=Slot.of(SymbolName("chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra"))))
     products = b.work(
         "chunk_products", (gated, *conv), shape, family="recurrent_local", dtype=dtype,
         flops=FLOPS_PER_MAC * KDA_PRODUCT_COUNT * pairs * heads * dk,
-        write=KDA_PRODUCT_COUNT * scores, execution=execution, ports=ports,
+        write=KDA_PRODUCT_COUNT * scores, execution=product_exec, ports=ports,
     )
     solved = b.work(
         "triangular_solve", (products,), (chunks, heads, chunk, chunk),
@@ -370,10 +374,11 @@ def _kda_prefill(
         flops=sum(min(chunk, length - start) ** KDA_SOLVE_COST_EXPONENT
                   for length in lengths for start in range(0, length, chunk)) * heads,
     )
+    wy_exec = replace(execution, lowering=replace(execution.lowering, native_kind=Slot.of(SymbolName("recompute_w_u_fwd_kernel"))))
     wy = b.work(
         "wy_transform", (solved,), shape, family="recurrent_local", dtype=dtype,
         flops=FLOPS_PER_MAC * pairs * heads * (dk + dv), read=scores,
-        write=active_tokens * heads * (dk + dv) * item, execution=execution, ports=ports,
+        write=active_tokens * heads * (dk + dv) * item, execution=wy_exec, ports=ports,
     )
     scan = b.work(
         "recurrent_scan0", (wy, *conv), shape, family="recurrent_scan",
@@ -641,8 +646,7 @@ def linear(
     recurrent_inputs: tuple[str, ...]
     conv_deps: tuple[str, ...]
     if kind == "gdn":
-        recover = runtime is not None and runtime.recover_ssm
-        if decode and dtype == "bf16" and (selected or recover and any(view.q_len > 1 for view in active)):
+        if decode and dtype == "bf16" and (selected or any(view.q_len > 1 for view in active)):
             return _gdn_decode(
                 b, tensors, views, deps, tokens, channels, keys, heads, dk, dv, tp, _gdn_options(options), runtime,
                 analytical_recipe="decode_recurrent_scan" if selected else "recurrent_scan0",

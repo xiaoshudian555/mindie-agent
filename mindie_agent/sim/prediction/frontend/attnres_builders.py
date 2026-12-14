@@ -17,10 +17,15 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from mindie_agent.sim.hub.abi_resolver import is_shipping_abi_available
 from mindie_agent.sim.ir.bindings import DTypeCode, PortName
-from mindie_agent.sim.ir.domain_types import NodeId, SymbolName
+from mindie_agent.sim.ir.domain_types import NodeId, OpFamilyId, SymbolName
 from mindie_agent.sim.ir.leaf_specs import AttnResParams, HyperConnKernelSpec
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import OpPortContract
-from mindie_agent.sim.ir.op_domain_contracts import DeclarationSource, TensorGeometry
+from mindie_agent.sim.ir.op_domain_contracts import (
+    DeclarationSource,
+    NativeCallDeclaration,
+    TensorGeometry,
+)
 from mindie_agent.sim.ir.op_execution_contracts import (
     NativeProgramExecution,
     OpExecutionContract,
@@ -29,12 +34,12 @@ from mindie_agent.sim.ir.op_execution_contracts import (
 from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
 from mindie_agent.sim.ir.provenance import OpaqueProvenance
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.prediction.structure_groups import declare_group
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.json_codec import declared_field, freeze_json
 from mindie_agent.sim.schema.json_wire import project_json
-from mindie_agent.sim.schema.operators import OpSpec
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -46,6 +51,7 @@ if TYPE_CHECKING:
     from mindie_agent.sim.schema.hardware import Hardware
     from mindie_agent.sim.schema.model import ModelSpec
     from mindie_agent.sim.schema.model_types import LayerPlan
+    from mindie_agent.sim.schema.operators import OpSpec
 
     _AttnResSource = dict[str, str | bool | dict[str, str]]
     _PointView = dict[str, int | str | Mapping[str, int | str | tuple[int, ...] | tuple[str, ...] | None]]
@@ -352,6 +358,18 @@ def _attnres_work(
                    mte3_bytes=float(writes), vector_ops=float(sum(work)))
 
 
+def _logical_role(phase: str) -> LogicalRole:
+    match phase:
+        case "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify":
+            return phase
+        case "draft_prefill":
+            return "draft"
+        case "denoise_step":
+            return "denoise"
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
+
+
 def attn_res_point(
     context: _AttnResContext, *, prefix_id: str, addend_id: str | None,
     bank_ids: Iterable[str | None], valid_blocks: int, write_slot: int | None,
@@ -417,16 +435,43 @@ def attn_res_point(
     requests = tuple(context["requests"]) if "requests" in context else ()
     raw_shipping_arch = context.get("attnres_shipping_arch")
     shipping_arch = raw_shipping_arch if raw_shipping_arch is not None else ""
-    op = OpSpec(
-        op_id=op_id, family="attn_res_prefix",
-        phase=mode, stage=context["stage"],
-        layer=context["layer"], requests=requests,
-        semantic_shape=output_shape,
-        local_shape=output_shape,
-        padded_shape=output_shape,
-        launch_shape=output_shape,
-        deps=deps, recipe=RECIPE, source_boundary="kernel",
-        dtype=context["model"].activation_dtype, precision_abi=EMPTY_SLOT,
+    source_decl = DeclarationSource(
+        name=NATIVE_KIND, repository=_CALLER_ASCEND_CALLER_REPOSITORY.repository,
+        path=_CALLER_MODELS_KIMI_K3_PY.relative_path, sha256=CALLER_SHA256,
+        symbol="AttnResFwd",
+    )
+    ssa = LogicalGraphBuilder(
+        layer_idx=context["layer"], role=_logical_role(mode),
+        stage=context["stage"], requests=requests,
+    )
+    ssa_inputs = tuple(
+        (
+            geom.port,
+            ssa.input(
+                geom.port.value, geom.shape.value, geom.dtype.value,
+                producer=geom.producer.value if geom.producer.present else None,
+            ),
+        )
+        for geom in inputs
+    )
+    ssa_call = NativeCallDeclaration(
+        abi_id=Slot.of(NATIVE_KIND), implementation=Slot.of(IMPLEMENTATION),
+        source=Slot.of(source_decl), inputs=tuple(inputs), outputs=tuple(outputs),
+        native_kinds=(NATIVE_KIND,),
+    )
+    ssa.native_vector(
+        ssa_inputs, family=OpFamilyId("attn_res_prefix"),
+        native_call=Slot.of(ssa_call), extra_deps=tuple(NodeId(dep) for dep in deps),
+        name=op_id, recipe=RECIPE,
+    )
+    (bridged,) = ssa.emit_op_spec_bridge()
+    op = replace(
+        bridged,
+        phase=mode,
+        deps=deps,
+        source_boundary="kernel",
+        dtype=context["model"].activation_dtype,
+        precision_abi=EMPTY_SLOT,
         layout="contiguous",
         coverage="complete_source_call",
         returns=("hidden_states", "prefix_out", "materialized"),
@@ -435,11 +480,7 @@ def attn_res_point(
             lowering=OpLoweringContract(
                 native_kind=Slot.of(SymbolName(NATIVE_KIND)),
                 implementation=Slot.of(IMPLEMENTATION),
-                source=Slot.of(DeclarationSource(
-                    name=NATIVE_KIND, repository=_CALLER_ASCEND_CALLER_REPOSITORY.repository,
-                    path=_CALLER_MODELS_KIMI_K3_PY.relative_path, sha256=CALLER_SHA256,
-                    symbol="AttnResFwd",
-                )),
+                source=Slot.of(source_decl),
                 program_execution=Slot.of(NativeProgramExecution(submitted_kernels=Slot.of(1))),
             ),
             kernels=Slot.of(KernelExecutionDeclarations(hyper_connection=Slot.of(HyperConnKernelSpec(

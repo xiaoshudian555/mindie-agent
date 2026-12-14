@@ -96,6 +96,9 @@ FIA_V3_ABI = next(template.abi_id for template in CANN_ATTENTION_TEMPLATES
 FIA_ABIS = frozenset({FIA_ABI, FIA_V3_ABI})
 GBSA_ABI = cann_symbols.GenericBlockSparseAttention
 _GBSA_SOFTMAX_OPS_PER_SCORE = 5
+_GBSA_SELECTION_MIN_RANK = 2
+_GBSA_QSA_POOL_RATIO = 4
+_GBSA_QSA_RESIDUAL_SLOTS = _GBSA_QSA_POOL_RATIO - 1
 C8_ABI = cann_symbols.KvQuantSparseFlashAttentionV2
 C8_V1_ABI = cann_symbols.KvQuantSparseFlashAttention
 C8_CANN_OPERATOR_ABI = cann_symbols.KvQuantSparseFlashAttentionVllm
@@ -845,6 +848,7 @@ def _s2_stream_caps(stages: list[LeafStageSpec]) -> tuple[PipeCapTerm, ...]:
 
 def _prefill_s2_pipeline(
     body: list[LeafStageSpec], depth: int, precision: ComputePrecision, *, critical_cells: int, tile_cells: int,
+    sync_indices: frozenset[int] = frozenset(),
 ) -> list[LeafStageSpec]:
     """Represent the preload ring with a fill, steady state and drain."""
     fill = _FIA_PREFILL_PRELOAD_SLOTS - 1
@@ -867,7 +871,7 @@ def _prefill_s2_pipeline(
         placement=tuple({place: None for stage in steady for place in stage.placement}),
         caps=_s2_stream_caps(steady),
         latency_ms=max(
-            sum(stage.latency_ms for stage in steady if stage.stage_id.endswith("_sync_next")),
+            sum(stage.latency_ms for idx, stage in enumerate(steady) if idx in sync_indices),
             sum(stage.latency_ms for stage in steady if stage.work.fixpipe_bytes
                 or any(access.copy_pipe == "fixpipe" for access in stage.hbm_accesses)),
             max(stage.latency_ms for stage in steady),
@@ -935,6 +939,70 @@ def _kv_rms_rope_cache_program(
     )
 
 
+def _gbsa_selected_pairs(sequences: tuple[tuple[int, int], ...], causal: bool, limit: int) -> int:
+    total = 0
+    for q, kv in sequences:
+        if q <= 0 or kv <= 0:
+            continue
+        if not causal:
+            total += q * (min(kv, limit) if limit else kv)
+            continue
+        ctx = max(0, kv - q)
+        if not limit or ctx + q <= limit:
+            total += q * ctx + q * (q + 1) // 2
+        elif ctx >= limit:
+            total += q * limit
+        else:
+            tri = limit - ctx
+            total += tri * ctx + tri * (tri + 1) // 2 + (q - tri) * limit
+    return total
+
+
+def _gbsa_io_bytes(op: PhysicalKernelOp, spec: AttentionKernelSpec, pairs: int) -> tuple[int, int]:
+    """Derive rank-local GBSA read and write byte totals from spec geometry and bound ports."""
+    out_bytes = ceil(spec.query_tokens * spec.num_q_heads * spec.v_head_dim * dtype_bytes(spec.output_dtype))
+    lse_bytes = spec.query_tokens * spec.num_q_heads * _FP32_BYTES if spec.return_lse else 0
+    write = out_bytes + lse_bytes if spec.query_tokens else 0
+    if not (spec.query_tokens and pairs):
+        return 0, write
+    query_bytes = ceil(spec.query_tokens * spec.num_q_heads * spec.head_dim * dtype_bytes(spec.query_dtype))
+    sel_ports = tuple(p for p in op.input_ports if p.dtype in {DTypeCode.INT32, DTypeCode.INT64} and len(p.logical_shape) >= _GBSA_SELECTION_MIN_RANK)
+    selection_bytes = (
+        ceil(op.logical_attrs.selection_index_read_bytes.value) if op.logical_attrs.selection_index_read_bytes.present
+        else sum(
+            p.logical_shape[0] * (p.logical_shape[-1] - _GBSA_QSA_RESIDUAL_SLOTS) * ceil(dtype_bytes(p.dtype))
+            if (len(p.logical_shape) == _GBSA_SELECTION_MIN_RANK and p.logical_shape[-1] > _GBSA_QSA_RESIDUAL_SLOTS
+                and p.logical_shape[-1] % _GBSA_QSA_POOL_RATIO == _GBSA_QSA_RESIDUAL_SLOTS)
+            else p.physical_bytes for p in sel_ports
+        )
+    )
+    kv_row_bytes = spec.num_kv_heads * (spec.head_dim + spec.v_head_dim) * dtype_bytes(spec.kv_dtype)
+    paged = spec.paged
+    if paged.present and paged.value.selection_lists:
+        kv_rows = len({addr for rows in paged.value.selection_lists for addr in rows})
+    elif spec.sequences:
+        if paged.present and paged.value.selected_tokens.present:
+            sel_limit = paged.value.selected_tokens.value
+        elif pairs >= _gbsa_selected_pairs(spec.sequences, spec.causal, 0):
+            sel_limit = 0
+        else:
+            lo, hi = 1, max((kv for _, kv in spec.sequences), default=1)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                lo, hi = (mid + 1, hi) if _gbsa_selected_pairs(spec.sequences, spec.causal, mid) < pairs else (lo, mid)
+            sel_limit = lo
+        per_seq = [
+            sum(min(min(kv, max(0, kv - q) + min(q, (t + 1) * _FIA_TILE)), sel_limit) if sel_limit
+                else min(kv, max(0, kv - q) + min(q, (t + 1) * _FIA_TILE)) for t in range(_ceil_div(q, _FIA_TILE)))
+            if spec.causal else _ceil_div(q, _FIA_TILE) * (min(kv, sel_limit) if sel_limit else kv)
+            for q, kv in spec.sequences if q > 0 and kv > 0
+        ]
+        kv_rows = max(per_seq, default=0) if (paged.present and paged.value.block_table) else sum(per_seq)
+    else:
+        kv_rows = pairs
+    return query_bytes + ceil(kv_rows * kv_row_bytes) + selection_bytes, write
+
+
 def _gbsa_program(op: PhysicalKernelOp, spec: AttentionKernelSpec, hw: ResolvedHardwareEnv) -> LeafExecutionProgram:
     """Schedule the selected QK and PV work with the rank-local sparse traffic."""
     abi = op.abi_binding
@@ -956,9 +1024,8 @@ def _gbsa_program(op: PhysicalKernelOp, spec: AttentionKernelSpec, hw: ResolvedH
     scores = pairs * spec.num_q_heads
     softmax_ops = _GBSA_SOFTMAX_OPS_PER_SCORE * scores
     output_elems = spec.query_tokens * spec.num_q_heads * spec.v_head_dim
-    declared = op.declared_work
     sector = arch.l2_sector_bytes
-    read, write = ceil(declared.hbm_read_bytes), ceil(declared.hbm_write_bytes)
+    read, write = _gbsa_io_bytes(op, spec, pairs)
     read_aligned, write_aligned = _align(read, sector), _align(write, sector)
     die = op.occurrence_key[2]
     stages = [
@@ -972,17 +1039,11 @@ def _gbsa_program(op: PhysicalKernelOp, spec: AttentionKernelSpec, hw: ResolvedH
             DirectionalHbmAccess(die, "write", write, write_aligned, 0, write_aligned, sector, write_aligned, "mte3"),
         ) if write else ()),
     ]
-    link_us = 0.0
-    if declared.hccl_bytes:
-        if not op.hccl_group.present or op.hccl_group.value.effective_rank_peak_gbps <= 0:
-            raise ModelingError("attention_communication_requires_resolved_fabric_group")
-        stages.append(LeafStageSpec("context_parallel_exchange", ResourceWorkTerms(hccl_bytes=declared.hccl_bytes)))
-        link_us = declared.hccl_bytes / (op.hccl_group.value.effective_rank_peak_gbps * 1000)
     total = _total(stages, precision)
     compute_us = max((qk + pv) / (hw.native_cube_peak_tflops(precision) * 1e6),
                      total.vector_time_us(dict(hw.vector_peaks_tflops)))
     hbm_us = max(read_aligned / (arch.hbm_read_gbps * 1000), write_aligned / (arch.hbm_write_gbps * 1000))
-    bound = TheoreticalLowerBound(compute_us, hbm_us, link_us, l_star_us=max(compute_us, hbm_us, link_us))
+    bound = TheoreticalLowerBound(compute_us, hbm_us, 0.0, l_star_us=max(compute_us, hbm_us))
     capture = op.capture_eligibility.value_or(CaptureEligibility(
         op.capture_mode != "eager", op.capture_mode,
         "eager_host_dispatch" if op.capture_mode == "eager" else "aclgraph_replay",
@@ -1330,6 +1391,8 @@ class _AttentionPhysics:
             scale_hits = min(hit, max(hit - payload, scales - unique_scales, 0))
             return ((payload, hit - scale_hits, payload_port), (scales, scale_hits, scale_port))
 
+        handoff_sync_indices: set[int] = set()
+
         def handoff(name: str, size: int, input_bytes: int, via_gm: bool, read_name: str) -> None:
             if not size:
                 return
@@ -1349,6 +1412,7 @@ class _AttentionPhysics:
             sync_ms = s2_depth * paired_sync_ms * (0.5 if via_gm else 1)
             if sync_ms:
                 compute(f"{name}_sync", latency_ms=sync_ms)
+                handoff_sync_indices.add(len(stages) - 1)
             if via_gm:
                 memory(read_name, size, vector=True, hit=size if workspace_fits_l2 else 0)
 
@@ -1585,16 +1649,7 @@ class _AttentionPhysics:
             compute("flashdecode_merge", vector=partial_rows * (2 * spec.v_head_dim + _SPLIT_MERGE_SCALAR_OPS))
         memory("output", out_bytes + lse_bytes, write=True,
                parts=((out_bytes, 0, output_port), (lse_bytes, 0, lse_port)))
-        comm = op.declared_work.hccl_bytes
         link_us = 0.0
-        if comm:
-            if not op.hccl_group.present:
-                raise ValueError("attention_communication_requires_resolved_fabric_group")
-            comm_group = op.hccl_group.value
-            if comm_group.fabric_tier == "infer" or comm_group.effective_rank_peak_gbps <= 0:
-                raise ValueError("attention_communication_requires_resolved_fabric_group")
-            compute("context_parallel_exchange", hccl_bytes=comm)
-            link_us = comm / (comm_group.effective_rank_peak_gbps * 1000)
         ports = op.output_ports or (TensorPortContract(
             "output", "TND", parse_dtype_code(spec.output_dtype),
             (spec.query_tokens, spec.num_q_heads, spec.v_head_dim),
@@ -1620,6 +1675,7 @@ class _AttentionPhysics:
             total = _total(stages, precision)
             stages[s2_start:s2_end] = _prefill_s2_pipeline(
                 stages[s2_start:s2_end], s2_depth, precision, critical_cells=critical_cells, tile_cells=s1 * s2,
+                sync_indices=frozenset(idx - s2_start for idx in handoff_sync_indices if s2_start <= idx < s2_end),
             )
             edges = [SyncEdge(a.stage_id, b.stage_id) for a, b in pairwise(stages)]
         elif decode_schedule and s2_depth >= _S2_PIPELINE_SLOTS and not stage_links:

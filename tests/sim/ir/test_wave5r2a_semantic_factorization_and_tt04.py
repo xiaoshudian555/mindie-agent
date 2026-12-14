@@ -50,6 +50,7 @@ from mindie_agent.sim.ir.op_semantics import (
     SpeculationSamplingSemantics,
     TopkScoreSelector,
     TransferOffloadSemantics,
+    VectorSemantics,
 )
 from mindie_agent.sim.ir.provenance import EMPTY_PROVENANCE, OpaqueProvenance
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
@@ -110,6 +111,7 @@ FAMILIES: tuple[tuple[OpAlgebraicSemantics, OpAlgebraicSemantics], ...] = (
         CollectiveSemantics("allreduce", "tp", (1, 0), Slot.of(REDUCTION)),
     ),
     (TRANSFER, replace(TRANSFER, physical_refinement=Slot.of(OneHopDirectDma()))),
+    (VectorSemantics((), (), (), independent_rows=0), VectorSemantics((), (), (), independent_rows=4)),
 )
 
 
@@ -121,11 +123,11 @@ def example_op() -> OpSpec:
 
 
 def test_all_algebraic_semantics_families_are_exercised() -> None:
-    assert len(FAMILIES) == len(get_args(OpAlgebraicSemantics)) == 12
+    assert len(FAMILIES) == len(get_args(OpAlgebraicSemantics)) == 13
     assert {type(value) for value, _ in FAMILIES} == set(get_args(OpAlgebraicSemantics))
     assert {value.family_tag for value, _ in FAMILIES} == OP_SEMANTICS_FAMILY_TAGS
     base = example_op()
-    assert len({canonical_sha256(base.with_semantics(value).semantic_projection()) for value, _ in FAMILIES}) == 12
+    assert len({canonical_sha256(base.with_semantics(value).semantic_projection()) for value, _ in FAMILIES}) == 13
 
 
 @pytest.mark.parametrize(("value", "changed"), FAMILIES, ids=[value.family_tag for value, _ in FAMILIES])

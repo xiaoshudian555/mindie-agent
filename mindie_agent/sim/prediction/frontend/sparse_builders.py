@@ -21,6 +21,7 @@ from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import BufferName, DTypeFlops, PortName, SymbolName
 from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
 from mindie_agent.sim.ir.leaf_specs import SparseIndexerKernelSpec
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import (
     CachePageGeometry,
     CacheRepresentation,
@@ -42,6 +43,7 @@ from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclaration
 from mindie_agent.sim.ir.provenance import OpaqueProvenance
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 from mindie_agent.sim.prediction.operators.sparse_indexer.leaf import ARCH22_TOPK_LIMIT
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder, SsaBridgePhase
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
@@ -391,6 +393,18 @@ def _topk_comparisons(
 _DEFAULT_HEAD_DIM = 128
 
 
+def _sparse_ssa_phase(phase: str) -> tuple[LogicalRole, SsaBridgePhase]:
+    if phase == "draft_prefill":
+        return "draft", "draft_prefill"
+    if phase == "denoise_step":
+        return "denoise", "denoise_step"
+    match phase:
+        case "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify":
+            return phase, phase
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
+
+
 def make_bf16_lightning_op(
     *, query_rows: int | None = None, context: int | None = None,
     op_id: str = "lightning_indexer", deps: Iterable[str] = (),
@@ -518,15 +532,26 @@ def make_bf16_lightning_op(
             mte2_aiv_bytes=weight_bytes + metadata_bytes, mte3_bytes=output_bytes,
         )),
     )
-    return OpSpec(
-        op_id=op_id, family="lightning_indexer", phase=phase, stage=stage,
-        layer=layer, requests=tuple(requests), deps=tuple(deps), stream=stream,
-        semantic_shape=shape, local_shape=shape, padded_shape=shape,
-        launch_shape=shape, flops=qk_flops, matrix_flops_typed=(DTypeFlops(DTypeCode.BF16, qk_flops),),
+    role, bridge_phase = _sparse_ssa_phase(phase)
+    idx_builder = LogicalGraphBuilder(
+        layer_idx=layer, role=role, stage=stage, requests=tuple(requests),
+    )
+    q_val = idx_builder.input("query", shape, DTypeCode.BF16)
+    k_val = idx_builder.input("key", (sum(key_pages), page_size, kv_heads, head_dim), DTypeCode.BF16)
+    w_val = idx_builder.input("weights", (rows, heads), parse_dtype_code(weight_dtype))
+    idx_builder.sparse_indexer(
+        q_val, k_val, kind="lightning_indexer", spec=kernel, output_dtype=Slot.of(DTypeCode.INT32),
+        native_call=Slot.of(native_call), extra_inputs=((PortName("weights"), w_val),),
+        name=op_id, recipe=BF16_V2_RECIPE, stream=stream,
+    )
+    (bridged,) = idx_builder.emit_op_spec_bridge(phase=bridge_phase)
+    return replace(
+        bridged, phase=phase, deps=tuple(deps),
+        flops=qk_flops, matrix_flops_typed=(DTypeFlops(DTypeCode.BF16, qk_flops),),
         hbm_bytes=read_bytes + output_bytes, mte2_bytes=read_bytes,
         mte3_bytes=output_bytes, vector_ops=vector_ops,
-        recipe=BF16_V2_RECIPE, dtype="bf16", layout="TND/PA_BBND", precision_abi=EMPTY_SLOT,
-        source_boundary="kernel", coverage="bf16_li_mechanism_program",
+        dtype="bf16", layout="TND/PA_BBND", source_boundary="kernel",
+        coverage="bf16_li_mechanism_program",
         ports=OpPortContract(
             layout_query=Slot.of("TND"), layout_key=Slot.of("PA_BBND"),
             native_tensor_view=Slot.of(query_port), tensor_inputs=native_call.inputs,

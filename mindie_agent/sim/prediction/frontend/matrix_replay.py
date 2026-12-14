@@ -143,8 +143,11 @@ def _weight_port(op: OpSpec, spec: MatrixKernelSpec, banks: int) -> TensorPortCo
     )
 
 
-def _spec(op: OpSpec, matrix: MatrixExecutionDeclaration) -> MatrixKernelSpec:
-    m, n, k = op.local_shape
+def _spec(
+    op: OpSpec, matrix: MatrixExecutionDeclaration, *,
+    dims: tuple[int, int, int] | None = None, padded_m_override: int | None = None,
+) -> MatrixKernelSpec:
+    m, n, k = dims if dims is not None else op.local_shape
     lowering = op.execution.lowering
     quant = op.quant
     tiling = matrix.tiling.value_or(MatrixTilingDeclaration())
@@ -158,7 +161,8 @@ def _spec(op: OpSpec, matrix: MatrixExecutionDeclaration) -> MatrixKernelSpec:
     grouped = matrix.grouped
     if is_grouped and not grouped.present:
         grouped = Slot.of(GroupedMatrixParams(
-            group_rows=rows, allocated_rows=m, group_list=rows, group_list_type="count",
+            group_rows=rows, allocated_rows=matrix.matrix_capacity_rows.value_or(m),
+            group_list=rows, group_list_type="count",
         ))
     activation_scale = quant.activation_scale_format.text_or("")
     weight_scale = quant.weight_scale_format.text_or(
@@ -172,9 +176,15 @@ def _spec(op: OpSpec, matrix: MatrixExecutionDeclaration) -> MatrixKernelSpec:
             act_mx_scaled=activation_scale in {"e8m0", "fp8_e8m0"},
             weight_mx_scaled=weight_scale in {"e8m0", "fp8_e8m0"},
         ))
+    padded_m = (
+        padded_m_override if padded_m_override is not None
+        else matrix.matrix_capacity_rows.value
+        if matrix.matrix_capacity_rows.present and matrix.matrix_capacity_rows.value > m
+        else (op.padded_shape[0] if op.padded_shape else m)
+    )
     return MatrixKernelSpec(
         variant=matrix.variant.value_or("grouped_gemm" if is_grouped else "dense_gemm"), m=m, n=n, k=k,
-        padded_m=op.padded_shape[0] if op.padded_shape else m,
+        padded_m=padded_m,
         dtype_a=quant.activation_format.value if quant.activation_format.present else parse_dtype_code(op.dtype),
         dtype_b=parse_dtype_code(quant.weight_format.text_or(op.dtype)),
         compute_dtype=parse_dtype_code(quant.compute_format.text_or(op.dtype)),
@@ -214,7 +224,13 @@ class MatrixReplayRecipe:
         matrix = op.execution.matrix.value_or(MatrixExecutionDeclaration())
         if matrix.native_matrix_mode.text_or("") == "k_axis":
             return self._lower_k_groups(op, matrix, context)
-        spec = _spec(op, matrix)
+        return self._lower_matrix_op(op, matrix, dp, context)
+
+    def _lower_matrix_op(
+        self, op: OpSpec, matrix: MatrixExecutionDeclaration, dp: DatapathCapabilitySpec,
+        context: RecipeContext, *, dims: tuple[int, int, int] | None = None, padded_m: int | None = None,
+    ) -> KernelProgram:
+        spec = _spec(op, matrix, dims=dims, padded_m_override=padded_m)
         symbol_slot = op.execution.lowering.aclnn_symbol
         native_symbol = symbol_slot.value.value if symbol_slot.present else ""
         if spec.grouped.present:
@@ -274,10 +290,16 @@ class MatrixReplayRecipe:
         lengths = matrix.group_list_values.value_or(())
         if not lengths or sum(lengths) != k:
             raise ModelingError("matrix_replay_k_groups_must_partition_inner_dimension")
+        dp = context.datapath
+        if not isinstance(dp, DatapathCapabilitySpec):
+            raise ModelingError("matrix_replay_requires_operator_and_datapath")
+        stripped_matrix = replace(
+            matrix, native_matrix_mode=EMPTY_SLOT, group_list_values=EMPTY_SLOT,
+            grouped=EMPTY_SLOT, variant=EMPTY_SLOT,
+        )
         execution = replace(
             op.execution,
-            matrix=Slot.of(replace(matrix, native_matrix_mode=EMPTY_SLOT, group_list_values=EMPTY_SLOT,
-                                   grouped=EMPTY_SLOT, variant=EMPTY_SLOT)),
+            matrix=Slot.of(stripped_matrix),
             lowering=replace(op.execution.lowering, matrix_groups=EMPTY_SLOT, aclnn_symbol=EMPTY_SLOT),
         )
         ports = replace(op.ports, tensor_inputs=tuple(
@@ -286,12 +308,11 @@ class MatrixReplayRecipe:
         for index, width in enumerate(lengths):
             if not width:
                 continue
-            shape = (m, n, width)
             part = replace(
-                op, op_id=f"{op.op_id}.k{index}", family="gemm", local_shape=shape,
-                padded_shape=shape, execution=execution, ports=ports,
+                op, op_id=f"{op.op_id}.k{index}", family="gemm", execution=execution, ports=ports,
             )
-            calls.append(self.lower(replace(context, op=part, setup_ms=0, minimum_ms=0)))
+            slice_context = replace(context, op=part, setup_ms=0, minimum_ms=0)
+            calls.append(self._lower_matrix_op(part, stripped_matrix, dp, slice_context, dims=(m, n, width), padded_m=m))
         return KernelProgram((
             Stage("setup", latency=context.setup_ms),
             Stage("groups", after=("setup",), program=Slot.of(ParallelProgram(tuple(calls)))),

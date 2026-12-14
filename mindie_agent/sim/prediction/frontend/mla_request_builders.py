@@ -19,11 +19,13 @@ from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.catalog.cache import packed_region_row_bytes
 from mindie_agent.sim.catalog.context_parallel import owned_positions
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import PortName, SymbolName
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import (
     AttentionTensorView,
     AttentionTrafficPlan,
+    OpPortContract,
     RequestShapeRecord,
     SequenceLengthPair,
 )
@@ -59,6 +61,7 @@ from mindie_agent.sim.prediction.memory_traffic import (
     TrafficPlan,
     plan_attention_traffic,
 )
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 
 if TYPE_CHECKING:
@@ -105,6 +108,18 @@ if TYPE_CHECKING:
             self, op: OpSpec, /, *, selection: Selection, view: RequestView,
             views: Sequence[RequestView], plan: LayerPlan, parallel: ParallelSpec,
         ) -> OpSpec: ...
+
+
+def _logical_role(phase: str) -> LogicalRole:
+    match phase:
+        case "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify":
+            return phase
+        case "draft_prefill":
+            return "draft"
+        case "denoise_step":
+            return "denoise"
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
 
 
 def _plan_rank_attention_traffic(
@@ -180,10 +195,20 @@ def _shape(value: tuple[FrozenJsonValue, ...] | list[JsonValue] | None) -> tuple
     return ()
 
 
-def _tensor_view(port: str, extent: tuple[int, ...], dtype: str) -> Slot[TensorGeometry]:
+_TURBOQUANT_KV_DTYPE = "turboquant_4bit_nc"
+
+
+def _resolve_kv_tensor_dtype(dtype: str) -> DTypeCode:
+    if dtype.strip().lower() == _TURBOQUANT_KV_DTYPE:
+        return DTypeCode.INT4
+    return parse_dtype_code(dtype)
+
+
+def _tensor_view(port: str, extent: tuple[int, ...], dtype: str | DTypeCode) -> Slot[TensorGeometry]:
     if not extent:
         return EMPTY_SLOT
-    return Slot.of(TensorGeometry(PortName(port), dtype=Slot.of(DTypeCode(dtype)), shape=Slot.of(extent)))
+    code = dtype if isinstance(dtype, DTypeCode) else DTypeCode(dtype)
+    return Slot.of(TensorGeometry(PortName(port), dtype=Slot.of(code), shape=Slot.of(extent)))
 
 
 def _append_mla_request(
@@ -278,10 +303,13 @@ def _append_mla_request(
             raw_key_shape = spec.get("cache_head_shape")
             key_shape = _shape(raw_key_shape) if isinstance(raw_key_shape, (tuple, list)) else ()
             cache_dtype = spec.get("cache_dtype")
+            key_dtype = _resolve_kv_tensor_dtype(
+                cache_dtype if isinstance(cache_dtype, str) else quant.kv_dtype,
+            )
             tensor_view = Slot.of(AttentionTensorView(
                 kind=Slot.of(op_enums.parse_attention_view_kind(view_kind)),
                 query=_tensor_view("query", query_shape, model.activation_dtype),
-                key=_tensor_view("key", key_shape, cache_dtype if isinstance(cache_dtype, str) else quant.kv_dtype),
+                key=_tensor_view("key", key_shape, key_dtype),
                 output=_tensor_view("output", output_shape, model.activation_dtype),
                 operands=(_tensor_view("query_rope", rope_shape, model.activation_dtype).value,)
                 if rope_shape else (),
@@ -316,20 +344,44 @@ def _append_mla_request(
     generic_schedule = replace(
         traffic_plan, sequences=(SequenceLengthPair(q_eff, max(0, vis_keys)),),
     ) if is_generic_decode else None
-    work: _MlaWork = b.work
-    last = work(
-        f"latent_attention{orig_idx}", deps,
-        (q_eff, view.kv_len, attn_heads, eff_qk_dim, eff_v_dim),
-        flops=flops,
-        vector=SOFTMAX_VECTOR_OPS_PER_PAIR * local_pairs * attn_heads,
-        read=kv_mte2_component + rec["selection_reads"] + q_read,
-        hbm_read=kv_hbm_component + rec["selection_reads"] + q_read,
-        write=out_write, family="attention",
+    out_dt = parse_dtype_code(model.compute_dtype)
+    q_dt = parse_dtype_code(model.activation_dtype)
+    kv_dt = parse_dtype_code(_resolve_kv_tensor_dtype(quant.kv_dtype))
+    req_phase = b.common["phase"]
+    req_tuple = (view.request_id,) if mode == "mixed" else b.common["requests"]
+    ssa = LogicalGraphBuilder(
+        layer_idx=b.common["layer"], role=_logical_role(req_phase),
+        stage=b.common["stage"], requests=req_tuple,
     )
-    ops: list[OpSpec] = b.ops
-    op = ops[-1]
-    execution = op.execution
-    ports = op.ports
+    kv_heads = attn_heads if view_unabsorbed else 1
+    q_val = ssa.input("q", (q_eff, attn_heads, eff_qk_dim), q_dt)
+    k_val = ssa.input("k", (local_rows, kv_heads, eff_qk_dim), kv_dt)
+    v_val = ssa.input("v", (local_rows, kv_heads, eff_v_dim), kv_dt)
+    ssa.attention(
+        q_val, k_val, v_val, kind="attention", v_head_dim=eff_v_dim,
+        output_dtype=Slot.of(out_dt), global_kv_rows=Slot.of(view.kv_len),
+        name=f"{b.prefix}.latent_attention{orig_idx}", recipe=f"latent_attention{orig_idx}",
+    )
+    (bridged,) = ssa.emit_op_spec_bridge()
+    execution = bridged.execution
+    req_shapes = (
+        (RequestShapeRecord(view.request_id, (q_eff, view.context)),)
+        if (mode == "mixed" and eff_cp == 1 and parallel.pcp == 1 and plan.cache_kind == "dense" and not topk)
+        else ()
+    )
+    ports = (
+        OpPortContract(
+            tensor_inputs=bridged.ports.tensor_inputs,
+            tensor_outputs=bridged.ports.tensor_outputs,
+            output_layout=bridged.ports.output_layout,
+            request_shapes=req_shapes,
+        )
+        if view_unabsorbed
+        else OpPortContract(
+            output_layout=bridged.ports.output_layout,
+            request_shapes=req_shapes,
+        )
+    )
     geometry = Slot.of(AttentionIndexGeometry(
         query_rows=Slot.of(q_eff), context_rows=Slot.of(view.context), logical_heads=Slot.of(attn_heads),
         head_dim=Slot.of(eff_qk_dim), index_width=Slot.of(plan.index_dim), top_k=Slot.of(plan.index_topk),
@@ -338,6 +390,7 @@ def _append_mla_request(
     physical_heads = head_contract.physical_heads if head_contract is not None else None
     attention = replace(
         execution.attention,
+        kv_layout=EMPTY_SLOT,
         query_rows=Slot.of(q_eff), context_rows=Slot.of(local_rows), heads=Slot.of(attn_heads),
         head_dim=Slot.of(eff_qk_dim), v_head_dim=Slot.of(eff_v_dim), kv_lora_rank=Slot.of(latent_dim),
         noncausal=Slot.of(plan.noncausal_attention or history_only), compress_ratio=Slot.of(
@@ -348,6 +401,7 @@ def _append_mla_request(
         selection_index_read_bytes=Slot.of(float(rec["selection_reads"])) if topk else EMPTY_SLOT,
         latent_attention_schedule=Slot.of(generic_schedule) if generic_schedule is not None else EMPTY_SLOT,
         unabsorbed_mla_prefill=Slot.of(view_unabsorbed),
+        sequences_include_query=Slot.of(True),
         mla_head_padding=Slot.of(MatrixProjectionGeometry(
             logical_heads=Slot.of(local_heads), physical_heads=Slot.of(physical_heads),
         )) if type(physical_heads) is int else EMPTY_SLOT,
@@ -365,18 +419,28 @@ def _append_mla_request(
         pcp_sparse_prefill=Slot.of(True)
         if topk and plan.cache_kind == "dense" and view.phase == "prefill" and parallel.pcp > 1 else EMPTY_SLOT,
     )
-    if mode == "mixed":
-        if eff_cp == 1 and parallel.pcp == 1 and plan.cache_kind == "dense" and not topk:
-            ports = replace(ports, request_shapes=(RequestShapeRecord(view.request_id, (q_eff, view.context)),))
-        op = replace(op, requests=(view.request_id,))
-    ops[-1] = replace(
-        op, local_shape=(q_eff, local_rows, attn_heads, eff_qk_dim, eff_v_dim), ports=ports,
+    mte2_read = kv_mte2_component + rec["selection_reads"] + q_read
+    hbm_read = kv_hbm_component + rec["selection_reads"] + q_read
+    op = replace(
+        bridged,
+        phase=req_phase,
+        deps=deps,
+        dtype=model.compute_dtype,
+        layout="contiguous",
+        flops=flops,
+        vector_ops=SOFTMAX_VECTOR_OPS_PER_PAIR * local_pairs * attn_heads,
+        hbm_bytes=hbm_read + out_write,
+        mte2_bytes=mte2_read,
+        mte3_bytes=out_write,
+        ports=ports,
         execution=replace(
             execution, attention=attention, lowering=lowering, kernels=Slot.of(kernels),
             memory=replace(execution.memory, kv_row_bytes=Slot.of(kv_row_b)),
         ),
-        sharding=replace(op.sharding, cp=Slot.of(eff_cp)),
+        sharding=replace(bridged.sharding, cp=Slot.of(eff_cp)),
     )
+    last = b.add(op)
+    ops: list[OpSpec] = b.ops
     if offload_info:
         offload_op = ops[-1]
         memory = offload_op.execution.memory

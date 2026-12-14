@@ -507,6 +507,8 @@ def test_c1i_typed_feature_essence_and_software_fields_take_precedence() -> None
     assert stripped.engine_feature_essence.value.sequence_parallel.enabled is False
 
 
+# Compiles both A5+A3 16L MTP3+SP plans (~10s local / >15s tier0 budget under A3 farm concurrency).
+@pytest.mark.case_timeout(60)
 def test_c1i_glm53_a5_and_a3_mtp3_sp_affine_legalization_and_work_conservation() -> None:
     a5_case = api.compose_case("glm-5.3-flash", _A5, options={
         "admission_mode": _PROBE,

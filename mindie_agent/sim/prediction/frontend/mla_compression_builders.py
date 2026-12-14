@@ -424,7 +424,9 @@ def compressor(
     )
     rotary_rows = tokens if c2_gated_ring else valid_rows
     rotated = normalized
-    if do_rope:
+    # Upstream ``vllm_ascend/attention/dsa_v4.py:Compressor.forward`` runs
+    # ``aclnnCompressor`` without a separate post-compressor rotary launch.
+    if do_rope and not (fused and comp_kind == WEIGHTED_POOL_COMPRESSOR):
         rope_dim = plan.qk_rope_head_dim
         if partial_rotary is not None and act_dtype == "bf16":
             declare_rotary: _DeclareRotary = partial_rotary.module.declare
@@ -468,6 +470,8 @@ def compressor(
         coverage={"kind": "complete_subgraph",
                   "limitations": ["native_output_capacity_not_equal_valid_completed_rows",
                                   "native_dispatch_and_scalar_flags_not_observed"]},
+        # Shipping fused aclnnCompressor owns wkv/wgate, pooling and norm in one launch.
+        native_fusion_eligible=fused and gated and comp_kind == WEIGHTED_POOL_COMPRESSOR,
     )
     # Some callers branch here: index projection consumes normalized pre-RoPE
     # latent, while cache insertion consumes the separately rotated value.

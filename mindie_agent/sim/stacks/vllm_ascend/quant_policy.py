@@ -138,6 +138,7 @@ from .profiles import (
 from .speculative import (
     DEFAULT_MAX_NUM_SEQS,
     ZERO_NEURAL_DRAFT_METHODS,
+    RecoverSsmKvTransfer,
     list_speculative_companions,
     resolve_speculative_companion,
     validate_recover_ssm_eligibility,
@@ -230,8 +231,9 @@ _W4A8_TAGS = frozenset({
 })
 _FLATQUANT_TAGS = frozenset({"W4A4_FLATQUANT_DYNAMIC", "FLATQUANT", "ACLNNFLATQUANTV2"})
 _W4A4_INT_TAGS = frozenset({"W4A4_DYNAMIC", "W4A4"}) | _FLATQUANT_TAGS
+_W8A16_TAGS = frozenset({"W8A16", "W8A16_DYNAMIC", "W8A16_AWQ", "W8A16_GPTQ"})
 _W4A16_TAGS = frozenset({
-    "W4A16", "W4A16_DYNAMIC", "W4A16_AWQ", "W4A16_GPTQ", "W8A16_GPTQ", "W4A16_COMPRESSED",
+    "W4A16", "W4A16_DYNAMIC", "W4A16_AWQ", "W4A16_GPTQ", "W4A16_COMPRESSED",
 })
 
 _MXFP8_KV_TAGS = frozenset({
@@ -270,6 +272,7 @@ _PROJECTION_PRESET_TAGS: Mapping[str, tuple[str, str]] = MappingProxyType({
     "w4a8_mxfp": ("W8A8_MXFP8", "W4A8_MXFP"),
     "w4a4_mxfp4": ("W4A4_MXFP4", "W4A4_MXFP4"),
     "w4a4": ("W4A4_FLATQUANT_DYNAMIC", "W4A4_FLATQUANT_DYNAMIC"),
+    "w4a4_dynamic": ("W4A4_DYNAMIC", "W4A4_DYNAMIC"),
     "w4a4_flatquant_dynamic": ("W4A4_FLATQUANT_DYNAMIC", "W4A4_FLATQUANT_DYNAMIC"),
     "nvfp4": ("NVFP4", "NVFP4"),
     "fp8": ("FP8_DYNAMIC", "FP8_DYNAMIC"),
@@ -280,6 +283,7 @@ _PROJECTION_PRESET_TAGS: Mapping[str, tuple[str, str]] = MappingProxyType({
     "w8a8_dynamic": ("W8A8_DYNAMIC", "W8A8_DYNAMIC"),
     "w8a8_static": ("W8A8", "W8A8"),
     "w8a8_mix": ("W8A8_MIX", "W8A8_DYNAMIC"),
+    "w8a16": ("W8A16", "W8A16"),
     "w4a8": ("W8A8_DYNAMIC", "W4A8_DYNAMIC"),
     "w4a8_dynamic": ("W8A8_DYNAMIC", "W4A8_DYNAMIC"),
     "bf16": ("FLOAT", "FLOAT"),
@@ -396,7 +400,7 @@ def _dense_float_abi(dtype: str) -> TensorPrecisionABI:
 
 
 def _resolve_a5_fp_tag_to_abi(
-    tag: str, *, hw: str, nat: str, group_size: Slot[tuple[int, ...]],
+    tag: str, *, hw: str, nat: str, use_nz: bool = False, group_size: Slot[tuple[int, ...]],
 ) -> Slot[TensorPrecisionABI]:
     if tag == "NVFP4":
         _guard_a5_only(hw, "nvfp4", tag)
@@ -418,7 +422,7 @@ def _resolve_a5_fp_tag_to_abi(
             output_dtype=nat,
             compute_dtype="fp8_e4m3",
             accum_dtype="fp32",
-            weight_layout="ND",
+            weight_layout="FRACTAL_NZ" if use_nz else "ND",
             weight_block=blk,
             weight_scale_dtype="e8m0",
             weight_scale_bytes=SCALE_BYTES_E8M0,
@@ -502,9 +506,9 @@ def _resolve_int_tag_to_abi(
             weight_scale_bytes=SCALE_BYTES_FP32,
             weight_quant=weight_quant,
             act_scale_dtype="fp32",
+            activation_quant_mode="dynamic_per_token" if weight_quant.dynamic_act.value_or(True) else "static_per_tensor",
         ))
     if tag in _W4A4_INT_TAGS:
-        nz_active = _w4a8_nz_eligible(is_moe=is_moe, use_nz=use_nz, k_dim=k_dim, n_dim=n_dim)
         blk = group_size.value_or((1, W4A8_DEFAULT_GROUP_SIZE))
         return Slot.of(TensorPrecisionABI(
             linear_method="w4a4_laos",
@@ -513,7 +517,7 @@ def _resolve_int_tag_to_abi(
             output_dtype=nat,
             compute_dtype="int4",
             accum_dtype="int32",
-            weight_layout="FRACTAL_NZ" if nz_active else "ND",
+            weight_layout="ND",
             weight_block=blk,
             weight_scale_dtype="fp32",
             weight_scale_bytes=SCALE_BYTES_FP32,
@@ -542,13 +546,26 @@ def _resolve_int_tag_to_abi(
             ),
             act_scale_dtype="fp32",
         ))
+    if tag in _W8A16_TAGS:
+        return Slot.of(TensorPrecisionABI(
+            linear_method="w8a16",
+            input_dtype=nat,
+            weight_dtype="int8",
+            output_dtype=nat,
+            compute_dtype=nat,
+            accum_dtype="fp32",
+            weight_layout="FRACTAL_NZ" if use_nz else "ND",
+            weight_scale_dtype=nat,
+            weight_scale_bytes=SCALE_BYTES_FP16,
+            weight_quant=WeightQuantContract(weight_only_bits=Slot.of(W8A16_WEIGHT_BITS)),
+            weight_offset_dtype=nat,
+        ))
     if tag in _W4A16_TAGS:
         blk = group_size.value_or((1, W4A8_DEFAULT_GROUP_SIZE))
-        is_w8 = tag.startswith("W8A16")
         return Slot.of(TensorPrecisionABI(
             linear_method="w4a16",
             input_dtype=nat,
-            weight_dtype="int8" if is_w8 else "int4",
+            weight_dtype="int4",
             output_dtype=nat,
             compute_dtype=nat,
             accum_dtype="fp32",
@@ -556,11 +573,8 @@ def _resolve_int_tag_to_abi(
             weight_block=blk,
             weight_scale_dtype=nat,
             weight_scale_bytes=SCALE_BYTES_FP16,
-            weight_quant=(
-                WeightQuantContract(weight_only_bits=Slot.of(W8A16_WEIGHT_BITS))
-                if is_w8 else WeightQuantContract(packed_int4_per_byte=Slot.of(INT4_PACKED_PER_BYTE))
-            ),
-            weight_offset_dtype="" if is_w8 else nat,
+            weight_quant=WeightQuantContract(packed_int4_per_byte=Slot.of(INT4_PACKED_PER_BYTE)),
+            weight_offset_dtype=nat,
         ))
     return EMPTY_SLOT
 
@@ -665,7 +679,7 @@ def resolve_raw_tag_to_abi(
     if tag in {"", "NONE", "FLOAT"}:
         return _dense_float_abi(nat)
 
-    a5_abi = _resolve_a5_fp_tag_to_abi(tag, hw=hw, nat=nat, group_size=group_size)
+    a5_abi = _resolve_a5_fp_tag_to_abi(tag, hw=hw, nat=nat, use_nz=use_nz, group_size=group_size)
     if a5_abi.present:
         resolved = a5_abi.value if tag == "NVFP4" else _apply_typed_rule_overrides(a5_abi.value, rule)
         return _attach_exact_format(resolved, tag)
@@ -722,6 +736,10 @@ def _hf_quant_tag_for_role(
         return Slot.of((fp8_tag, blk if blk.present else Slot.of((FP8_DEFAULT_BLOCK_SIZE, FP8_DEFAULT_BLOCK_SIZE))))
     if method in {"w8a8", "w8a8_dynamic"}:
         return Slot.of(("W8A8_DYNAMIC", blk))
+    if method in {"w8a16", "w8a16_dynamic"}:
+        return Slot.of(("W8A16", blk))
+    if method == "w4a4_dynamic":
+        return Slot.of(("W4A4_DYNAMIC", blk))
     if method in {"w4a8", "w4a8_dynamic"}:
         return Slot.of((("W4A8_DYNAMIC" if is_routed_expert else "W8A8_DYNAMIC"), blk))
     return EMPTY_SLOT
@@ -3354,6 +3372,16 @@ def _resolve_port_abis_and_packs(
             resolve_raw_tag_to_abi("FLOAT", hw_family=hw, native_float_dtype=native_float, phase=phase, role=role),
         ))
 
+    static_sparse_mla_roles = (
+        frozenset({"mla.q_a_proj", "mla.kv_a_proj_with_mqa", "mla.q_b_proj", "mla.o_proj"})
+        if (hw == "a3" and checkpoint.source_format == "explicit_synthetic_preset"
+            and str(checkpoint.model_quant_type or "").strip().lower() in {"w8a8", "w8a8_dynamic", "w8a8c8"}
+            and any(str(p.attention).lower() == "mla" and p.mla_variant == "latent_mla"
+                    and p.cache_kind == "dense" and p.mla_do_rope and int(p.q_lora_rank or 0) > 0
+                    and bool(p.indexer) for p in model.layer_plans))
+        else frozenset()
+    )
+
     for plan in model.layer_plans:
         native_layer = plan.native_layer_id if plan.native_layer_id >= 0 else plan.index
         layer_ids = (native_layer,)
@@ -3381,6 +3409,8 @@ def _resolve_port_abis_and_packs(
             if (hw == "a5" and not native_fp8 and checkpoint.source_format == "hf_quantization_config"
                     and role_name.startswith("linear_attn.") and tag in _FP8_TAGS):
                 tag, blk, matched_rule = "W8A8_MXFP8", EMPTY_SLOT, EMPTY_SLOT
+            elif role_name in static_sparse_mla_roles and tag in _W8A8_DYNAMIC_TAGS:
+                tag = "W8A8"
             abi = resolve_raw_tag_to_abi(
                 tag, hw_family=hw, native_float_dtype=native_float, phase=phase, role=role,
                 is_moe=is_expert, use_nz=use_nz, k_dim=int(model.hidden_size),
@@ -3403,6 +3433,17 @@ def _resolve_port_abis_and_packs(
     port_abis.extend(draft_ports)
     used_projection = used_projection or draft_proj
     return tuple(port_abis), tuple(packed_groups), used_projection
+
+
+def parse_recover_ssm_kv_transfer(raw: JsonValue | None) -> Slot[RecoverSsmKvTransfer]:
+    """Parse declared ``kv_transfer_config`` into a typed RecoverSSM connector slot."""
+    if not isinstance(raw, Mapping) or not raw:
+        return EMPTY_SLOT
+    connector = str(raw.get("kv_connector") or raw.get("connector") or "").strip()
+    role = str(raw.get("kv_role") or raw.get("role") or "").strip()
+    if not connector and not role:
+        return EMPTY_SLOT
+    return Slot.of(RecoverSsmKvTransfer(connector=connector, role=role))
 
 
 def instantiate_runtime_quant_plan(
@@ -3432,6 +3473,7 @@ def instantiate_runtime_quant_plan(
             spec_method=str(eff_opts.get("spec_method") or ""), proposal_count=spec_k,
             enable_prefix_caching=bool(eff_opts.get("enable_prefix_caching")),
             mamba_cache_mode=Slot.of(cache_mode) if isinstance(cache_mode, str) else EMPTY_SLOT,
+            kv_transfer_config=parse_recover_ssm_kv_transfer(eff_opts.get("kv_transfer_config")),
             stochastic_rounding=bool(eff_opts.get("enable_stochastic_rounding") or additional.get("enable_stochastic_rounding")),
         )
     use_nz = bool(eff_opts.get("enable_weight_nz_layout", hw in A2_A3_INT_ONLY_FAMILIES))
@@ -3448,9 +3490,6 @@ def instantiate_runtime_quant_plan(
         native_float=native_float, use_nz=use_nz, target_proj=target_proj,
         phase=phase, role=role, native_fp8=(eff_opts.get("fp8_mode") or additional.get("fp8_mode")) == "native",
     )
-    # LAOS requires a packed INT4 activation producer in the executable plan.
-    if any(abi.linear_method == "w4a4_laos" for _, abi in port_abis):
-        raise ModelingError("w4a4_activation_materialization_required")
 
     kv_abis, idx_abis, rec_abis, cache_disps, has_faquant, is_mxfp_gqa = build_cache_state_abis(
         model, checkpoint, hw=hw, parallel=parallel,
@@ -3499,5 +3538,6 @@ __all__ = (
     "build_cache_state_abis",
     "instantiate_runtime_quant_plan",
     "map_quant_prefix",
+    "parse_recover_ssm_kv_transfer",
     "resolve_raw_tag_to_abi",
 )

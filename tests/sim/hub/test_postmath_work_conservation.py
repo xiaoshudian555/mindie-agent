@@ -18,7 +18,11 @@ from mindie_agent.contracts.cann_abi import parse_cann_version
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
 from mindie_agent.sim.catalog.quant import quant_preset
-from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver, load_cann_abi_snapshot
+from mindie_agent.sim.hub.abi_resolver import (
+    DefaultAbiCapabilityResolver,
+    SourceLogicalAbi,
+    load_cann_abi_snapshot,
+)
 from mindie_agent.sim.hub.evaluator import leaf_occurrence
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
 from mindie_agent.sim.hub.lowering import _kernel_spec
@@ -35,7 +39,7 @@ from mindie_agent.sim.ir.leaf_specs import (
 )
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_domain_contracts import LogicalOpAttributes
-from mindie_agent.sim.ir.physical_plan import _kernel_work_budget
+from mindie_agent.sim.ir.physical_plan import _kernel_work_budget, abi_cube_work, kernel_work_totals
 from mindie_agent.sim.ir.subgraph_conservation import SubgraphDemandLedger
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.frontend.leaf_replay import LeafReplayPrograms
@@ -88,8 +92,13 @@ def test_a5_mc2_defaults_to_unfused_v3(model, quant):
 
 
 def test_a5_rejected_megamoe_overrides_stale_runtime_metadata():
+    downgraded = _compile("qwen3.6-35b-a3b", _A5, quant="fp8", moe_comm_mode="dynamic", enable_fused_mc2=3,
+                          installed_providers=["cann_ops_transformer"])
+    assert downgraded.feature_plan.value.moe.enable_fused_mc2 == 0
+    assert all(kernel.abi_binding.aclnn_symbol != symbols.MegaMoe
+               for _, kernels in downgraded.kernels_by_rank for kernel in kernels)
     with pytest.raises(ModelingError, match="cann_megamoe_fusion:MX-05"):
-        _invocation("qwen3.6-35b-a3b", _A5, quant="fp8", moe_comm_mode="dynamic", enable_fused_mc2=3,
+        _invocation("qwen3.6-35b-a3b", "Ascend910B4", quant="w8a8", moe_comm_mode="dynamic", enable_fused_mc2=2,
                     installed_providers=["cann_ops_transformer"])
     case, _, _ = _invocation("qwen3.6-35b-a3b", _A5, quant="fp8", moe_comm_mode="dynamic",
                              installed_providers=["cann_ops_transformer"])
@@ -132,7 +141,7 @@ def test_glm_lmhead_tp_binds_hc_pre_residual():
 def test_a3_sparse_mla_accounts_for_q_absorb_scales():
     quant = replace(quant_preset("w8a8"), index_dtype="bf16", index_scale_dtype="none").to_dict()
     case, _, _ = _invocation("deepseek-v3.2", _A3, layers=1, quant=quant, indexer_kv_dtype="auto",
-                             tp=2, dp=1, ep=1)
+                             tp=2, dp=1, ep=1, exclude_optimizations=("mla_prolog_fusion",))
     step = StepRequest("decode", 1, 512, 1, scope="body", admission_mode=_PROBE)
     result = evaluate_step(case, step)
     plan = result.physical_plan
@@ -146,17 +155,17 @@ def test_a3_sparse_mla_accounts_for_q_absorb_scales():
                       for access in stage.hbm_accesses
                       if access.direction == "read" and access.operand_port.present
                       and access.operand_port.value.value in {"scale_b", "weight_scale"})
-    assert scale_reads >= weight.scale_bytes > 0
+    assert weight.dtype == "bf16" and weight.scale_bytes == scale_reads == 0
     assert absorb.spec.kind == "matrix"
     operand = _matrix_operand(absorb.spec, MxQuantEpilogueParams(), absorb.input_ports, weight, weight=True)
-    assert operand.aux_bytes_per_out_channel * absorb.spec.n == weight.scale_bytes
+    assert operand.aux_bytes_per_out_channel == 0
 
 
 def test_aligned_sequence_parallel_shard_owns_an_alias():
     plan = _compile("qwen3-30b-a3b", _A5, quant="bf16", scope="model",
                     tp=2, ep=2, dp=1, sp=True, step_tokens=2,
                     graph_capture_mode="decode_only_graph_capture")
-    assert any(witness.occurrence[-1] == "sp_shard" for witness in plan.structural_aliases)
+    assert any(witness.occurrence[-1].endswith("sp_shard") for witness in plan.structural_aliases)
     assert plan.verify_work_conservation().value.is_clean
 
 
@@ -193,7 +202,7 @@ def test_fused_mc2_launches(hardware, quant, mode, symbol):
                     and kernel.spec.stage == "fused_dispatch_ffn_combine")
         assert fused.spec.fused_mc2_mode == mode
         if quant == "w4a8":
-            assert {dtype for dtype, _ in fused.declared_work.aic_flops} == {"int4"}
+            assert {dtype for dtype, _ in abi_cube_work(fused)} == {"int4"}
         if quant == "w4a8_mxfp":
             weights = {port.port_name: port for port in fused.input_ports if port.port_name in {"weight1", "weight2"}}
             assert set(weights) == {"weight1", "weight2"} and all(len(p.logical_shape) == 2 for p in weights.values())
@@ -209,7 +218,7 @@ def test_fused_mc2_launches(hardware, quant, mode, symbol):
 
 @pytest.mark.parametrize(("hardware", "quant", "model", "names", "ep", "expects_transition"), [
     (_A5, "w8a8", "deepseek-v4.1-flash", ("grouped_output_a",), 2, True),
-    (_A5, "w8a8", "deepseek-v3.2", ("q_absorb", "v_expand"), 1, True),
+    (_A5, "w8a8", "deepseek-v3.2", ("v_expand",), 1, False),
     (_A3, "w4a8", "deepseek-v4-flash-0731", ("grouped_output_a",), 2, True),
     (_A3, "w4a8", "deepseek-v4.1-flash", ("grouped_output_a",), 2, False),
 ])
@@ -254,7 +263,7 @@ def test_unfused_moe_preserves_expert_and_shared_compute():
         for name in ("expert_up", "expert_down", "shared.gate_up", "shared.down"):
             matches = tuple(entry for entry in plan.pre_contraction_demand.value.entries
                             if entry.replica == replica and entry.source_id == scope + name)
-            assert sum(entry.required_aic_flops for entry in matches) == ops[name].declared_work.total_aic_flops > 0
+            assert sum(entry.required_aic_flops for entry in matches) == kernel_work_totals(ops[name])[0] > 0
 
 
 @pytest.fixture(scope="module")
@@ -289,8 +298,10 @@ def test_contracted_moe_cannot_bind_transport(a5_environment, mode, eligible, pr
 @pytest.mark.parametrize(("quant", "layout"), [("bf16", "NZ"), ("int8", "ND"), ("int8", "NZ")])
 def test_contracted_grouped_swiglu_cannot_bind_bare_gemm(a5_environment, quant, layout):
     env = a5_environment
-    node = LogicalOpNode("fused", "grouped_moe", 0, "decode", (), (), (), (), "matrix",
-                         logical_attrs=LogicalOpAttributes(source_recipe=Slot.of("grouped_gate_up_swiglu_quant")))
+    node = LogicalOpNode(
+        "fused", "grouped_moe", 0, "decode", (), (), (), (), "matrix",
+        logical_attrs=LogicalOpAttributes(abi=Slot.of(SourceLogicalAbi(swiglu_boundary=Slot.of("grouped_epilogue")))),
+    )
     binding = LayerQuantBinding(0, "bf16", "bf16", quant, quant, parse_dtype_code(quant), "stack_default")
     with pytest.raises(UnmodeledCapabilityError, match="caller_abi_unavailable"):
         DefaultAbiCapabilityResolver().resolve_abi(
@@ -334,13 +345,13 @@ def test_nonfirst_owner_rejects_deleted_repeated_and_wrong_role_supply(owner_pla
     (first, (rank, kernels)) = plan.kernels_by_rank
     matrix = next(kernel for kernel in kernels if kernel.spec.kind == "matrix")
     mutations = (
-        (tuple(replace(kernel, declared_work=replace(kernel.declared_work, aic_flops=()))
+        (tuple(replace(kernel, spec=replace(kernel.spec, m=0))
                if kernel is matrix else kernel for kernel in kernels), "semantic_work_deficit"),
         (tuple(kernel for kernel in kernels if kernel is not matrix), "missing_demand_coverage"),
         ((*kernels, matrix), "duplicate_kernel_supply"),
         (tuple(replace(kernel, spec=CollectiveKernelSpec()) if kernel is matrix else kernel for kernel in kernels),
          "ineligible_compute_supply"),
-        (tuple(replace(kernel, spec=VectorNormKernelSpec(variant="elementwise_generic", rows=1024, width=1024))
+        (tuple(replace(kernel, spec=VectorNormKernelSpec(variant="pointwise_alu", rows=1024, width=1024))
                if kernel is matrix else kernel for kernel in kernels), "ineligible_compute_supply"),
     )
     for changed, reason in mutations:
@@ -362,7 +373,12 @@ def test_a3_bf16_lightning_indexer_has_one_launch_per_layer():
         indexers = tuple(kernel for kernel in kernels if kernel.spec.kind == "sparse_indexer")
         assert tuple(kernel.abi_binding.aclnn_symbol for kernel in indexers) == (symbols.LightningIndexer,)
         assert indexers[0].spec.query_dtype == "bf16"
-        assert not any("index" in kernel.occurrence_key[-1] and kernel.family == "quantize" for kernel in kernels)
+        assert not any(
+            "index" in kernel.occurrence_key[-1]
+            and not kernel.occurrence_key[-1].endswith(".index_q.quantize")
+            and kernel.family == "quantize"
+            for kernel in kernels
+        )
 
 
 @pytest.mark.parametrize("scale_role", ["weight", "activation"])
@@ -402,7 +418,7 @@ def test_local_tp_restores_target_and_draft_logits(hardware):
         mtp_acceptance_length=1.5,
     )
     for _, kernels in plan.kernels_by_rank:
-        heads = [kernel for kernel in kernels if kernel.logical_attrs.source_recipe.value_or("") == "vocab_logits"]
+        heads = [kernel for kernel in kernels if kernel.family == "logits"]
         assert {kernel.occurrence_key[-1] for kernel in heads} == {"logits", "draft0.logits"}
         for head in heads:
             prefix = head.occurrence_key[-1].removesuffix("logits")

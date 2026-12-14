@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Final, Literal, Protocol
 from mindie_agent.sim.catalog.attention_common import AttentionResult
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code, state_input_node_id
-from mindie_agent.sim.ir.domain_types import NodeId, PortName
+from mindie_agent.sim.ir.domain_types import NodeId, PortName, SymbolName
 from mindie_agent.sim.ir.leaf_specs import (
     CausalConvParams,
     GdnParams,
@@ -406,11 +406,28 @@ def _analytical_prefill_views(
         product_flops, product_vector = (
             (0, recurrent.kda_chunk_products_work()) if kda else recurrent.gdn_chunk_products_work()
         )
+        product_native = SymbolName(
+            "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra" if kda else "chunk_scaled_dot_kkt_fwd_kernel"
+        )
+        product_lowering = replace(execution.lowering, native_kind=Slot.of(product_native))
+        product_execution = (
+            replace(execution, lowering=product_lowering) if kda else replace(
+                execution,
+                lowering=product_lowering,
+                kernels=Slot.of(replace(
+                    execution.kernels.value,
+                    recurrent=Slot.of(replace(
+                        recurrent,
+                        gdn=Slot.of(replace(recurrent.gdn.value, stage="chunk_products")),
+                    )),
+                )),
+            )
+        )
         product = b.work(
             f"chunk_products{index}", (gated, normalized), shape, family="recurrent_local",
             flops=product_flops, vector=product_vector,
             read=q * heads * (KDA_SCORE_INPUT_TENSORS if kda else QK_INPUTS) * dk * item,
-            write=product_write, execution=execution,
+            write=product_write, execution=product_execution,
         )
         solve_work = recurrent.triangular_solve_work()
         solved = b.work(
@@ -421,12 +438,16 @@ def _analytical_prefill_views(
             execution=execution,
         )
         wy_width = (KDA_WY_KEY_TENSORS if kda else 1) * dk + dv
+        wy_execution = replace(
+            execution,
+            lowering=replace(execution.lowering, native_kind=Slot.of(SymbolName("recompute_w_u_fwd_kernel"))),
+        )
         wy = b.work(
             f"wy_transform{index}", (solved,), shape, family="recurrent_local",
             flops=FLOPS_PER_MAC * pairs * heads * (dk + dv),
             vector=q * heads * (QK_INPUTS * dk + dv) * KDA_WY_OPS_PER_ELEMENT if kda else 0,
             read=((products * pairs) + q * wy_width) * heads * item,
-            write=q * heads * wy_width * item, execution=execution,
+            write=q * heads * wy_width * item, execution=wy_execution,
         )
         chunk_vec = chunks * (KDA_CHUNK_OPS_PER_STATE_ELEMENT if kda else QK_INPUTS) * state_elements
         token_vec = q * heads * (dk * dv if kda else QK_INPUTS * (1 + dv))
@@ -537,6 +558,11 @@ def _linear_output(
     dtype = b.model.activation_dtype
     item = dtype_bytes(dtype)
     width = heads * dv
+    native_kind = "_layer_norm_fwd_1pass_kernel_npu" if kind == "gdn" else "layer_norm_gated_fwd_kernel"
+    op_lowering = (
+        replace(lowering, native_kinds=(SymbolName(native_kind), SymbolName("FusedRMSNormGated")))
+        if not lowering.native_kinds else lowering
+    )
     normalized = b.vector(
         "linear_output_norm_gate", (*deps, gate), tokens * width,
         OUTPUT_NORM_GATE_OPS_PER_ELEMENT, shape=Slot.of((tokens * heads, dv)),
@@ -544,7 +570,7 @@ def _linear_output(
         write_bytes_override=Slot.of(tokens * width * item),
         ports=ports,
         execution=OpExecutionContract(
-            lowering=lowering, recurrent=OpRecurrentContract(recurrent_attention_kind=Slot.of(op_enums.parse_recurrent_kind(kind))),
+            lowering=op_lowering, recurrent=OpRecurrentContract(recurrent_attention_kind=Slot.of(op_enums.parse_recurrent_kind(kind))),
             pointwise=OpPointwiseContract(norm_type=Slot.of("rmsnorm"), norm_has_weight=Slot.of(True),
                                           norm_has_bias=Slot.of(False), reduction_width=Slot.of(dv),
                                           gate_present=Slot.of(True)),
@@ -552,7 +578,6 @@ def _linear_output(
     )
     if isinstance(gate_output, str):
         b.ops[-1] = add_input_ports(b.ops[-1], ({"op": gate, "output": gate_output},))
-    native_kind = "_layer_norm_fwd_1pass_kernel_npu" if kind == "gdn" else "layer_norm_gated_fwd_kernel"
     _declare_group(
         b.ops, key=b.prefix + ".gated_rmsnorm", role="gated_rmsnorm", family="norm_gate",
         members=(normalized,), entries=(normalized,), anchor=normalized, block="attention",

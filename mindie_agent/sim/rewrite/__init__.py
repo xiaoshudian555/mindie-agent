@@ -25,9 +25,16 @@ from .apply import (
     TileBinding,
     apply,
     apply_plan,
+    apply_plan_logical,
     resolve_scenario,
 )
-from .dual_cert import DualBoundCertificate, solve_global_pre_lowering_bound
+from .dual_cert import (
+    DualBoundCertificate,
+    build_dual_inputs_logical,
+    build_global_pre_lowering_inputs_logical,
+    solve_global_pre_lowering_bound,
+    solve_global_pre_lowering_bound_logical,
+)
 from .oracle import (
     BatchEvaluation,
     CandidateEvaluation,
@@ -39,8 +46,11 @@ from .oracle import (
     ScenarioRequest,
     StepArchetype,
     evaluate_rewrites,
+    evaluate_rewrites_logical,
     finalize_plan,
+    finalize_plan_logical,
     intern_step_archetypes,
+    intern_step_archetypes_logical,
     prepare_scenario,
     primitive_table_digest_token,
 )
@@ -77,7 +87,13 @@ from .schema import (
     load_rewrite_plan,
     plan_sha256,
 )
-from .step_compiler import PreparedStep, StepCompiler, compile_step
+from .step_compiler import (
+    LogicalRankNodes,
+    PreparedStep,
+    StepCompiler,
+    compile_step,
+    compile_step_logical,
+)
 from .verify import (
     ACCEL_MAX_L,
     ACCEL_MAX_R,
@@ -91,15 +107,18 @@ from .verify import (
     VerificationReceipt,
     compute_overlap_pct,
     verify_plan,
+    verify_plan_logical,
 )
 
 __all__ = [
     "AppliedPlan", "CollectiveRewriteRecord", "EditReceipt", "PrefetchLease",
     "ResolvedScenario", "TemplateBinding", "TileBinding", "apply", "apply_plan",
+    "apply_plan_logical",
     "resolve_scenario", "BatchEvaluation", "CandidateEvaluation", "EvalBudget",
     "FullPlanEvaluation", "OracleCache", "ScenarioDossier", "ScenarioHandle",
-    "ScenarioRequest", "StepArchetype", "evaluate_rewrites", "finalize_plan",
-    "intern_step_archetypes", "prepare_scenario", "COLLECTIVE_TRANSFORM_MODES",
+    "ScenarioRequest", "StepArchetype", "evaluate_rewrites", "evaluate_rewrites_logical",
+    "finalize_plan", "finalize_plan_logical",
+    "intern_step_archetypes", "intern_step_archetypes_logical", "prepare_scenario", "COLLECTIVE_TRANSFORM_MODES",
     "CollectiveMode", "MAIN_STREAM", "REWRITE_PLAN_SCHEMA",
     "CollectiveTransform", "Edit", "FuseRegion", "FusionTier", "HoistOrDeduplicate",
     "KernelBoundary", "OpRef", "PipelineTiles", "PortRef", "QuantizeContract",
@@ -110,6 +129,8 @@ __all__ = [
     "ACCEL_MAX_U", "FAKE_OVERLAP_THRESHOLD_PCT", "SHIPPING_REGRESSION_TOLERANCE_NS",
     "GateReceipt", "ShippingRegression",
     "SoundnessInversionError", "VerificationReceipt", "compute_overlap_pct",
-    "primitive_table_digest_token", "DualBoundCertificate", "solve_global_pre_lowering_bound", "verify_plan",
-    "PreparedStep", "StepCompiler", "compile_step",
+    "primitive_table_digest_token", "DualBoundCertificate", "build_dual_inputs_logical",
+    "build_global_pre_lowering_inputs_logical", "solve_global_pre_lowering_bound",
+    "solve_global_pre_lowering_bound_logical", "verify_plan", "verify_plan_logical",
+    "LogicalRankNodes", "PreparedStep", "StepCompiler", "compile_step", "compile_step_logical",
 ]

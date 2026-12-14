@@ -25,6 +25,7 @@ from mindie_agent.sim.catalog.ops import (
 from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import DTypeFlops, SymbolName
 from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, MlaPrologParams, prolog_vector_work
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import (
     ControlEdgeRecord,
     OpPortContract,
@@ -39,6 +40,7 @@ from mindie_agent.sim.ir.op_execution_contracts import (
     OpFusionContract,
     OpLoweringContract,
     OpMemoryContract,
+    OpTokenWorkContract,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, Slot
 from mindie_agent.sim.prediction.frontend.dspark_draft_builders import (
@@ -81,6 +83,7 @@ from mindie_agent.sim.prediction.operators.mla_prolog.prolog_physics import (
     WEIGHT_QUANT_INT8,
     WEIGHT_QUANT_MXFP8,
 )
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder, SsaBridgePhase
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
@@ -528,21 +531,31 @@ def _build_prolog_v3_op(
     else:
         fused_members = ("qkv_a", "kv_norm", "kv_rope") if do_rope else ("qkv_a", "kv_norm")
     cp = max(UNIT_CONTEXT_PARALLEL, parallel.cp) if parallel is not None else UNIT_CONTEXT_PARALLEL
-    return OpSpec(
-        op_id=name + ".mla_prolog_v3", deps=(input_id,),
-        recipe=PROLOG_RECIPE, family="mla",
-        semantic_shape=(rows, qkv_width), local_shape=(rows, qkv_width),
-        padded_shape=(rows, qkv_width), launch_shape=(rows, qkv_width),
+    phase = layer_common["phase"]
+    role: LogicalRole = "draft" if phase in {"draft", "draft_prefill"} else "prefill" if phase == "prefill" else "decode"
+    bridge_phase: SsaBridgePhase = "draft_prefill" if phase == "draft_prefill" else role
+    builder = LogicalGraphBuilder(
+        prefix=name, layer_idx=layer_common["layer"], role=role,
+        stage=layer_common["stage"], requests=layer_common["requests"],
+    )
+    h_in = builder.input("x", (rows, draft.hidden_size), parse_dtype_code(draft.activation_dtype), producer=NodeId(input_id))
+    native_contract = Slot.of(NativeAttentionContract(SymbolName(native_kind), geometry))
+    builder.attention(
+        h_in, kind="mla_prolog", output_dtype=Slot.of(parse_dtype_code(prolog_dtype)),
+        attention_contract=native_contract, name="mla_prolog_v3", recipe=PROLOG_RECIPE,
+    )
+    (bridged,) = builder.emit_op_spec_bridge(phase=bridge_phase)
+    return replace(
+        bridged, family="mla", phase=phase, dtype=prolog_dtype,
         flops=total_flops, vector_ops=sum(prolog_vector_work(geometry)),
         matrix_flops_typed=tuple(DTypeFlops(DTypeCode(code), amount) for code, amount in matrix_flops),
         hbm_bytes=hbm_bytes, mte2_bytes=mte2_bytes, mte3_bytes=mte3_bytes,
-        dtype=prolog_dtype, precision_abi=EMPTY_SLOT,
+        ports=replace(bridged.ports, input_bindings=EMPTY_SLOT),
         execution=OpExecutionContract(
             attention=OpAttentionContract(
                 do_rope=Slot.of(do_rope), prepared_heads=Slot.of(prepared_heads),
                 direct_cache_write=Slot.of(not staging_scatter), context_rows=Slot.of(rows),
-                query_rows=Slot.of(query_rows),
-                attention_contract=Slot.of(NativeAttentionContract(SymbolName(native_kind), geometry)),
+                query_rows=Slot.of(query_rows), attention_contract=native_contract,
             ),
             fusion=OpFusionContract(fused_members=fused_members),
             lowering=OpLoweringContract(
@@ -565,7 +578,6 @@ def _build_prolog_v3_op(
             dcp_degree=Slot.of(cp), dcp_row_shard=Slot.of(layer_rank_rows),
             rank_owned_rows=Slot.of(layer_rank_rows),
         ),
-        **layer_common,
     )
 
 
@@ -606,6 +618,7 @@ def emit_context_query_ready(
             ops_per_element=0, dtype=draft.activation_dtype, family="embedding",
             recipe="draft_query_embedding", shape=Slot.of((query_rows, draft.hidden_size)),
             ports=OpPortContract(control_edges=Slot.of(tuple(ControlEdgeRecord(NodeId(dep)) for dep in deps))),
+            execution=OpExecutionContract(token_work=OpTokenWorkContract(embedding_role=Slot.of("draft_query"))),
             **common)
         ops.append(embedding)
         return embedding.op_id

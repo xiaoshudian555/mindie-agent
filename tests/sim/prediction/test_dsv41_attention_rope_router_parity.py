@@ -99,7 +99,9 @@ def test_d1_a3_partial_rotary_across_all_sites_and_pcp_prefill() -> None:
     assert l1_case.runtime.kernels["lowerings"]["v41_rotary"] == "v41_partial_rotary"
     assert any(op.recipe == "output_inverse_rotary_neg_sin" for op in _resolve_ops(l1_case, concurrency=1))
     v4_case = _compose("deepseek-v4-flash-0731", _A5, quant="fp8", concurrency=1)
-    assert "v41_rotary" not in v4_case.runtime.kernels["lowerings"]
+    assert v4_case.runtime.kernels["lowerings"]["v41_rotary"] == "v41_partial_rotary"
+    v32_case = _compose("deepseek-v3.2", _A5, quant="fp8", concurrency=1)
+    assert "v41_rotary" not in v32_case.runtime.kernels["lowerings"]
 
     pcp_case = _compose(
         _DSV41, _A3, quant="w8a8", pcp=2, tp=1, dp=1, ep=2, sp=False,
@@ -305,15 +307,17 @@ def test_d4_three_way_window_compressed_cache_scatter_and_epilog_v2() -> None:
             assert call.inputs[1].dtype == Slot.of(DTypeCode.INT64)
             assert call.inputs[1].shape.value[1] == _SCATTER_COORD_COLS
 
-    # 3. A5 FP8/FP4 -> KvCompressEpilogV2 unconditionally; A3 stays V1 KvCompressEpilog.
+    # 3. A5 FP8/FP4 -> KvCompressEpilogV2; A3 window_compressed -> ScatterNdUpdateSk; non-window A3 -> KvCompressEpilog.
     a5_fp8_case = _compose(_DSV41, _A5, quant="mxfp8_mxfp4")
     a5_fp8_stores = [op for op in _resolve_ops(a5_fp8_case) if op.recipe in {"kv_store", "compressed_store"}]
     assert len(a5_fp8_stores) == _LAYERS + 1
     for op in a5_fp8_stores:
         assert op.family == "kv_compress_epilog"
         assert op.execution.lowering.native_kind == Slot.of(SymbolName("KvCompressEpilogV2"))
-    a3_epilog = kv_cache_epilog(a3_stores[0], CacheFormat("fp8_e4m3", 32, "bf16"), "window", native=True, arch="A3")
-    assert a3_epilog.execution.lowering.native_kind == Slot.of(SymbolName(cann_symbols.KvCompressEpilog))
+    a3_window = kv_cache_epilog(a3_stores[0], CacheFormat("fp8_e4m3", 32, "bf16"), "window", native=True, arch="A3")
+    assert a3_window.execution.lowering.native_kind == Slot.of(SymbolName("ScatterNdUpdateSk"))
+    a3_non_window = kv_cache_epilog(a3_stores[0], CacheFormat("fp8_e4m3", 32, "bf16"), "mla_kv", native=True, arch="A3")
+    assert a3_non_window.execution.lowering.native_kind == Slot.of(SymbolName(cann_symbols.KvCompressEpilog))
 
 
 def test_gate_a_aclgraph_padded_index_weights_use_active_rows() -> None:

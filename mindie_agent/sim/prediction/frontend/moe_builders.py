@@ -53,7 +53,10 @@ from mindie_agent.sim.ir.op_extended_contracts import (
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.frontend import moe_communication
-from mindie_agent.sim.prediction.frontend.local_expert_reduce import _RoutingLedger
+from mindie_agent.sim.prediction.frontend.local_expert_reduce import (
+    _RoutingLedger,
+    ssa_logical_role,
+)
 from mindie_agent.sim.prediction.frontend.local_expert_reduce import (
     select as select_local_expert_reduce,
 )
@@ -95,9 +98,9 @@ from mindie_agent.sim.prediction.sharding.ffn_rules import (
     declare_router_selection,
     raw_selection,
 )
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.json_codec import declared_field
-from mindie_agent.sim.schema.operators import OpSpec
 
 if TYPE_CHECKING:
     from mindie_agent.sim.ir.total_values import JsonObject, JsonValue
@@ -108,6 +111,7 @@ if TYPE_CHECKING:
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.model import ModelSpec
     from mindie_agent.sim.schema.model_types import LayerPlan
+    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.parallel import ParallelSpec
 
 
@@ -596,7 +600,7 @@ def absorb_init_routing(
             pack.execution,
             operands=Slot.of(replace(operands, inverse_index_bytes=Slot.of(inverse_bytes), inverse_index_dtype=Slot.of("int32"))),
             lowering=replace(pack.execution.lowering, native_kind=Slot.of(SymbolName(INIT_ROUTING_NATIVE_KIND))),
-            moe=replace(pack.execution.moe, moe_init_routing=Slot.of(MoeTransportGeometry(
+            moe=replace(pack.execution.moe, ffn_role=Slot.of("route_pack"), moe_init_routing=Slot.of(MoeTransportGeometry(
                 kind=Slot.of("init_routing"), route_dtype=quant.output_format, width=Slot.of(row_width),
                 world_size=Slot.of(ep), physical_rows=Slot.of(quantizer.local_shape[0]),
             ))),
@@ -611,28 +615,36 @@ def eplb_overhead_ops(
     if not packing.ports.topk_ids_producer.present:
         raise ModelingError("eplb_local_expert_reduce_missing_topk_ids_producer")
     producer = packing.ports.topk_ids_producer.value.value
-    def op(
-        suffix: str, dependency: str, recipe: str, elements: int, vector_ops: float,
-        reads: float, writes: float,
-    ) -> OpSpec:
-        shape = (elements,)
-        return OpSpec(
-            f"{packing.op_id}.{suffix}", "routing", packing.phase, packing.stage, packing.layer,
-            packing.requests, shape, shape, shape, shape, dtype="int32", precision_abi=EMPTY_SLOT,
-            vector_ops=vector_ops, hbm_bytes=reads + writes, mte2_bytes=reads, mte3_bytes=writes,
-            deps=(dependency,), recipe=recipe, stream=packing.stream,
+    builder = LogicalGraphBuilder(
+        layer_idx=packing.layer, role=ssa_logical_role(packing.phase),
+        stage=packing.stage, requests=packing.requests,
+    )
+    builder.moe_routing(
+        builder.input("topk_ids", (assignments,), DTypeCode.INT32, producer=NodeId(producer)),
+        kind="routing", output_dtype=Slot.of(DTypeCode.INT32),
+        name=f"{packing.op_id}.physical_ids", recipe="_map_to_physical_kernel", stream=packing.stream,
+    )
+    builder.moe_routing(
+        builder.input("expert_tokens", (local_slots,), DTypeCode.INT32, producer=NodeId(packing.op_id)),
+        kind="routing", output_dtype=Slot.of(DTypeCode.INT32),
+        name=f"{packing.op_id}.expert_load", recipe="_record_expert_tokens_kernel", stream=packing.stream,
+    )
+    bridged_remap, bridged_record = builder.emit_op_spec_bridge()
+
+    def finish(op: OpSpec, recipe: str, vec: float, reads: float, writes: float) -> OpSpec:
+        return replace(
+            op, phase=packing.phase, vector_ops=vec, hbm_bytes=reads + writes, mte2_bytes=reads, mte3_bytes=writes,
+            ports=replace(op.ports, input_bindings=EMPTY_SLOT),
             execution=OpExecutionContract(lowering=OpLoweringContract(native_kind=Slot.of(SymbolName(recipe)))),
         )
 
-    remap = op(
-        "physical_ids", producer, "_map_to_physical_kernel", assignments, _PHYSICAL_ID_LOOKUP_OPS * assignments,
-        (assignments + slot_count) * _ROUTING_INDEX_BYTES, assignments * _ROUTING_INDEX_BYTES,
+    remap = finish(
+        bridged_remap, "_map_to_physical_kernel", float(_PHYSICAL_ID_LOOKUP_OPS * assignments),
+        float((assignments + slot_count) * _ROUTING_INDEX_BYTES), float(assignments * _ROUTING_INDEX_BYTES),
     )
-    # A count-form group list supplies one counter per local physical slot.
-    # Recording reads both the step count and the running load, then updates it.
-    record = op(
-        "expert_load", packing.op_id, "_record_expert_tokens_kernel", local_slots, local_slots,
-        2 * local_slots * _ROUTING_INDEX_BYTES, local_slots * _ROUTING_INDEX_BYTES,
+    record = finish(
+        bridged_record, "_record_expert_tokens_kernel", float(local_slots),
+        float(2 * local_slots * _ROUTING_INDEX_BYTES), float(local_slots * _ROUTING_INDEX_BYTES),
     )
     return remap, record
 
@@ -754,9 +766,7 @@ def build_transport_histogram(
         vector_ops_override=Slot.of(count_rows), dtype=count_dtype, family="histogram",
         phase=mode, recipe="moe_expert_count_histogram", shape=Slot.of((plan.num_experts,)),
         read_bytes_override=Slot.of(count_rows * _EXPERT_ID_BYTES),
-        write_bytes_override=Slot.of(plan.num_experts * count_bytes),
-        returns=("expert_counts",),
-
+        write_bytes_override=Slot.of(plan.num_experts * count_bytes), returns=("expert_counts",),
     )
     op = replace(
         op,
@@ -779,21 +789,13 @@ def build_transport_histogram(
     if ep > 1:
         gather = replace(
             comm_op(
-                op_id=prefix + ".moe_histogram_gather",
-                deps=(op.op_id,),
-                stage=stage,
-                layer=plan.index,
-                requests=requests,
-                family="allgather",
-                phase=mode,
-                recipe="ring_allgather",
-                link_bytes=(ep - 1) * plan.num_experts * count_bytes,
-                shape=(ep, plan.num_experts),
-                dtype=count_dtype,
+                op_id=prefix + ".moe_histogram_gather", deps=(op.op_id,), stage=stage,
+                layer=plan.index, requests=requests, family="allgather", phase=mode,
+                recipe="ring_allgather", link_bytes=(ep - 1) * plan.num_experts * count_bytes,
+                shape=(ep, plan.num_experts), dtype=count_dtype,
             ),
             sharding=OpShardingContract(
-                group_axis=Slot.of(AxisName("ep")),
-                steps=Slot.of(ep - 1),
+                group_axis=Slot.of(AxisName("ep")), steps=Slot.of(ep - 1),
                 collective_id=Slot.of(CommunicatorId(prefix + ".moe_histogram_gather")),
                 traffic_model=Slot.of("local_expert_count_allgather"),
             ),
@@ -845,9 +847,7 @@ def build_transport_quantizer(
         family="quantize", phase=mode, recipe="dynamic_quantize",
         shape=Slot.of((rows_int, width)),
         read_bytes_override=Slot.of(rows * width * dtype_bytes(pack.dtype)),
-        write_bytes_override=Slot.of(write),
-        returns=("activation_scales",),
-
+        write_bytes_override=Slot.of(write), returns=("activation_scales",),
     )
     return replace(
         op,
@@ -871,3 +871,29 @@ def build_transport_quantizer(
         ),
         sharding=replace(op.sharding, peer_traffic=pack.sharding.peer_traffic),
     )
+
+
+def moe_only_sp_shard(
+    plan: SequenceParallelPlan, *, op_id: str, dep: str, stage: int, layer: int,
+    requests: tuple[str, ...], phase: str, width: int, dtype: str, pad: bool,
+) -> OpSpec:
+    """Shard replica-full MoE inputs into local TP rows for ``moe_flashcomm1_only``."""
+    from mindie_agent.sim.prediction.sharding.sequence_parallel import input_shard
+
+    return input_shard(
+        plan=(plan if pad else replace(plan, input_rows=plan.tokens_global)), op_id=op_id, deps=(dep,),
+        stage=stage, layer=layer, requests=requests, phase=phase, width=width, dtype=dtype, clone_aligned=False,
+    )
+
+
+def moe_only_sp_gather(
+    plan: SequenceParallelPlan, *, prefix: str, source: str, stage: int, layer: int,
+    requests: tuple[str, ...], phase: str, width: int, dtype: str, output_rows: int,
+) -> tuple[OpSpec, ...]:
+    """Gather local TP MoE rows back to replica-full rows for ``moe_flashcomm1_only``."""
+    from mindie_agent.sim.prediction.sharding.sequence_parallel import allgather, output_trim
+
+    gather = allgather(plan=plan, op_id=prefix + ".moe_sp_gather", deps=(source,), stage=stage, layer=layer, requests=requests, phase=phase, width=width, dtype=dtype)
+    if output_rows >= plan.tokens_global:
+        return (gather,)
+    return (gather, output_trim(plan=replace(plan, input_rows=output_rows), op_id=prefix + ".moe_sp_trim", deps=(gather.op_id,), stage=stage, layer=layer, requests=requests, phase=phase, width=width, dtype=dtype))

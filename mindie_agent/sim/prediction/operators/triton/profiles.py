@@ -48,6 +48,8 @@ _INDEX64_BYTES: Final = 8
 _NGRAM_SCAN_TILE = 128
 _ROTARY_3D_RANK = 3
 _ROPE_VECTOR_OPS_PER_DIM = 3
+_ROPE_CAST_OPS_PER_DIM = 2  # Narrow input->FP32 and FP32->narrow output casts.
+_ROPE_HALF_DIVISOR = 2  # Half-width sign negation on rotated pairs.
 _SIMT_WARP_LANES = 32
 _MERGE_ELEM_OPS = 3
 _MERGE_LSE_OPS = 5
@@ -243,9 +245,11 @@ def _rope(kernel: TritonKernel, g: RopeGeometry) -> TritonProgramSpec:
     coeff = g.rotary_dim * g.coefficient_bytes  # Sine and cosine each hold rotary_dim/2 elements.
     if kernel == TritonKernel.ROPE:
         data = g.rotary_dim * g.element_bytes
+        casts = _ROPE_CAST_OPS_PER_DIM if g.element_bytes != _FP32_BYTES else 0
+        vector_ops = (_ROPE_VECTOR_OPS_PER_DIM + casts) * g.rotary_dim + g.rotary_dim // _ROPE_HALF_DIVISOR
         return TritonProgramSpec(kernel, g.tokens * heads, TritonProgramWork(
             reads=(TritonTransfer(1, data),), writes=(TritonTransfer(1, data),),
-            vector_ops=_ROPE_VECTOR_OPS_PER_DIM * g.rotary_dim, ub_working_bytes=2 * data + coeff,
+            vector_ops=vector_ops, ub_working_bytes=2 * data + coeff,
         ), shared_read=Slot.of(TritonSharedRead(coeff, heads)))
 
     qkv = (g.query_heads + 2 * g.kv_heads) * g.head_dim * g.element_bytes

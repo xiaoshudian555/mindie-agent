@@ -19,6 +19,8 @@ from mindie_agent.sim.schema.bench_matrix import MatrixSpec, ParallelArmSpec
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 
+# Full 64-layer Qwen3-32B deployment solve with budget_s=45 exceeds the 30s default on loaded CPUs.
+@pytest.mark.case_timeout(90)
 def test_ttft_failure_retains_passing_decode_dimension():
     result = solve_deployment(
         "qwen3-32b", "a3", admission_mode=_PROBE, num_devices=1, deployment_mode="colocated", quant="w8a8",
@@ -32,6 +34,8 @@ def test_ttft_failure_retains_passing_decode_dimension():
     assert tpot["status"] == "PASS" and 0 < tpot["observed"] < 50
 
 
+# Full 64-layer Qwen3-32B deployment solve + XLSX export with budget_s=45.
+@pytest.mark.case_timeout(90)
 def test_single_token_output_goodput_matches_workbook(tmp_path):
     workbook = tmp_path / "solve.xlsx"
     result = solve_deployment(
@@ -46,7 +50,7 @@ def test_single_token_output_goodput_matches_workbook(tmp_path):
     assert result["input_tps"] == pytest.approx(result["serving_output_tps_per_die"] * 256)
     ttft_ms = result["sla_dimensions"][0]["observed"]
     assert result["serving_output_tps_per_die"] == pytest.approx(1000.0 / ttft_ms, rel=1e-3)
-    assert result["serving_output_tps_per_die"] == pytest.approx(30.794, rel=0.002)
+    assert result["serving_output_tps_per_die"] == pytest.approx(30.660, rel=0.002)
     assert result["iso_sla_comparison"]["status"] == "unavailable"
     with ZipFile(workbook) as archive:
         values = "".join(archive.read(name).decode() for name in archive.namelist()

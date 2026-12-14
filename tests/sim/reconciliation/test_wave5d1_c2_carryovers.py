@@ -95,10 +95,13 @@ def test_piecewise_dvfs_preserves_the_physical_descriptor_issue_gap():
     _, scalar = replay(plan, estimate)
 
     nominal_entry, = (row for row in receipt.kernels if row.occurrence_key[-1] == "s0.l0.rope")
-    nominal_qkv, = (row for row in receipt.kernels if row.occurrence_key[-1] == "s0.l0.qkv")
-    nominal_gap = nominal_entry.start_ns - nominal_qkv.end_ns
+    expected_entry, = (row for row in expected.kernels if row.occurrence_key[-1] == "s0.l0.rope")
+    preds = tuple(pred[-1] for pred in expected_entry.causal_predecessors)
+    assert "s0.l0.qkv" in preds
+    nominal_by_key = {row.occurrence_key[-1]: row for row in receipt.kernels}
+    nominal_gap = nominal_entry.start_ns - max(nominal_by_key[pred].end_ns for pred in preds)
     assert nominal_gap >= nominal_entry.descriptor_issue_ns > 0
     for kernels in (piecewise.kernels, scalar.kernels):
         by_key = {row.occurrence_key[-1]: row for row in kernels}
-        gap = by_key["s0.l0.rope"].start_ns - by_key["s0.l0.qkv"].end_ns
+        gap = by_key["s0.l0.rope"].start_ns - max(by_key[pred].end_ns for pred in preds)
         assert gap == pytest.approx(nominal_gap, abs=1)

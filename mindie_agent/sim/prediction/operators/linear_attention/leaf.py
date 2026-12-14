@@ -45,7 +45,17 @@ from mindie_agent.sim.ir.leaf_program import (
     TileWaveSpec,
     WavePhaseSpec,
 )
-from mindie_agent.sim.ir.leaf_specs import GdnParams, RecoverSsmParams, RecurrentKernelSpec
+from mindie_agent.sim.ir.leaf_specs import (
+    GDN_DECODE_VECTOR_LANE_ALIGNMENT as VECTOR_LANE_ALIGNMENT,
+)
+from mindie_agent.sim.ir.leaf_specs import (
+    GdnParams,
+    RecoverSsmParams,
+    RecurrentKernelSpec,
+)
+from mindie_agent.sim.ir.leaf_specs import (
+    gdn_decode_token_vector_ops as token_vector_ops,
+)
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.runtime.l2_residency import AdmissionMemoryView
@@ -752,10 +762,8 @@ def recurrent_pipe_time_us(work: ResourceWorkTerms, arch: DieMicroarchSpec) -> f
     )
 
 
-VECTOR_LANE_ALIGNMENT = 16
 _STATE_TILE_ELEMENTS = 8192
 _VALUE_TILE_COLUMN_LIMIT = 256
-QK_CAST_SCALE_OPS_PER_LANE = 3
 
 
 def head_ownership(
@@ -785,14 +793,6 @@ def state_value_step(aligned_key: int) -> int:
     if columns > _VALUE_TILE_COLUMN_LIMIT:
         columns = _VALUE_TILE_COLUMN_LIMIT - 1
     return columns // VECTOR_LANE_ALIGNMENT * VECTOR_LANE_ALIGNMENT
-
-
-def token_vector_ops(aligned_key: int, aligned_value: int, dv: int) -> int:
-    dot_ops = 2 * (2 * aligned_key - 1)
-    state_ops = aligned_key + 2 * aligned_key + aligned_key  # Decay, rank-one update, state copy.
-    value_ops = dot_ops + state_ops + 2 + 1  # Delta and output cast.
-    key_ops = (1 + 2 + QK_CAST_SCALE_OPS_PER_LANE) * aligned_key
-    return value_ops * dv + key_ops + aligned_value
 
 
 # Caller citations used when projecting source evidence.
@@ -1569,19 +1569,20 @@ def _standalone_gdn_work(op: PhysicalKernelOp, implementation: str) -> ResourceW
 
 
 def _state_transfer_work(op: PhysicalKernelOp) -> ResourceWorkTerms:
-    """Derive state-transfer bytes from bound ports or spec extents; retain declared work only when both are empty."""
+    """Derive state-transfer bytes from bound ports, physical tensors, or typed spec extents."""
     if op.input_ports or op.output_ports:
         read = float(sum(port.physical_bytes + port.scale_bytes for port in op.input_ports))
         write = float(sum(port.physical_bytes + port.scale_bytes for port in op.output_ports))
+        return ResourceWorkTerms(mte2_aiv_bytes=read, mte3_bytes=write, hbm_read_bytes=read, hbm_write_bytes=write)
+    if op.inputs or op.outputs:
+        read = float(sum(tensor.physical_bytes + tensor.scale_bytes for tensor in op.inputs))
+        write = float(sum(tensor.physical_bytes + tensor.scale_bytes for tensor in op.outputs))
         return ResourceWorkTerms(mte2_aiv_bytes=read, mte3_bytes=write, hbm_read_bytes=read, hbm_write_bytes=write)
     if op.spec.kind == "vector_norm" and op.spec.rows > 0 and op.spec.width > 0:
         read = float(op.spec.rows * op.spec.width * element_bytes(op.spec.input_dtype))
         write = float(op.spec.rows * op.spec.width * element_bytes(op.spec.output_dtype))
         return ResourceWorkTerms(mte2_aiv_bytes=read, mte3_bytes=write, hbm_read_bytes=read, hbm_write_bytes=write)
-    # Honest retention: synthetic empty-geometry VectorNormKernelSpec() state transfers carry no
-    # ports or tensor extents and supply their vector/byte ledger via declared_work.
-    work = op.declared_work
-    return work if work.mte2_aiv_bytes else replace(work, mte2_aiv_bytes=work.hbm_read_bytes)
+    return ResourceWorkTerms()
 
 
 def _build(

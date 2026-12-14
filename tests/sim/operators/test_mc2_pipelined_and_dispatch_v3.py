@@ -26,7 +26,7 @@ from mindie_agent.sim.ir.leaf_linkage import (
     RoutingRealizationContract,
     TensorPortContract,
 )
-from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram, ResourceWorkTerms, SyncEdge
+from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram, SyncEdge
 from mindie_agent.sim.ir.leaf_specs import MoeDispatchKernelSpec
 from mindie_agent.sim.ir.physical_plan import HcclCommGroup, PhysicalKernelOp, PhysicalKernelPlan
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
@@ -343,15 +343,11 @@ def test_tp_mc2_zero_declared_work_dependence_and_pipelined_overlap(
     with pytest.raises(ModelingError, match="mc2_tp_requires_typed_tensor_ports"):
         MC2_LEAF_DESCRIPTOR.kernel.build_program(replace(base_op, input_ports=(), output_ports=()), hw)
 
-    # Zero declared_work dependence: empty vs bogus declared_work yield identical programs.
+    # PhysicalKernelOp.declared_work is physically deleted; leaf derives work purely from spec/ports.
     prog_clean = MC2_LEAF_DESCRIPTOR.kernel.build_program(base_op, hw)
-    prog_bogus = MC2_LEAF_DESCRIPTOR.kernel.build_program(
-        replace(base_op, declared_work=ResourceWorkTerms(aic_flops=(("fp32", 999_999_999.0),), hccl_bytes=999_999_999.0)),
-        hw,
-    )
-    assert prog_clean.stages == prog_bogus.stages
-    assert prog_clean.sync_edges == prog_bogus.sync_edges
-    assert prog_clean.total_work == prog_bogus.total_work
+    assert not hasattr(base_op, "declared_work")
+    assert prog_clean.total_work.total_aic_flops > 0
+    assert prog_clean.total_work.hccl_bytes > 0
     _assert_directional_ports_only(prog_clean)
 
     # Exact FLOPs = 2 * M_full * N_eff * K_eff and L2 weight reuse on later waves.

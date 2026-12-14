@@ -27,6 +27,7 @@ from mindie_agent.sim.ir.feature_plan import (
     ResolvedMoeComm,
     SequenceParallelPolicy,
 )
+from mindie_agent.sim.ir.physical_plan import kernel_work_totals
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.frontend.moe_communication import (
     ALLGATHER,
@@ -138,10 +139,12 @@ def test_a5_mxfp_megamoe_shared_branch_work_is_counted_once(gated, effective):
         hidden, intermediate = case.model.hidden_size, layer.moe_intermediate_size
         routed = 6 * geo.routed_rows * hidden * intermediate
         shared = 6 * geo.base.logical_rows.value * hidden * layer.shared_intermediate_size
-        separate = sum(kernel.declared_work.total_aic_flops for kernel in kernels
-                       if kernel.occurrence_key[-1].endswith((".shared.gate_up", ".shared.down")))
+        separate = sum(
+            kernel_work_totals(kernel)[0] for kernel in kernels
+            if kernel.occurrence_key[-1].endswith((".shared.gate_up", ".shared.down"))
+        )
         assert separate == (shared if gated else 0)
-        assert fused.declared_work.total_aic_flops == routed + (0 if gated else shared)
+        assert kernel_work_totals(fused)[0] == routed + (0 if gated else shared)
         assert any(kernel.occurrence_key[-1].endswith(".shared_gate_apply") for kernel in kernels) == gated
     assert plan.verify_work_conservation().value.is_clean
 
