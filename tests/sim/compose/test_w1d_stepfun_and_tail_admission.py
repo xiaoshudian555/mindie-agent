@@ -61,9 +61,8 @@ def test_step_flash_models_achieve_complete_coverage_and_admit(model_key: str, q
             "stack_version": _NIGHTLY,
         },
     )
-    meta = dict(case.model.metadata)
-    assert meta["model_coverage"] == "complete"
-    assert not meta.get("unmodeled_features")
+    assert case.model.coverage.status == "complete"
+    assert not case.model.coverage.unmodeled_features
     moe_layers = [p for p in case.model.layer_plans if p.ffn == "moe"]
     assert moe_layers and all(p.router_mode == "sigmoid" for p in moe_layers)
     spine = CanonicalOriginSpine(case)
@@ -74,7 +73,7 @@ def test_step_flash_models_achieve_complete_coverage_and_admit(model_key: str, q
 def test_step_flash_router_activation_propagates_and_rejects_unknown() -> None:
     base = dict(CHECKPOINT_MODELS["step-3.5-flash"])
     soft = build_model_spec("step-3.5-flash-softmax", {**base, "moe_router_activation": "softmax"})
-    assert dict(soft.metadata)["model_coverage"] == "complete"
+    assert soft.coverage.status == "complete"
     assert all(p.router_mode == "softmax" for p in soft.layer_plans if p.ffn == "moe")
     assert dict(soft.catalog_facts)["normalization"]["norm_weight_offset"] == 1.0
     with pytest.raises(ModelingError, match="model_config_step5_router_activation_unsupported"):
@@ -132,20 +131,20 @@ def test_minimax_m2_eagle3_attaches_published_draft_and_resolves(model_key: str)
 
 def test_qwen25_vl_72b_text_scopes_vision_window_gap_but_rejects_visual_and_non_vision_gaps() -> None:
     raw = load_model("qwen2.5-vl-72b")
-    assert dict(raw.metadata)["unmodeled_features"] == ["vision_window_attention:full_attention_proxy"]
+    assert raw.coverage.unmodeled_features == ("vision_window_attention:full_attention_proxy",)
 
     # Real visual media without language_model_only must remain strictly rejected.
     with pytest.raises(ModelingError, match="model_coverage_incomplete:partial:qwen2.5-vl-72b"):
         validate_plane1_executable_model(raw, infer_text_scope=True, has_visual_media=True)
 
     # Non-vision coverage gaps alongside a vision gap must remain strictly rejected.
-    meta_with_extra_gap = tuple(
-        (k, [*v, "unrecognized_config_field:custom_extra"] if k == "unmodeled_features" else v)
-        for k, v in raw.metadata
+    coverage_with_extra_gap = replace(
+        raw.coverage,
+        unmodeled_features=(*raw.coverage.unmodeled_features, "unrecognized_config_field:custom_extra"),
     )
     with pytest.raises(ModelingError, match="model_coverage_incomplete:partial:qwen2.5-vl-72b"):
         validate_plane1_executable_model(
-            replace(raw, metadata=meta_with_extra_gap), infer_text_scope=True, has_visual_media=False,
+            replace(raw, coverage=coverage_with_extra_gap), infer_text_scope=True, has_visual_media=False,
         )
 
     # Text-only compose scopes cleanly and rejects subsequent visual media tokens.
@@ -164,7 +163,7 @@ def test_qwen25_vl_72b_text_scopes_vision_window_gap_but_rejects_visual_and_non_
             "stack_version": _NIGHTLY,
         },
     )
-    assert dict(case.model.metadata)["model_coverage"] == "complete"
+    assert case.model.coverage.status == "complete"
     spine = CanonicalOriginSpine(case)
     assert spine.resolve_invocation(_DECODE_STEP).logical_graph.nodes_by_rank
     with pytest.raises(ModelingError, match="model_language_only_rejects_visual_media"):
@@ -181,7 +180,7 @@ def test_mixtral_and_llama2_registered_checkpoints_admit_and_resolve(
     loaded = load_model(model_key)
     assert loaded.layers == expected_layers
     assert loaded.num_experts == expected_experts
-    assert dict(loaded.metadata)["model_coverage"] == "complete"
+    assert loaded.coverage.status == "complete"
     case = compose_case(
         model_key,
         _A3_9382,

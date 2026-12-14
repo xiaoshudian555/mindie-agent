@@ -3,7 +3,7 @@
   "device_arch": "A5",
   "sku_id": "ascend950dt_9582",
   "stack_or_cann_version": "cann-9.3.0+vllm-ascend@0c99d3fc",
-  "payload_sha256": "b1fc1f2e9f53b7e5e7a41a79f3f4cd6c07390786914928deadef9eea28c43372",
+  "payload_sha256": "6d50a5595bbb40c8aef181586552ca72a25e9b24fd085424651fc29ccb4bb164",
   "entries": [
     {
       "entry_id": "a5_cann_embedding",
@@ -3936,12 +3936,6 @@
           "y_scale::ND:@1"
         ]
       },
-      "min_cann_version": "9.3.0",
-      "max_cann_version": null,
-      "verified_cann_versions": [
-        "9.3.0"
-      ],
-      "optional_provider_pkg": null,
       "tuple_launch_ports": [
         {
           "inputs": [
@@ -3995,7 +3989,13 @@
             "y_scale::ND:@1"
           ]
         }
-      ]
+      ],
+      "min_cann_version": "9.3.0",
+      "max_cann_version": null,
+      "verified_cann_versions": [
+        "9.3.0"
+      ],
+      "optional_provider_pkg": null
     },
     {
       "entry_id": "a5_cann_dequant_swiglu_quant",
@@ -8235,6 +8235,197 @@
       "optional_provider_pkg": null
     },
     {
+      "entry_id": "a5_fla_recurrent_gdn_v2",
+      "abi_id": "aclnnRecurrentGatedDeltaRuleV2",
+      "available_on_device": true,
+      "backend_kind": "third_party_wheel",
+      "symbol_or_kernel": "aclnnRecurrentGatedDeltaRuleV2",
+      "device_arch": "A5",
+      "stack_or_cann_version": "cann-9.3.0+vllm-ascend@a28bbccfd",
+      "role": "third_party_kernel",
+      "dtype_tuple": [
+        [
+          "query:bf16:ND:dense::none",
+          "key:bf16:ND:dense::none",
+          "value:bf16:ND:dense::none",
+          "beta:bf16:ND:dense::none",
+          "state:fp32:ND:dense::none",
+          "actual_seq_lengths:int32:ND:none::none",
+          "ssm_state_indices:int32:ND:none::none",
+          "g:bf16:ND:dense::none",
+          "A_log:fp32:ND:dense::none",
+          "dt_bias:fp32:ND:dense::none"
+        ],
+        [
+          "query:bf16:ND:dense::none",
+          "key:bf16:ND:dense::none",
+          "value:bf16:ND:dense::none",
+          "beta:bf16:ND:dense::none",
+          "state:fp32:ND:dense::none",
+          "actual_seq_lengths:int32:ND:none::none",
+          "ssm_state_indices:int32:ND:none::none",
+          "g:bf16:ND:dense::none",
+          "num_accepted_tokens:int32:ND:none::none",
+          "A_log:fp32:ND:dense::none",
+          "dt_bias:fp32:ND:dense::none"
+        ],
+        [
+          "query:bf16:ND:dense::none",
+          "key:bf16:ND:dense::none",
+          "value:bf16:ND:dense::none",
+          "beta:bf16:ND:dense::none",
+          "state:fp32:ND:dense::none",
+          "actual_seq_lengths:int32:ND:none::none",
+          "ssm_state_indices:int32:ND:none::none",
+          "g:fp32:ND:dense::none"
+        ],
+        [
+          "query:bf16:ND:dense::none",
+          "key:bf16:ND:dense::none",
+          "value:bf16:ND:dense::none",
+          "beta:bf16:ND:dense::none",
+          "state:fp32:ND:dense::none",
+          "actual_seq_lengths:int32:ND:none::none",
+          "ssm_state_indices:int32:ND:none::none",
+          "g:fp32:ND:dense::none",
+          "num_accepted_tokens:int32:ND:none::none"
+        ],
+        [
+          "query:bf16:ND:dense::none",
+          "key:bf16:ND:dense::none",
+          "value:bf16:ND:dense::none",
+          "beta:bf16:ND:dense::none",
+          "state:bf16:ND:dense::none",
+          "actual_seq_lengths:int32:ND:none::none",
+          "ssm_state_indices:int32:ND:none::none",
+          "g:bf16:ND:dense::none",
+          "A_log:fp32:ND:dense::none",
+          "dt_bias:fp32:ND:dense::none"
+        ],
+        [
+          "query:bf16:ND:dense::none",
+          "key:bf16:ND:dense::none",
+          "value:bf16:ND:dense::none",
+          "beta:bf16:ND:dense::none",
+          "state:bf16:ND:dense::none",
+          "actual_seq_lengths:int32:ND:none::none",
+          "ssm_state_indices:int32:ND:none::none",
+          "g:bf16:ND:dense::none",
+          "num_accepted_tokens:int32:ND:none::none",
+          "A_log:fp32:ND:dense::none",
+          "dt_bias:fp32:ND:dense::none"
+        ],
+        [
+          "query:bf16:ND:dense::none",
+          "key:bf16:ND:dense::none",
+          "value:bf16:ND:dense::none",
+          "beta:bf16:ND:dense::none",
+          "state:bf16:ND:dense::none",
+          "actual_seq_lengths:int32:ND:none::none",
+          "ssm_state_indices:int32:ND:none::none",
+          "g:fp32:ND:dense::none"
+        ],
+        [
+          "query:bf16:ND:dense::none",
+          "key:bf16:ND:dense::none",
+          "value:bf16:ND:dense::none",
+          "beta:bf16:ND:dense::none",
+          "state:bf16:ND:dense::none",
+          "actual_seq_lengths:int32:ND:none::none",
+          "ssm_state_indices:int32:ND:none::none",
+          "g:fp32:ND:dense::none",
+          "num_accepted_tokens:int32:ND:none::none"
+        ]
+      ],
+      "shape_constraints": {
+        "k_min": 0,
+        "k_max_exclusive": 0,
+        "n_max_inclusive": 0,
+        "require_even_n": false,
+        "require_even_k_for_fp4": false,
+        "require_even_n_for_fp4_transb": false,
+        "require_m_divisible_by_ws": false,
+        "max_comm_bytes_formula": "none",
+        "hidden_allowed_set": [],
+        "hidden_range": [
+          0,
+          0
+        ],
+        "hidden_divisibility": 0,
+        "inter_min": 0,
+        "inter_max": 0,
+        "inter_divisibility": 0,
+        "topk_range": [
+          0,
+          0
+        ],
+        "max_shared_experts_per_rank": -1
+      },
+      "source_ref": {
+        "repository": "flashserve/flash-linear-attention-npu",
+        "revision": "7b0b1b7c14d87bba0e057a1ed341dd77a2c02b4b",
+        "relative_path": "fla/ops/ascendc/gdn/recurrent_gdn/recurrent_gated_delta_rule/op_host/recurrent_gated_delta_rule_tiling.cpp",
+        "source_sha256": "43cabaebd8f89451ccc98c77e23bcc34f9cb3f902933451a9e589ba088b7d1bb"
+      },
+      "graph_motif": "recurrent_gdn",
+      "vllm_ascend_track": "merged",
+      "required_stack_pass_id": "",
+      "required_mechanism_id": "",
+      "vllm_ascend_ref": "vllm_ascend/attention/gdn.py:1037",
+      "op_plugin_ref": "torch_custom/fla_npu/csrc/src/stable_recurrent_gated_delta_rule.cpp:82",
+      "cann_check_params_ref": "",
+      "device_kernel_expansion": [
+        "RecurrentGatedDeltaRule"
+      ],
+      "allowed_output_tuples": [
+        [
+          "out:bf16:ND"
+        ],
+        [
+          "out:bf16:ND"
+        ],
+        [
+          "out:bf16:ND"
+        ],
+        [
+          "out:bf16:ND"
+        ],
+        [
+          "out:bf16:ND"
+        ],
+        [
+          "out:bf16:ND"
+        ],
+        [
+          "out:bf16:ND"
+        ],
+        [
+          "out:bf16:ND"
+        ]
+      ],
+      "allowed_rank_placements": [
+        "local"
+      ],
+      "allowed_world_sizes": [
+        1
+      ],
+      "allowed_activations": [
+        "none"
+      ],
+      "allowed_model_scopes": [
+        "draft",
+        "target"
+      ],
+      "allow_bias": true,
+      "require_no_bias": false,
+      "probe_signature_sha256": "61248482e00503e3e2d25d0adab657e16dce8c52510a78ecdb76edda46e58e07",
+      "probe_domain_note": "FLA 26.11.0.dev20261126+7b0b1b7 is bundled by the selected vLLM Ascend stack. The signature digest covers stable_recurrent_gated_delta_rule.cpp, including ordered V2 dispatch and the mutable state. Source-derived only. No live wheel verification on this device.",
+      "min_cann_version": "9.0.RC1",
+      "max_cann_version": null,
+      "verified_cann_versions": [],
+      "optional_provider_pkg": null
+    },
+    {
       "entry_id": "a5_cann_text_gated_residual",
       "abi_id": "aclnnTextGatedResidual",
       "available_on_device": true,
@@ -9651,6 +9842,92 @@
       "require_no_bias": false,
       "probe_signature_sha256": "e357ee11b9245b6079656f55571245a137ee8de2bac049552a0da14bbf757389",
       "probe_domain_note": "Ordered 2-kernel TransposeBatchMatMul expansion (bias & perm_y=[0,1,2] A5-only per aclnn_transpose_batch_mat_mul.cpp:215,364); live_silicon_observed=Slice,TransposeBatchMatMul",
+      "min_cann_version": "9.3.0",
+      "max_cann_version": null,
+      "verified_cann_versions": [
+        "9.3.0"
+      ],
+      "optional_provider_pkg": null
+    },
+    {
+      "entry_id": "a5_cann_transpose_quant_batch_mat_mul_mx",
+      "abi_id": "aclnnTransposeQuantBatchMatMul",
+      "available_on_device": true,
+      "backend_kind": "cann_aclnn",
+      "symbol_or_kernel": "aclnnTransposeQuantBatchMatMul",
+      "device_arch": "A5",
+      "stack_or_cann_version": "cann-9.3.0+vllm-ascend@0c99d3fc",
+      "role": "dense_matmul",
+      "dtype_tuple": [
+        [
+          "x1:fp8_e4m3fn:ND:mx_fp8::fp8_e8m0",
+          "x2:fp8_e4m3fn:ND:mx_fp8::fp8_e8m0",
+          "x1_scale:fp8_e8m0:ND:dense::none",
+          "x2_scale:fp8_e8m0:ND:dense::none"
+        ]
+      ],
+      "shape_constraints": {
+        "k_min": 0,
+        "k_max_exclusive": 0,
+        "n_max_inclusive": 0,
+        "require_even_n": false,
+        "require_even_k_for_fp4": false,
+        "require_even_n_for_fp4_transb": false,
+        "require_m_divisible_by_ws": false,
+        "max_comm_bytes_formula": "none",
+        "hidden_allowed_set": [],
+        "hidden_range": [
+          0,
+          0
+        ],
+        "hidden_divisibility": 0,
+        "inter_min": 0,
+        "inter_max": 0,
+        "inter_divisibility": 0,
+        "topk_range": [
+          0,
+          0
+        ],
+        "max_shared_experts_per_rank": -1
+      },
+      "source_ref": {
+        "repository": "cann/ops-nn",
+        "revision": "1c16f87daa4426a325e5c383a651af68c94906d0",
+        "relative_path": "matmul/transpose_quant_batch_mat_mul/op_api/aclnn_transpose_quant_batch_mat_mul.cpp",
+        "source_sha256": "36567e5e310a11999fc0154444843eba60238ef890633b24a46ed6fa595705bf"
+      },
+      "graph_motif": "transpose_batchmatmul",
+      "vllm_ascend_track": "merged",
+      "required_stack_pass_id": "",
+      "required_mechanism_id": "",
+      "vllm_ascend_ref": "vllm_ascend/attention/dsa_v1.py:2272-2287",
+      "op_plugin_ref": "",
+      "cann_check_params_ref": "matmul/transpose_quant_batch_mat_mul/op_api/aclnn_transpose_quant_batch_mat_mul.cpp:362",
+      "device_kernel_expansion": [
+        "TransposeQuantBatchMatMul"
+      ],
+      "allowed_output_tuples": [
+        [
+          "y:bf16:ND"
+        ]
+      ],
+      "allowed_rank_placements": [
+        "local"
+      ],
+      "allowed_world_sizes": [
+        1
+      ],
+      "allowed_activations": [
+        "none"
+      ],
+      "allowed_model_scopes": [
+        "draft",
+        "target"
+      ],
+      "allow_bias": false,
+      "require_no_bias": true,
+      "probe_signature_sha256": "96b9ceb8a6b91edcba3e64fee708d53c32bb4b39649d0c98ce638b7357b9eb8c",
+      "probe_domain_note": "Source-derived A5 MXFP8 grouped output projection. The source signature covers dtype, scale and permutation checks in aclnn_transpose_quant_batch_mat_mul.cpp. No device probe claimed.",
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -24648,6 +24925,24 @@
         [
           "x:fp8_e4m3fn:ND:dense::none",
           "expert_idx:int32:ND:dense::none"
+        ],
+        [
+          "x:int8:ND:dense::none",
+          "expert_idx:int32:ND:dense::none",
+          "scale:fp32:ND:dense::none"
+        ],
+        [
+          "x:fp8_e4m3fn:ND:dense::none",
+          "expert_idx:int32:ND:dense::none",
+          "scale:fp8_e8m0:ND:dense::none"
+        ],
+        [
+          "x:bf16:ND:dense::none",
+          "expert_idx:int32:ND:dense::none"
+        ],
+        [
+          "x:bf16:ND:dense::none",
+          "expert_idx:int32:ND:dense::none"
         ]
       ],
       "shape_constraints": {
@@ -24762,6 +25057,30 @@
           "output:fp8_e4m3fn:ND",
           "activation_scales:fp8_e8m0:ND",
           "inverse_indices:int32:ND"
+        ],
+        [
+          "expanded_x:int8:ND",
+          "expanded_row_idx:int32:ND",
+          "expert_tokens_count:int64:ND",
+          "expanded_scale:fp32:ND"
+        ],
+        [
+          "expanded_x:fp8_e4m3fn:ND",
+          "expanded_row_idx:int32:ND",
+          "expert_tokens_count:int64:ND",
+          "expanded_scale:fp8_e8m0:ND"
+        ],
+        [
+          "expanded_x:int8:ND",
+          "expanded_row_idx:int32:ND",
+          "expert_tokens_count:int64:ND",
+          "expanded_scale:fp32:ND"
+        ],
+        [
+          "expanded_x:fp8_e4m3fn:ND",
+          "expanded_row_idx:int32:ND",
+          "expert_tokens_count:int64:ND",
+          "expanded_scale:fp8_e8m0:ND"
         ]
       ],
       "allowed_rank_placements": [
@@ -24780,7 +25099,7 @@
       "allow_bias": true,
       "require_no_bias": false,
       "probe_signature_sha256": "5cac6696bf7dc128b21945b40ba1caeb05819d5ac6feb5db48c3a537781ef2f9",
-      "probe_domain_note": "Unquantized routing with expert token counts enabled.",
+      "probe_domain_note": "aclnnMoeInitRoutingV3, LaunchL0AndCopyOutputs. quantMode=-1 permutes data and scales together. Dynamic routing from BF16 produces expanded scales without a scale input.",
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [],
@@ -31945,6 +32264,10 @@
         [
           "self:bf16:ND:dense::none",
           "mask:bool:ND:dense::none"
+        ],
+        [
+          "self:fp16:ND:dense::none",
+          "mask:bool:ND:dense::none"
         ]
       ],
       "shape_constraints": {
@@ -31981,7 +32304,7 @@
       "vllm_ascend_track": "merged",
       "required_stack_pass_id": "",
       "required_mechanism_id": "",
-      "vllm_ascend_ref": "",
+      "vllm_ascend_ref": "vllm_ascend/ops/vocab_parallel_embedding.py:410,439",
       "op_plugin_ref": "",
       "cann_check_params_ref": "ops-math/conversion/masked_fill/op_api/aclnn_masked_fill_scalar.cpp",
       "device_kernel_expansion": [
@@ -31993,6 +32316,9 @@
         ],
         [
           "self:bf16:ND"
+        ],
+        [
+          "self:fp16:ND"
         ]
       ],
       "allowed_rank_placements": [
@@ -32011,7 +32337,7 @@
       "allow_bias": true,
       "require_no_bias": false,
       "probe_signature_sha256": "0a9271b4926c822c80ef7918f4d43933dc90cda162111aa1d4d2bff10d9e6b09",
-      "probe_domain_note": "CANN scalar masked fill supports FP32 destination and boolean mask on Atlas A2, A3 and Ascend 950.",
+      "probe_domain_note": "FP32 routing and BF16/FP16 vocabulary outputs use a broadcastable bool mask. The vocabulary domain follows CheckDtypeValid and CheckShape in aclnn_masked_fill_scalar.cpp, lines 54-106, and the AICore list in masked_fill.cpp.",
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [],
@@ -32421,6 +32747,42 @@
           "x:fp16:ND:dense::none",
           "weight:int8:FRACTAL_NZ:antiquant_per_channel::fp16",
           "antiquant_scale:fp16:ND:dense::none"
+        ],
+        [
+          "x:bf16:ND:dense::none",
+          "weight:int4:ND:antiquant_per_group::bf16",
+          "antiquant_scale:bf16:ND:dense::none",
+          "antiquant_offset:bf16:ND:dense::none"
+        ],
+        [
+          "x:fp16:ND:dense::none",
+          "weight:int4:ND:antiquant_per_group::fp16",
+          "antiquant_scale:fp16:ND:dense::none",
+          "antiquant_offset:fp16:ND:dense::none"
+        ],
+        [
+          "x:bf16:ND:dense::none",
+          "weight:int8:ND:antiquant_per_channel::bf16",
+          "antiquant_scale:bf16:ND:dense::none",
+          "antiquant_offset:bf16:ND:dense::none"
+        ],
+        [
+          "x:bf16:ND:dense::none",
+          "weight:int8:FRACTAL_NZ:antiquant_per_channel::bf16",
+          "antiquant_scale:bf16:ND:dense::none",
+          "antiquant_offset:bf16:ND:dense::none"
+        ],
+        [
+          "x:fp16:ND:dense::none",
+          "weight:int8:ND:antiquant_per_channel::fp16",
+          "antiquant_scale:fp16:ND:dense::none",
+          "antiquant_offset:fp16:ND:dense::none"
+        ],
+        [
+          "x:fp16:ND:dense::none",
+          "weight:int8:FRACTAL_NZ:antiquant_per_channel::fp16",
+          "antiquant_scale:fp16:ND:dense::none",
+          "antiquant_offset:fp16:ND:dense::none"
         ]
       ],
       "shape_constraints": {
@@ -32464,6 +32826,24 @@
         "aclnnWeightQuantBatchMatmulV2"
       ],
       "allowed_output_tuples": [
+        [
+          "y:bf16:ND"
+        ],
+        [
+          "y:fp16:ND"
+        ],
+        [
+          "y:bf16:ND"
+        ],
+        [
+          "y:bf16:ND"
+        ],
+        [
+          "y:fp16:ND"
+        ],
+        [
+          "y:fp16:ND"
+        ],
         [
           "y:bf16:ND"
         ],

@@ -11,8 +11,7 @@
 """SSA LogicalOpNode producer/consumer value references and operand accounting.
 
 [Role] Resolve SSA def-use edges to named values and derive each consumer's
-  read work natively on ``LogicalOpNode``, with thin ``# TEMP_B2_TO_B4_BRIDGE``
-  adapters for unmigrated ``OpSpec`` callers.
+  read work natively on ``LogicalOpNode``.
 [Invariants] Explicit ports take precedence over bare producer dependencies.
   Access geometry, repeats and issued bytes belong to the consumer. Only one
   SSA def-use analysis implementation exists.
@@ -26,7 +25,7 @@ import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Protocol, TypeAlias
 
-from mindie_agent.sim.ir.bindings import NodeId, domain_id_text
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, domain_id_text
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_extended_contracts import (
     MatrixExecutionDeclaration,
@@ -36,13 +35,11 @@ from mindie_agent.sim.ir.op_extended_contracts import (
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.values.typed import (
     LoweringValue,
-    _bridge_hints,
-    _LogicalBridgeHints,
     _node_dtype,
     _node_local_shape,
-    _opspec_as_logical_node,
     _row_shape_logical,
     _strip_port_prefix,
+    batched_matrix_weight_shape,
     project_consumer_input_views_logical,
     project_matmul_input_view_logical,
     typed_value,
@@ -50,8 +47,6 @@ from mindie_agent.sim.prediction.values.typed import (
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.schema.operators import OpSpec
-
     _ValueName: TypeAlias = str | int
     _ValueUse: TypeAlias = tuple[str, _ValueName]
     _ValuesById: TypeAlias = Mapping[str, Sequence[LoweringValue]]
@@ -59,7 +54,6 @@ if TYPE_CHECKING:
     _SelectedValue: TypeAlias = tuple[LoweringValue | None, _ValueName | None]
     _SelectValue: TypeAlias = Callable[[str], _SelectedValue]
     _JoinedValues: TypeAlias = dict[str, tuple[LoweringValue, LoweringValue]]
-    _ConsumerIndex: TypeAlias = tuple[dict[str, OpSpec], dict[str, list[tuple[int, OpSpec]]]]
     _LogicalConsumerIndex: TypeAlias = tuple[dict[str, LogicalOpNode], dict[str, list[tuple[int, LogicalOpNode]]]]
 
     class _AddAccess(Protocol):
@@ -173,11 +167,18 @@ def _group_list_input_value_logical(
     node: LogicalOpNode, operands: OperandExecutionDeclaration, group_list_producer: str,
     produced_by_dep: _ValuesById, selected: _SelectValue, add: _AddAccess,
 ) -> LoweringValue:
-    group_list_val = _select_named_value(group_list_producer, "group_list", produced_by_dep)
+    candidates = produced_by_dep.get(group_list_producer) or ()
+    group_list_val = next((val for val in candidates
+                           if val["output"] in {"group_list", "expert_tokens_count", "expert_token_nums"}), None)
     if group_list_val is None:
         group_list_val, _ = selected(group_list_producer)
+    if group_list_val is not None and operands.group_list_shape.present and (
+        tuple(group_list_val["logical_shape"]) != operands.group_list_shape.value
+        or group_list_val["dtype"] != operands.group_list_dtype.value_or(DTypeCode.INT64)
+    ):
+        raise ModelingError(f"grouped_matrix_bad_group_list:{node.op_id}")
     if group_list_val is None:
-        gl_dtype = operands.group_list_dtype.value_or("int64")
+        gl_dtype = operands.group_list_dtype.value_or(DTypeCode.INT64)
         gl_shape = operands.group_list_shape.value_or((node.execution.lowering.matrix_weight_bank_groups.value_or(1),))
         group_list_val = typed_value(
             producer=group_list_producer, dtype=gl_dtype, shape=gl_shape, storage_shape=gl_shape,
@@ -197,6 +198,30 @@ def _weight_input_values_logical(
     *, local_shape: tuple[int, ...], semantic_shape: tuple[int, ...],
 ) -> tuple[LoweringValue, ...]:
     weight_n, weight_k = local_shape[1], local_shape[2]
+    if batch_weight := batched_matrix_weight_shape(node):
+        weight = typed_value(producer="", dtype=weight_dtype, shape=batch_weight, output="weight", role="weight",
+                             source=f"{node.op_id}:weight_format", contract="parameter_value")
+        bound = add(weight, role="weight", field="weight", shape=batch_weight)
+        if "TransposeQuantBatchMatMul" in node.execution.lowering.native_implementation.value.native_kinds:
+            dims = node.quant.weight_scale_shape.value
+            scales = typed_value(producer="", dtype=node.quant.weight_scale_format.value, shape=dims,
+                                 output="x2_scale", role="scale", source=f"{node.op_id}:x2_scale", contract="parameter_value")
+            return bound, add(scales, role="scale", field="x2_scale", shape=dims)
+        return (bound,)
+    if node.semantic_kind not in {"grouped_gemm", "grouped_moe"} and node.quant.linear_method.text_or("") in {"w8a16", "w4a16"}:
+        matrix = node.execution.matrix.value
+        payload = (weight_n, weight_k) if matrix.b_transposed.value_or(True) else (weight_k, weight_n)
+        scale_dtype, scale_shape = node.quant.weight_scale_format.value, node.quant.weight_scale_shape.value
+        metadata = ("antiquant_scale", "antiquant_offset") if node.quant.int8_weight_metadata.value == "scale_offset" else ("antiquant_scale",)
+        params = (("weight", weight_dtype, payload), *((name, scale_dtype, scale_shape) for name in metadata))
+        return tuple(
+            add(
+                typed_value(producer="", dtype=dtype, shape=shape, output=name, role="weight",
+                            source=f"{node.op_id}:{name}", contract="parameter_value"),
+                role="weight", field=name, shape=shape, repeats_value=operands.input_repeats.value_or(1),
+                explicit_bytes=_operand_bytes(operands.operand_read_bytes, name),
+            ) for name, dtype, shape in params
+        )
     sharding = node.sharding
     col_span = sharding.ep_alltoall_column_span
     col_start, full_n = 0, weight_n
@@ -346,7 +371,7 @@ def _matmul_input_values_logical(
     expected_rows = rows.value_or(m)
     shape_rows = int(math.ceil(expected_rows)) if expected_rows > 0 else 0
     group_list_producer = _producer_name(operands.group_list_producer, node.data_deps)
-    activation_deps = tuple(dep for dep in node.data_deps if dep != group_list_producer)
+    activation_deps = tuple(dep for dep in node.data_deps if dep != group_list_producer) or node.data_deps
     payload_producer = _producer_name(node.ports.payload_producer, node.data_deps)
     scale_producer = _producer_name(operands.activation_scale_producer, node.data_deps)
     payload_output = node.ports.source_output.value.value if node.ports.source_output.present else ""
@@ -431,7 +456,7 @@ def _matmul_input_values_logical(
     project_matmul_input_view_logical(node, values[0], storage)
     seen_outputs = {primary_output}
     for out in ports_by_dep.get(dependency) or ():
-        if out in {"payload", "output", "activation", None} or out in seen_outputs:
+        if out in {"payload", "output", "activation", "expert_tokens_count", "expert_token_nums", "group_list", None} or out in seen_outputs:
             continue
         seen_outputs.add(out)
         val = _select_named_value(dependency, out, produced_by_dep)
@@ -472,13 +497,12 @@ def _matmul_input_values_logical(
 
 
 def producer_input_values_logical(
-    node: LogicalOpNode, outputs_by_id: _ValuesById | None = None, source_dtype: str | None = None, *,
-    _hints: _LogicalBridgeHints | None = None,
+    node: LogicalOpNode, outputs_by_id: _ValuesById | None = None, source_dtype: str | None = None,
 ) -> tuple[LoweringValue, ...]:
     """Resolve every consumer operand on ``LogicalOpNode`` by value identity."""
     operands = node.execution.operands.value_or(OperandExecutionDeclaration())
-    local_shape = _node_local_shape(node, _hints)
-    semantic_shape = _hints.semantic_shape if _hints is not None else local_shape
+    local_shape = _node_local_shape(node)
+    semantic_shape = local_shape
     is_matmul = node.execution.lowering.program_kind.text_or("") == "matmul" and len(local_shape) >= 3
     if not node.data_deps and not (is_matmul and (source_dtype or node.quant.input_format.present)):
         return ()
@@ -523,7 +547,7 @@ def producer_input_values_logical(
         phase_inputs.update(_join_activation_parts_logical(node, deps, operands.activation_concat_shape.value, local_shape, 0, selected))
     values: list[LoweringValue] = []
     seen: set[tuple[str, _ValueName | None, str | None]] = set()
-    node_dtype = _node_dtype(node, _hints)
+    node_dtype = _node_dtype(node)
     for dep in node.data_deps:
         selected_entries: list[tuple[LoweringValue, _ValueName | None]] = []
         for port in ports_by_dep.get(dep) or ():
@@ -544,8 +568,9 @@ def producer_input_values_logical(
             if key in seen:
                 continue
             seen.add(key)
+            field = "ep_send_counts" if node.semantic_kind == "mc2_protocol" and out == "ep_recv_counts" else out
             values.append(add(
-                val, role="input", field=out or "input", shape=tuple(val.get("logical_shape") or ()),
+                val, role="input", field=field or "input", shape=tuple(val.get("logical_shape") or ()),
                 dependency="" if is_joined else dep, repeats_value=repeats,
                 explicit_bytes=_operand_bytes(explicit, out, dep),
             ))
@@ -634,10 +659,7 @@ def consumer_value_uses_logical(
         if requested and requested in available:
             output = requested
         elif (allow_primary or requested in {None, "payload", "output", "activation"}) and produced:
-            first_out = produced[0].get("output")
-            if first_out is None:
-                return
-            output = first_out
+            output = produced[0]["output"]
         else:
             return
         if not output:
@@ -655,36 +677,3 @@ def consumer_value_uses_logical(
             if dep in member_set and not any(member == dep for member, _ in uses):
                 add(dep, None)
     return tuple(uses)
-
-
-# ---------------------------------------------------------------------------
-# # TEMP_B2_TO_B4_BRIDGE: thin OpSpec boundary adapters -> pure SSA core
-# ---------------------------------------------------------------------------
-
-
-def producer_input_values(
-    op: OpSpec, outputs_by_id: _ValuesById | None = None, source_dtype: str | None = None,
-) -> tuple[LoweringValue, ...]:
-    """# TEMP_B2_TO_B4_BRIDGE: forward to ``producer_input_values_logical``."""
-    return producer_input_values_logical(
-        _opspec_as_logical_node(op), outputs_by_id, source_dtype, _hints=_bridge_hints(op),
-    )
-
-
-def consumer_index(ops: Iterable[OpSpec]) -> _ConsumerIndex:
-    """# TEMP_B2_TO_B4_BRIDGE: forward to ``consumer_index_logical``."""
-    op_seq = tuple(ops)
-    by_op = {op.op_id: op for op in op_seq}
-    _, logical_by_prod = consumer_index_logical(_opspec_as_logical_node(op) for op in op_seq)
-    by_producer = {
-        prod: [(idx, by_op[node.op_id]) for idx, node in items]
-        for prod, items in logical_by_prod.items()
-    }
-    return by_op, by_producer
-
-
-def consumer_value_uses(
-    op: OpSpec, member_ids: Iterable[str], values_by_id: _ValuesById,
-) -> tuple[_ValueUse, ...]:
-    """# TEMP_B2_TO_B4_BRIDGE: forward to ``consumer_value_uses_logical``."""
-    return consumer_value_uses_logical(_opspec_as_logical_node(op), member_ids, values_by_id)

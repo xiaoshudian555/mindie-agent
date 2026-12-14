@@ -17,15 +17,15 @@ from dataclasses import replace
 from mindie_agent.sim.api import compose_case
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine, StepRequest
 from mindie_agent.sim.ir.bindings import SimulationAdmissionMode
-from mindie_agent.sim.prediction.frontend.mc2_fullmesh_calls import lower_fullmesh
-from mindie_agent.sim.prediction.frontend.moe_payloads import plain_dispatch
-from mindie_agent.sim.prediction.values.typed import produced_values
-from mindie_agent.sim.schema.operators import (
-    EMPTY_OP_EXECUTION_CONTRACT,
+from mindie_agent.sim.ir.op_contracts import (
     EMPTY_OP_PORT_CONTRACT,
     EMPTY_OP_QUANT_CONTRACT,
     EMPTY_OP_SHARDING_CONTRACT,
 )
+from mindie_agent.sim.ir.op_execution_contracts import EMPTY_OP_EXECUTION_CONTRACT
+from mindie_agent.sim.prediction.frontend.mc2_fullmesh_calls import lower_fullmesh_logical
+from mindie_agent.sim.prediction.frontend.moe_payloads import plain_dispatch_logical
+from mindie_agent.sim.prediction.values.typed import produced_values_logical
 
 _PROBE, _A3, _A5 = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE, "Ascend910_9362", "Ascend950DT_9582"
 
@@ -71,22 +71,23 @@ def test_mc2_v2_v3_gdn_fia_and_swiglu_quant_shapes() -> None:
     case = compose_case("glm-5.3-flash", _A5, options={"layers": 4, "tp": 4, "ep": 4, "quant": "bf16", "admission_mode": _PROBE})
     layer = next(plan for plan in case.model.layer_plans if plan.num_experts)
     p = f"s0.l{layer.index}"
-    (raw_d,), *_ = plain_dispatch(
+    (raw_d,), *_ = plain_dispatch_logical(
         prefix=p, plan=layer, stage=0, requests=(), deps=(p + ".pack",), mode="decode", tokens=4, latent=64, ep=4,
         collective_meta=(), dispatch_row_bytes=128, dispatch_exchange_bytes=384, dispatch_quant_meta=(), mask_meta=(),
         source_traffic=None, exchange_options={"ep_alltoall": False, "overlap": 0.0, "eplb": 1.0, "ranks_per_node": 4},
         exchange_factor=1.0, receive_rows=6, gate_row_cut=None, received_dtype="bf16", received_row_bytes=128,
         needs_reorder=False, phys_local_experts=layer.num_experts // 4,
     )
-    stub = replace(raw_d, op_id=p + ".pack", deps=(), returns=(), ports=EMPTY_OP_PORT_CONTRACT,
+    stub = replace(raw_d, op_id=p + ".pack", data_deps=(), control_deps=(),
+                   logical_outputs=raw_d.logical_outputs[:1], ports=EMPTY_OP_PORT_CONTRACT,
                    quant=EMPTY_OP_QUANT_CONTRACT, sharding=EMPTY_OP_SHARDING_CONTRACT, execution=EMPTY_OP_EXECUTION_CONTRACT)
-    fm = lower_fullmesh(
-        (stub, raw_d, replace(stub, op_id=p + ".combine", deps=(p + ".expert_down",)), replace(stub, op_id=p + ".unpack", deps=(p + ".combine",))),
+    fm = lower_fullmesh_logical(
+        (stub, raw_d, replace(stub, op_id=p + ".combine", data_deps=(p + ".expert_down",)), replace(stub, op_id=p + ".unpack", data_deps=(p + ".combine",))),
         selected={"dispatch_quant": "none"}, runtime=replace(case.runtime, moe_recipe="alltoall", kernels={}),
         prefix=p, tokens=4, top_k=layer.top_k, width=64, experts=layer.num_experts, ep=4, source_partitions=1,
         received_assignments=6.0, dtype="bf16", valid_tokens=2.0,
     )
-    val = produced_values(next(op for op in fm if op.op_id == p + ".dispatch"))[0]
+    val = produced_values_logical(next(node for node in fm if node.op_id == p + ".dispatch"))[0]
     assert tuple(val["logical_shape"]) == (6, 64) and tuple(val["storage_shape"]) == (16 * min(layer.num_experts // 4, layer.top_k), 64)
 
 
@@ -100,8 +101,11 @@ def test_attnres_kda_mla_mhc_cast_and_gbsa_shapes() -> None:
     assert k31["s0.l1.shared.situ.gate"].input_ports[0].physical_shape == (4, 3072)
 
     dsv32 = {k.occurrence_key[-1]: k for k in _compile("deepseek-v3.2", _A3, {"layers": 4, "tp": 8, "ep": 8, "quant": "w8a8"})}
-    assert dsv32["s0.l0.mla_prolog.native"].output_ports[0].port_name == "output__0"
-    assert dsv32["s0.l0.mla_prolog.native"].output_ports[0].physical_shape == (4, 16, 512)
+    # MLAPO exposes five distinct destinations. The indexer consumes the normalized Q projection.
+    assert [(port.port_name, port.physical_shape) for port in dsv32["s0.l0.mla_prolog.native"].output_ports] == [
+        ("q_out", (4, 16, 512)), ("kv_cache_out", (4, 1, 512)), ("q_rope_out", (4, 16, 64)),
+        ("kr_cache_out", (4, 1, 64)), ("norm", (4, 1536)),
+    ]
     assert dsv32["s0.l0.index_lightning"].output_ports[0].physical_shape == (4, 1, 2048)
     assert dsv32["s0.l0.v_expand"].input_ports[0].physical_shape == (4, 16, 512)
     assert dsv32["s0.l0.v_expand"].output_ports[0].physical_shape == (4, 16, 128)

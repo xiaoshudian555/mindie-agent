@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, TypeAlias
 
 from . import op_enums
 from .bindings import (
@@ -29,7 +29,7 @@ from .domain_types import (
     ParameterSelectorId,
     SymbolName,
 )
-from .feature_plan import DeploymentRole, FeatureTrack, ForceEplbMode
+from .feature_plan import CapturedExecutionMode, DeploymentRole, FeatureTrack, ForceEplbMode
 from .leaf_linkage import RoutingRealizationContract
 from .leaf_program import ResourceWorkTerms
 from .leaf_specs import AttentionKernelSpec, RotaryParams
@@ -73,23 +73,42 @@ from .op_extended_contracts import (
 )
 from .total_values import EMPTY_SLOT, JsonObject, Slot
 
+SpSourceKind: TypeAlias = Literal["explicit", "structural", "default", "production", "profile", "raw_eager"]
 
 @dataclass(frozen=True, slots=True)
 class OpExecutionPolicy:
     """Options governing native implementation selection."""
     raw_eager: Slot[bool] = EMPTY_SLOT
+    production: Slot[bool] = EMPTY_SLOT
+    va_recommended: Slot[bool] = EMPTY_SLOT
     automatic_optional_fusions: Slot[bool] = EMPTY_SLOT
     target_only: Slot[bool] = EMPTY_SLOT
     allow_unmerged_pr: Slot[bool] = EMPTY_SLOT
     prefer_native: Slot[bool] = EMPTY_SLOT
     selection_mode: Slot[op_enums.SelectionMode] = EMPTY_SLOT
+    graph_capture_mode: Slot[Literal["none", "piecewise", "full"]] = EMPTY_SLOT
+    captured_execution_mode: Slot[CapturedExecutionMode] = EMPTY_SLOT
+    enable_torch_compile: Slot[bool] = EMPTY_SLOT
+    enable_npugraph_ex: Slot[bool] = EMPTY_SLOT
+    mlapo: Slot[bool] = EMPTY_SLOT
+    sp: Slot[bool] = EMPTY_SLOT
+    sp_source: Slot[SpSourceKind] = EMPTY_SLOT
+    enable_flashcomm1: Slot[bool] = EMPTY_SLOT
+    host_dma_h2d_source: str = ""
+    host_dma_memory_source: str = ""
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
-            "raw_eager": encode(self.raw_eager),
+            "raw_eager": encode(self.raw_eager), "production": encode(self.production),
+            "va_recommended": encode(self.va_recommended),
             "automatic_optional_fusions": encode(self.automatic_optional_fusions),
             "target_only": encode(self.target_only), "allow_unmerged_pr": encode(self.allow_unmerged_pr),
             "prefer_native": encode(self.prefer_native), "selection_mode": encode(self.selection_mode),
+            "graph_capture_mode": encode(self.graph_capture_mode), "captured_execution_mode": encode(self.captured_execution_mode),
+            "enable_torch_compile": encode(self.enable_torch_compile), "enable_npugraph_ex": encode(self.enable_npugraph_ex),
+            "mlapo": encode(self.mlapo), "sp": encode(self.sp), "sp_source": encode(self.sp_source),
+            "enable_flashcomm1": encode(self.enable_flashcomm1),
+            "host_dma_h2d_source": encode(self.host_dma_h2d_source), "host_dma_memory_source": encode(self.host_dma_memory_source),
         }
 
 @dataclass(frozen=True, slots=True)
@@ -771,13 +790,10 @@ class OpRuntimeContract:
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
-            "checkpoint_repo_id": encode(self.checkpoint_repo_id),
-            "deployment_mode": encode(self.deployment_mode), "idx": encode(self.idx),
-            "sku": encode(self.sku), "unmodeled_component": encode(self.unmodeled_component),
-            "enable_prefix_caching": encode(self.enable_prefix_caching),
-            "enable_torch_compile": encode(self.enable_torch_compile),
-            "va_recommended": encode(self.va_recommended), "layers": encode(self.layers),
-            "max_model_len": encode(self.max_model_len),
+            "checkpoint_repo_id": encode(self.checkpoint_repo_id), "deployment_mode": encode(self.deployment_mode),
+            "idx": encode(self.idx), "sku": encode(self.sku), "unmodeled_component": encode(self.unmodeled_component),
+            "enable_prefix_caching": encode(self.enable_prefix_caching), "enable_torch_compile": encode(self.enable_torch_compile),
+            "va_recommended": encode(self.va_recommended), "layers": encode(self.layers), "max_model_len": encode(self.max_model_len),
             "va_recommended_mtp_proposal_tokens": encode(self.va_recommended_mtp_proposal_tokens),
             "execution_policy": encode(self.execution_policy), "single_spine": encode(self.single_spine),
             "unmodeled_features": encode(self.unmodeled_features),
@@ -857,19 +873,13 @@ class OpExecutionContract:
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         encode_part = execution_part_encoder(encode)
         return {
-            "matrix": encode(self.matrix),
-            "transport": encode(self.transport),
-            "kernels": encode(self.kernels),
-            "operands": encode(self.operands),
-            "rewrite": encode(self.rewrite),
+            "matrix": encode(self.matrix), "transport": encode(self.transport), "kernels": encode(self.kernels),
+            "operands": encode(self.operands), "rewrite": encode(self.rewrite),
             "attention": encode_part(self.attention), "moe": encode_part(self.moe),
-            "recurrent": encode_part(self.recurrent),
-            "speculation": encode_part(self.speculation),
+            "recurrent": encode_part(self.recurrent), "speculation": encode_part(self.speculation),
             "fusion": encode_part(self.fusion), "memory": encode_part(self.memory),
-            "lowering": encode_part(self.lowering),
-            "pointwise": encode_part(self.pointwise),
-            "runtime": encode_part(self.runtime),
-            "token_work": encode_part(self.token_work),
+            "lowering": encode_part(self.lowering), "pointwise": encode_part(self.pointwise),
+            "runtime": encode_part(self.runtime), "token_work": encode_part(self.token_work),
         }
 
     def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:

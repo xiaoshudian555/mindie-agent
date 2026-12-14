@@ -84,9 +84,9 @@ def _gemm_node(
     ops_decl = OperandExecutionDeclaration(weight_bytes=Slot.of(weight_bytes)) if weight_bytes > 0 else OperandExecutionDeclaration()
     quant = OpQuantContract(
         activation_format=Slot.of(in_dt),
-        compute_format=Slot.of("bf16" if dt == DTypeCode.BF16 else "fp16"),
-        output_format=Slot.of("bf16" if dt == DTypeCode.BF16 else "fp16"),
-        weight_format=Slot.of("bf16" if dt == DTypeCode.BF16 else "fp16"),
+        compute_format=Slot.of(DTypeCode.BF16 if dt == DTypeCode.BF16 else DTypeCode.FP16),
+        output_format=Slot.of(DTypeCode.BF16 if dt == DTypeCode.BF16 else DTypeCode.FP16),
+        weight_format=Slot.of(DTypeCode.BF16 if dt == DTypeCode.BF16 else DTypeCode.FP16),
     )
     return LogicalOpNode(
         op_id, family, layer, "decode",  # type: ignore[arg-type]
@@ -258,7 +258,7 @@ def test_local_tp_logical_column_shared_gather_row_prequant_and_paired_ffn() -> 
         (_ts("output", (4, 512)),), (_ts("output", (4, 512), DTypeCode.FP8_E4M3),),
         ("s0.l0.q_proj",), (), "quantize",
         input_producers=((0, "s0.l0.q_proj", "output"),),
-        quant=OpQuantContract(input_format=Slot.of("bf16"), output_format=Slot.of("fp8_e4m3")),
+        quant=OpQuantContract(input_format=Slot.of(DTypeCode.BF16), output_format=Slot.of(DTypeCode.FP8_E4M3)),
         stage=0, requests=("r0",),
     )
     o_proj = _gemm_node("s0.l0.o_proj", ("s0.l0.o_quant",), m=4, n=512, k=512, category="attn.o", act_dt=DTypeCode.FP8_E4M3)
@@ -322,7 +322,11 @@ def test_local_tp_cohort_logical_vocab_alignment_and_idle_synthesis() -> None:
         "admission_mode": _PROBE, "layers": 1, "dp": 2, "tp": 1, "ep": 1, "quant": "bf16",
     })
     parallel = replace(case.runtime.parallel, linear_sharding=LinearShardingPlan((("dense_mlp", 2),)))
-    runtime = replace(case.runtime, parallel=parallel, metadata=(*case.runtime.metadata, ("lmhead_tensor_parallel_size", 2)))
+    runtime = replace(
+        case.runtime,
+        parallel=parallel,
+        sharding_overrides=replace(case.runtime.sharding_overrides, lmhead_tp_size=2),
+    )
 
     def _vocab_graph(rows: int, *, include_mlp: bool) -> tuple[LogicalOpNode, ...]:
         nodes: list[LogicalOpNode] = []

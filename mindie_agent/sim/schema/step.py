@@ -43,6 +43,7 @@ from mindie_agent.contracts.stage_e_admission import (
     SimulationAdmissionMode,
 )
 from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_execution_contracts import OpMemoryContract
 from mindie_agent.sim.ir.op_extended_contracts import RegionTensorObligation
 from mindie_agent.sim.ir.total_values import (
@@ -80,7 +81,6 @@ from mindie_agent.sim.schema.json_wire import WireEncoder, is_wire_null
 from mindie_agent.sim.schema.model import LayerPlan
 from mindie_agent.sim.schema.operators import (
     KernelBinding,
-    OpSpec,
     TensorPrecisionABI,
 )
 from mindie_agent.sim.schema.parallel import ReshardAction
@@ -492,25 +492,12 @@ class ProfileStepEvidence:
 
     @classmethod
     def from_software(cls, software: Software) -> ProfileStepEvidence:
-        production_prediction: WireJsonValue = JsonNull.NULL
-        diagnostic_mode: WireJsonValue = JsonNull.NULL
-        gaps: tuple[str, ...] = ()
+        admission = software.admission
+        production = admission.production_prediction is not False and admission.diagnostic_mode is not True
         geometry: Slot[CanonicalJsonObject] = EMPTY_SLOT
-        for key, value in software.metadata:
-            if key == "production_prediction":
-                production_prediction = value
-            elif key == "diagnostic_mode":
-                diagnostic_mode = value
-            elif key == "diagnostic_gaps":
-                if isinstance(value, str):
-                    gaps = (value,)
-                elif isinstance(value, list) and all(isinstance(item, str) for item in value):
-                    gaps = tuple(item for item in value if isinstance(item, str))
-                else:
-                    gaps = ()
-            elif key == "profile_step":
-                geometry = Slot.of(value) if isinstance(value, dict) else EMPTY_SLOT
-        return cls(production_prediction is not False and diagnostic_mode is not True, gaps, geometry)
+        if software.profiler_provenance.present and software.profiler_provenance.value.profile_step_geometry.present:
+            geometry = Slot.of(software.profiler_provenance.value.profile_step_geometry.value.to_wire_dict())
+        return cls(production, admission.diagnostic_gaps, geometry)
 
 
 def _select_profile_step(value: Slot[CanonicalJsonObject], step_id: Slot[str]) -> CanonicalJsonObject:
@@ -819,22 +806,12 @@ class OperatorSequenceRow:
     wave: Slot[WaveBreakdown] = EMPTY_SLOT
     kernel_binding: Slot[KernelBinding] = EMPTY_SLOT
     precision_abi: Slot[TensorPrecisionABI] = EMPTY_SLOT
-    recipe: str = ""
-    op_spec: Slot[OpSpec] = field(
-        default_factory=Slot.empty, repr=False, metadata=_HIDDEN_WIRE,
-    )
-    sources: tuple[SourceRef, ...] = field(
-        default=(), repr=False, metadata=_HIDDEN_WIRE,
-    )
-    transport_obligations: Slot[JsonObject] = field(
-        default_factory=Slot.empty, repr=False, metadata=_HIDDEN_WIRE,
-    )
-    reshard_action: Slot[ReshardAction] = field(
-        default_factory=Slot.empty, repr=False, metadata=_HIDDEN_WIRE,
-    )
-    transport_bound_ms: Metric[float] = field(
-        default_factory=Metric.unobserved, repr=False, metadata=_HIDDEN_WIRE,
-    )
+    recipe: str = ""  # TEMP_B4_BRIDGE: legacy display label; prefer implementation
+    sources: tuple[SourceRef, ...] = field(default=(), repr=False, metadata=_HIDDEN_WIRE)
+    transport_obligations: Slot[JsonObject] = field(default_factory=Slot.empty, repr=False, metadata=_HIDDEN_WIRE)
+    reshard_action: Slot[ReshardAction] = field(default_factory=Slot.empty, repr=False, metadata=_HIDDEN_WIRE)
+    transport_bound_ms: Metric[float] = field(default_factory=Metric.unobserved, repr=False, metadata=_HIDDEN_WIRE)
+    logical_op: Slot[LogicalOpNode] = field(default_factory=Slot.empty, repr=False, metadata=_HIDDEN_WIRE)
 
     def wire_fields(self, encode: WireEncoder) -> WireJsonObject:
         return {
@@ -854,7 +831,7 @@ class OperatorSequenceRow:
             "wave": encode(self.wave),
             "kernel_binding": encode(self.kernel_binding),
             "precision_abi": encode(self.precision_abi),
-            "recipe": encode(self.recipe),
+            "recipe": encode(self.recipe),  # TEMP_B4_BRIDGE: legacy wire label
         }
 
 
@@ -944,13 +921,10 @@ class StepEvaluation:
         }
 
 
-_ORIGIN_HIDDEN_WIRE: Mapping[str, bool] = MappingProxyType({"wire": False})
-
-
 @dataclass(frozen=True, slots=True)
 class OriginStepRow(OperatorSequenceRow):
-    evaluated_kernel: EvaluatedKernelReceipt = field(kw_only=True, repr=False, metadata=_ORIGIN_HIDDEN_WIRE)
-    physical_kernel: PhysicalKernelOp = field(kw_only=True, repr=False, metadata=_ORIGIN_HIDDEN_WIRE)
+    evaluated_kernel: EvaluatedKernelReceipt = field(kw_only=True, repr=False, metadata=_HIDDEN_WIRE)
+    physical_kernel: PhysicalKernelOp = field(kw_only=True, repr=False, metadata=_HIDDEN_WIRE)
 
     @property
     def abi_invocation(self) -> AbiInvocationSpec | None:
@@ -970,10 +944,10 @@ class OriginStepRow(OperatorSequenceRow):
 
 @dataclass(frozen=True, slots=True)
 class OriginStepEvaluation(StepEvaluation):
-    evaluated_origin: EvaluatedOriginReceipt = field(kw_only=True, repr=False, metadata=_ORIGIN_HIDDEN_WIRE)
-    physical_plan: PhysicalKernelPlan = field(kw_only=True, repr=False, metadata=_ORIGIN_HIDDEN_WIRE)
-    deployment_role: DeploymentRole = field(kw_only=True, metadata=_ORIGIN_HIDDEN_WIRE)
-    applied_rewrite_digest: str = field(kw_only=True, default="", metadata=_ORIGIN_HIDDEN_WIRE)
+    evaluated_origin: EvaluatedOriginReceipt = field(kw_only=True, repr=False, metadata=_HIDDEN_WIRE)
+    physical_plan: PhysicalKernelPlan = field(kw_only=True, repr=False, metadata=_HIDDEN_WIRE)
+    deployment_role: DeploymentRole = field(kw_only=True, metadata=_HIDDEN_WIRE)
+    applied_rewrite_digest: str = field(kw_only=True, default="", metadata=_HIDDEN_WIRE)
 
     @property
     def plan_sha256(self) -> str:
@@ -1063,7 +1037,7 @@ class ThreeTierEvaluation:
     unmerge: StepEvaluation
     mainline: StepEvaluation
     should_achieve: StepEvaluation
-    certified_lower_bound_ms: float = 0.0
+    ideal_graph_floor_us: float = 0.0
     aligned_table: Slot[AlignedSequenceTable] = EMPTY_SLOT
 
     def wire_fields(self, encode: WireEncoder) -> WireJsonObject:
@@ -1071,7 +1045,7 @@ class ThreeTierEvaluation:
             "unmerge": encode(self.unmerge),
             "mainline": encode(self.mainline),
             "should_achieve": encode(self.should_achieve),
-            "certified_lower_bound_ms": encode(self.certified_lower_bound_ms),
+            "ideal_graph_floor_us": encode(self.ideal_graph_floor_us),
             "aligned_table": encode(self.aligned_table),
         }
 
@@ -1222,20 +1196,11 @@ def coerce_stream(value: Slot[str]) -> StreamId:
 
 
 @dataclass(frozen=True, slots=True)
-class RankOps:
-    """One replica's immutable operator sequence."""
-
-    replica: int
-    ops: tuple[OpSpec, ...]
-
-
-@dataclass(frozen=True, slots=True)
 class LoweringRequest:
-    """Unified lowering input covering fixed step, serving iterations, or explicit ops."""
+    """Unified lowering input covering fixed step, serving iterations, or explicit logical ops."""
 
     step: Slot[StepRequest] = EMPTY_SLOT
     iterations: tuple[tuple[int, IterationPlan], ...] = ()
-    declared_ops: tuple[RankOps, ...] = ()
     tier: Tier = "mainline"
     apply_body_defaults: bool = True
     production_capture: bool = False
@@ -1243,9 +1208,13 @@ class LoweringRequest:
     scenario_contract: Slot[ScenarioContract] = EMPTY_SLOT
     runtime_quant_plan: Slot[RuntimeQuantPlan] = EMPTY_SLOT
     stack_lowering_plan: Slot[StackLoweringPlan] = EMPTY_SLOT
+    declared_logical_ops: tuple[tuple[int, tuple[LogicalOpNode, ...]], ...] = ()
 
     def __post_init__(self) -> None:
-        active = int(self.step.present) + int(bool(self.iterations)) + int(bool(self.declared_ops))
+        active = (
+            int(self.step.present) + int(bool(self.iterations))
+            + int(bool(self.declared_logical_ops))
+        )
         if active != 1:
             raise ModelingError(f"lowering_request_requires_exactly_one_input:{active}")
         if self.tier not in {"unmerge", "mainline", "should_achieve"}:
@@ -1710,7 +1679,6 @@ __all__ = (
     "Phase",
     "PipelinePhase",
     "ProvenanceTier",
-    "RankOps",
     "ReplayOptions",
     "ResolvedBase",
     "STAGE_COMMIT_STATUSES",

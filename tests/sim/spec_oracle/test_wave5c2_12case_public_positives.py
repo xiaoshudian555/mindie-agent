@@ -45,10 +45,11 @@ from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import HOST_DRAM
 from mindie_agent.sim.ir.leaf_program import SyncEdge
 from mindie_agent.sim.ir.stack_protocol import Qwen4ExpSyncEvidence
-from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.ir.window_lag import BounceBufferLease, MemoryPoolTier
 from mindie_agent.sim.observations.captures import CaptureCaseMetadata
 from mindie_agent.sim.prediction.disaggregated import serving
+from mindie_agent.sim.prediction.frontend.iteration import LogicalIterationWork
 from mindie_agent.sim.prediction.offload import (
     bind_offload_access_events,
     release_offload_access,
@@ -62,7 +63,6 @@ from mindie_agent.sim.prediction.sharding.routing import SourceForceEplb, select
 from mindie_agent.sim.reconciliation import ruler
 from mindie_agent.sim.schema.abi import AbiCatalogSnapshot
 from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
 from mindie_agent.sim.sweep.pd import sweep_pd_disaggregation_ratios
@@ -205,7 +205,10 @@ def test_p2_a_ssd_payload_visits_ddr_rc_and_bounce(moe_case):  # noqa: F811
 def test_p2_b_binding_lifetime_and_nonweak_work(moe_case):  # noqa: F811
     execution = _execution(moe_case, _policy(kvc_ddr_ratio=1))
     event = execution.engine.submit("real-producer")
-    work = _work()
+    # offload/events.py anchors weakref registry on LogicalIterationWork.plan.
+    work = LogicalIterationWork(
+        (), IterationPlan((RequestView("req", 1, 8, True, "decode"),)), 1, 1, 1, EMPTY_SLOT, "decode", "test",
+    )
     assert bind_offload_access_events(execution, work, {"a": event}) == 1
     assert bind_offload_access_events(execution, work, {"b": event}) == 2
     release_offload_access(execution, work)
@@ -389,10 +392,19 @@ def test_p4_a_dvfs_keeps_absolute_releases_and_reprices_hbm_bound():
     assert next(row for row in bad.kernels if row.aclnn_symbol == "overlap").start_ns == 300
 
 
+def _row_assignment_ledger(row):
+    if row.logical_op.present and row.logical_op.value.execution.moe.assignment_ledger.present:
+        return row.logical_op.value.execution.moe.assignment_ledger.value
+    return None
+
+
 def _routed(result):
     assert isinstance(result, OriginStepEvaluation) and result.span_ms > 0
-    rows = [(row, row.op_spec.value.execution.moe.assignment_ledger.value)
-            for row in result.operators if row.op_spec.present and row.op_spec.value.execution.moe.assignment_ledger.present]
+    rows = [
+        (row, ledger)
+        for row in result.operators
+        if (ledger := _row_assignment_ledger(row)) is not None
+    ]
     assert rows
     return rows
 
@@ -405,7 +417,7 @@ def test_p4_b_public_a3_pipeline_force_eplb_and_incompatible_transport():
     }
     case = api.compose_case(_MOE, _A3, options={**options, "admission_mode": _PROBE})
     assert case.runtime.parallel.pp == 2
-    assert declared_field(case.runtime.metadata, "force_eplb_transport").value == "mc2"
+    assert case.runtime.sharding_overrides.force_eplb_transport == "mc2"
     assert _routed(api.evaluate_step(case, StepRequest("decode", context=512, sequences=4, scope="model", admission_mode=_PROBE)))
     with pytest.raises(ModelingError, match="requires_compatible_communicator"):
         api.compose_case(_MOE, _A3, options={"admission_mode": _PROBE, **options, "ep": 1})
@@ -478,7 +490,7 @@ def test_frozen_force_eplb_public_eager_transport(hw, dp, tp, ep, concurrency, p
     source = select_realization(case.runtime, layer, phase="decode", tokens=concurrency // dp,
                                 valid_tokens=concurrency // dp, source_geometry=_Geometry(geometry, geometry))
     assert isinstance(source, SourceForceEplb)
-    assert declared_field(case.runtime.metadata, "moe_comm_mode").value == source.transport == "mc2"
+    assert case.runtime.sharding_overrides.moe_comm_mode == source.transport == "mc2"
     assert source.caller_mode == "dp_ep"
     assert source.communicator == tuple(range(ep))
     assert [(row.rank, row.allocated_rows, row.valid_rows, row.routing_width) for row in source.sources] == [
@@ -536,7 +548,7 @@ def test_force_eplb_explicit_transport_controls(transport):
     options = {"dp": 2, "ep": 2, "layers": 1, "enable_force_eplb": True,
                "raw_eager": True, "moe_comm_mode": transport}
     case = api.compose_case(_MOE, _A3, options={**options, "admission_mode": _PROBE})
-    assert declared_field(case.runtime.metadata, "force_eplb_transport").value == transport
+    assert case.runtime.sharding_overrides.force_eplb_transport == transport
     result = api.evaluate_step(case, StepRequest("decode", context=256, sequences=(2, 2), scope="model", admission_mode=_PROBE))
     assert _routed(result) and any(transport in row.family for row in result.operators)
     layer = case.model.layer_plans[0]

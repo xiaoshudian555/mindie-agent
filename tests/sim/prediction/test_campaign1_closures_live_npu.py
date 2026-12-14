@@ -12,8 +12,11 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import os
 from collections import Counter
+from importlib.metadata import version
 from typing import Any
 
 import pytest
@@ -131,9 +134,18 @@ def _live_stock_gdn(torch: Any, torch_npu: Any, dev: Any) -> None:
     v, state = torch.randn(b, h, dv, dtype=torch.bfloat16), (0.1 * torch.randn(b, h, dv, dk)).bfloat16()
     beta, g = torch.sigmoid(torch.randn(b, h)).bfloat16(), -torch.rand(b, h) * 0.5
     live_state = state.to(dev)
-    out = torch_npu.npu_recurrent_gated_delta_rule(
+    # The pinned FLA overlay exports a B+1 metadata ABI. A bare CANN
+    # installation instead consumes B positive lengths through torch_npu.
+    if importlib.util.find_spec("fla_npu") is not None:
+        assert version("flash-linear-attention-npu-a3") == "26.11.0.dev20261126+7b0b1b7"
+        recurrence = importlib.import_module("fla_npu.ops.ascendc").recurrent_gated_delta_rule
+        lengths = [0] + [1] * b
+    else:
+        recurrence = torch_npu.npu_recurrent_gated_delta_rule
+        lengths = [1] * b
+    out = recurrence(
         q.to(dev), k.to(dev), v.to(dev), live_state, beta=beta.to(dev), scale=dk**-0.5,
-        actual_seq_lengths=torch.tensor([0, *([1] * b)], dtype=torch.int32, device=dev),
+        actual_seq_lengths=torch.tensor(lengths, dtype=torch.int32, device=dev),
         ssm_state_indices=torch.arange(b, dtype=torch.int32, device=dev), g=g.to(dev),
     )
     s = state.float() * torch.exp(g).view(b, h, 1, 1)

@@ -65,7 +65,14 @@ from mindie_agent.sim.schema.json_wire import (
     wire_number,
 )
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
-from mindie_agent.sim.schema.model_types import AuxiliarySpec, VisionSpec
+from mindie_agent.sim.schema.model_types import (
+    AuxiliarySpec,
+    VisionSpec,
+    hydrate_model_cache_policy_bridge,
+    hydrate_model_coverage_bridge,
+    hydrate_model_lowering_hints_bridge,
+    hydrate_model_scalars_bridge,
+)
 
 KV_CACHE_PLANES = 2
 STANDARD_RMSNORM_OFFSET = 0.0
@@ -289,7 +296,13 @@ def _model(key: str, family: str, config: Mapping[str, JsonValue], c: Mapping[st
            gaps: tuple[str, ...] = (), vision: Slot[VisionSpec] = EMPTY_SLOT,
            auxiliary: Slot[AuxiliarySpec] = EMPTY_SLOT) -> ModelSpec:
     quant = _quant_bf16(c, name=f"bf16_{family}")
-    metadata = native_coverage(config, list(gaps), plans=plans, quant=quant)
+    coverage_entries = native_coverage(config, list(gaps), plans=plans, quant=quant)
+    (
+        m_repo, m_src_type, m_domain, m_use_cla, m_lm_only, m_ckpt_quant, m_max_pos, m_mrope,
+    ) = hydrate_model_scalars_bridge(coverage_entries)
+    typed_coverage = hydrate_model_coverage_bridge(coverage_entries)
+    typed_cache_policy = hydrate_model_cache_policy_bridge(coverage_entries)
+    typed_lowering_hints = hydrate_model_lowering_hints_bridge(coverage_entries)
     model_facts = facts or _facts(family, config, c, plans)
     model = ModelSpec(
         name=key, layers=len(plans), body_layers=len(plans),
@@ -304,7 +317,18 @@ def _model(key: str, family: str, config: Mapping[str, JsonValue], c: Mapping[st
         tie_word_embeddings=bool(c.get("tie_word_embeddings", False)),
         layer_plans=tuple(plans), auxiliary=auxiliary,
         state_bytes_per_request=float(sum(p.state_bytes_total for p in plans)),
-        catalog_facts=tuple(sorted(model_facts)), metadata=metadata,
+        catalog_facts=tuple(sorted(model_facts)),
+        checkpoint_repo_id=m_repo,
+        source_model_type=m_src_type,
+        domain=m_domain,
+        use_cla=m_use_cla,
+        language_model_only=m_lm_only,
+        checkpoint_quant_declared=m_ckpt_quant,
+        max_position_embeddings=m_max_pos,
+        mrope_section=m_mrope,
+        coverage=typed_coverage,
+        cache_policy=typed_cache_policy,
+        lowering_hints=typed_lowering_hints,
     )
     return model
 

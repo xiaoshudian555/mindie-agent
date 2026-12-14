@@ -11,7 +11,6 @@
 """Typed SSA fusion ownership, subgraph closure, and rewriting helpers."""
 from __future__ import annotations
 
-import math
 from collections import defaultdict
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import replace
@@ -43,25 +42,13 @@ from mindie_agent.sim.ir.op_contracts import (
 from mindie_agent.sim.ir.op_domain_contracts import (
     FusionBoundaryDeclaration,
     FusionOriginScope,
-    LogicalMatrixGeometry,
-    LogicalOpAttributes,
     StructureMembership,
     TensorGeometry,
 )
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
-from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
-from mindie_agent.sim.schema.json_wire import project_json
-from mindie_agent.sim.schema.operators import OpSpec
-from mindie_agent.sim.schema.structure_native import WireValue
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.schema.common import ModelingError
 
-from .structure_groups import group_wire_fields
-
-_MATRIX_FAMILIES = frozenset({
-    "gemm", "grouped_gemm", "matmul", "linear", "projection", "qkv_projection", "output_projection",
-    "gate_up_projection", "down_projection", "lm_head", "logits", "quant_matmul",
-    "allgather_matmul", "all_gather_matmul", "matmul_reduce_scatter",
-})
 _COLLECTIVE_FAMILIES = frozenset({
     "allgather", "reduce_scatter", "allreduce", "alltoall", "alltoallv", "all_to_all", "all_to_allv",
     "broadcast", "gather", "scatter", "send", "recv", "sendrecv", "send_recv", "allgatherv",
@@ -73,8 +60,15 @@ _COLLECTIVE_FAMILIES = frozenset({
 })
 _ADD_SYMBOL = Slot.of(SymbolName("Add"))
 _EMPTY_CAPTURE = PhysicalCaptureDeclaration()
-_MATRIX_RANK = 3
+_KERNEL_FAMILY_TOKENS: tuple[op_enums.KernelFamily, ...] = get_args(op_enums.KernelFamily)
+_SAFE_KERNEL_FAMILIES: frozenset[str] = frozenset(_KERNEL_FAMILY_TOKENS)
 _PAIR_RANK = 2
+_MATRIX_PAYLOAD_RANK = 3
+_MATRIX_PAYLOAD_FAMILIES = frozenset({
+    "gemm", "grouped_gemm", "matmul", "linear", "projection", "qkv_projection", "output_projection",
+    "gate_up_projection", "down_projection", "lm_head", "logits", "quant_matmul",
+    "allgather_matmul", "all_gather_matmul", "matmul_reduce_scatter",
+})
 _K = TypeVar("_K")
 _V = TypeVar("_V")
 _D = TypeVar("_D")
@@ -91,16 +85,14 @@ def _ssa_role(phase: str) -> LogicalRole:
     match phase:
         case "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify":
             return phase
+        case "primitive":
+            return "decode"
         case "draft_prefill":
             return "draft"
         case "denoise_step":
             return "denoise"
         case _:
             raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
-
-
-def _logical_bytes(shape: tuple[int, ...], dtype: DTypeCode) -> int:
-    return round(math.prod(shape) * dtype_bytes(dtype.value)) if shape else 0
 
 
 def node_primary_shape(node: LogicalOpNode) -> tuple[int, ...]:
@@ -139,6 +131,15 @@ def node_matrix_shape(node: LogicalOpNode) -> tuple[int, ...]:
     return ()
 
 
+def node_payload_shape(node: LogicalOpNode) -> tuple[int, ...]:
+    """Keep the SSA tensor rank unless a matrix program requires M/N/K."""
+    if node.semantic_kind in _MATRIX_PAYLOAD_FAMILIES and not node.execution.moe.megamoe_geometry.present:
+        matrix = node_matrix_shape(node)
+        if len(matrix) == _MATRIX_PAYLOAD_RANK:
+            return matrix
+    return node_primary_shape(node)
+
+
 def node_primary_dtype(node: LogicalOpNode) -> DTypeCode:
     """Resolve a node's primary output dtype code."""
     if node.logical_outputs:
@@ -170,7 +171,7 @@ def node_users_map(nodes: Sequence[LogicalOpNode]) -> defaultdict[str, list[str]
     users: defaultdict[str, list[str]] = defaultdict(list)
     node_ids = {node.op_id for node in nodes}
     for node in nodes:
-        for pid in dict.fromkeys((*node.data_deps, *(p for _, p, _ in node.input_producers), *(r.producer.value for r in node.ports.input_bindings.value_or(())))):
+        for pid in dict.fromkeys((*node.data_deps, *(p for _, p, _ in node.input_producers), *(r.producer.value for r in node.ports.input_bindings.value_or(()))), False):
             if pid in node_ids:
                 users[pid].append(node.op_id)
     return users
@@ -369,7 +370,7 @@ def apply_subgraph_rewrite_session(
         nid: PortName(old_by_id[nid].logical_outputs[0].name)
         for nid in matched_set if nid in old_by_id and old_by_id[nid].logical_outputs and all(s.name != "output" for s in old_by_id[nid].logical_outputs)
     }
-    port_only_ports = {nid: tuple(dict.fromkeys(ps)) for nid, ps in raw_port_map.items() if nid not in node_alias_ids}
+    port_only_ports = {nid: tuple(dict.fromkeys(ps, False)) for nid, ps in raw_port_map.items() if nid not in node_alias_ids}
     pass_window = tuple(
         _canonicalize_matched_output_bindings(n, primary_non_output, port_only_ports) if n.op_id in direct_consumers
         else (replace(n, ports=replace(n.ports, affine_realizations=())) if n.op_id not in matched_set and n.ports.affine_realizations else n)
@@ -459,11 +460,11 @@ def _node_source_ids(node: LogicalOpNode) -> tuple[str, ...]:
     fusion = node.execution.fusion
     typed = fusion.fusion_boundary if fusion.fusion_boundary.present else fusion.transform_boundary
     if typed.present and typed.value.replaced_occurrences:
-        return tuple(dict.fromkeys(typed.value.replaced_occurrences))
+        return tuple(dict.fromkeys(typed.value.replaced_occurrences, False))
     if fusion.fusion_semantic_ids:
-        return tuple(dict.fromkeys(fusion.fusion_semantic_ids))
+        return tuple(dict.fromkeys(fusion.fusion_semantic_ids, False))
     if node.contraction_members:
-        return tuple(dict.fromkeys(member.op_id for member in node.contraction_members))
+        return tuple(dict.fromkeys((member.op_id for member in node.contraction_members), False))
     return (node.op_id,)
 
 
@@ -555,10 +556,11 @@ def _collect_port_renames(
     if ports.producer_link.present:
         raws.append(ports.producer_link.value.producer.value)
     raws.extend(s.value.value for s in (ports.alias_of, ports.activation_producer, ports.payload_producer, ports.topk_ids_producer) if s.present)
-    for g in (*ports.tensor_inputs, *ports.tensor_outputs, *ports.source_views, *ports.native_tensor_views,
-              *ports.input_port_versions, *ports.output_port_aliases, *((ports.native_tensor_view.value,) if ports.native_tensor_view.present else ())):
-        if g.producer.present:
-            raws.append(g.producer.value.value)
+    for geometries in (
+        ports.tensor_inputs, ports.tensor_outputs, ports.source_views, ports.native_tensor_views,
+        ports.input_port_versions, ports.output_port_aliases, ports.native_tensor_view.entries,
+    ):
+        raws.extend(g.producer.value.value for g in geometries if g.producer.present)
     raws.extend(r.write_target.value.producer_op_id for r in ports.affine_realizations if r.write_target.present)
     return {NodeId(raw): NodeId(m) for raw in raws if (m := dst_prev if raw == src_prev else raw.replace(src_pfx, dst_pfx)) != raw}
 
@@ -637,258 +639,30 @@ def retarget_layer_bindings_logical(
     return replace(node, ports=ports, sharding=sharding, execution=execution)
 
 
-# ---------------------------------------------------------------------------
-# TEMP_B2_TO_B4_BRIDGE: Single-point OpSpec <-> LogicalOpNode boundary bridge
-# ---------------------------------------------------------------------------
-
-_SAFE_KERNEL_FAMILIES: frozenset[str] = frozenset(get_args(op_enums.KernelFamily))
-_BRIDGE_FAMILY_ALIASES: Mapping[str, op_enums.KernelFamily] = {"kv_store": "cache_store", "gqa_attention": "gqa"}
-
-
-def _safe_dtype(raw: str, default: DTypeCode = DTypeCode.BF16) -> DTypeCode:
-    return parse_dtype_code(raw) if raw else default
-
-
-def _op_logical_outputs(op: OpSpec) -> tuple[TensorSpec, ...]:
-    """# TEMP_B2_TO_B4_BRIDGE: project OpSpec output ports onto SSA TensorSpecs."""
-    dtype = op.quant.output_dtype.value if op.quant.output_dtype.present else _safe_dtype(op.quant.output_format.text_or(op.dtype))
-    is_mat = len(op.local_shape) == _MATRIX_RANK and (op.execution.lowering.program_kind == Slot.of("matmul") or op.family in _MATRIX_FAMILIES)
-    shape = (
-        op.ports.output_layout.value.shape.value if op.ports.output_layout.present and op.ports.output_layout.value.shape.present
-        else op.ports.output_shape.value if op.ports.output_shape.present
-        else (op.local_shape[0], op.local_shape[1]) if is_mat else op.local_shape
-    )
-    specs, seen = list[TensorSpec](), set[str]()
-    if op.ports.tensor_outputs:
-        for geom in op.ports.tensor_outputs:
-            name = geom.port.value
-            if name not in seen:
-                dt, sh = geom.dtype.value_or(dtype), geom.shape.value_or(shape)
-                specs.append(TensorSpec(name, sh, dt, geom.storage_bytes.value_or(_logical_bytes(sh, dt))))
-                seen.add(name)
-    else:
-        primary = (
-            op.ports.primary_output.value.value if op.ports.primary_output.present
-            else "payload" if op.family in {"quantize", "rmsnorm_quant", "add_rmsnorm_quant"}
-            else "norm" if op.family in {"rmsnorm", "add_rmsnorm", "layernorm", "normalization"}
-            else "output"
-        )
-        specs.append(TensorSpec(primary, shape, dtype, _logical_bytes(shape, dtype)))
-        seen.add(primary)
-    for ret in op.returns:
-        if ret in seen:
-            continue
-        if ret == "activation_scales":
-            sdt = _safe_dtype(op.quant.activation_scale_format.text_or("fp32"), DTypeCode.FP32)
-            ssh = op.quant.activation_scale_shape.value_or((shape[0],) if shape else ())
-            specs.append(TensorSpec(ret, ssh, sdt, _logical_bytes(ssh, sdt)))
-        else:
-            rdt = _safe_dtype(op.dtype) if ret in {"residual", "norm"} else dtype
-            specs.append(TensorSpec(ret, shape, rdt, _logical_bytes(shape, rdt)))
-        seen.add(ret)
-    return tuple(specs)
-
-
 def strip_legacy_port_shapes(ports: OpPortContract) -> OpPortContract:
     """Clear deprecated port shape slots while preserving typed tensor/layout contracts."""
     return replace(ports, input_shape=EMPTY_SLOT, output_shape=EMPTY_SLOT)
 
 
-def bridge_op_to_logical(
-    op: OpSpec, *, outputs_by_id: Mapping[str, tuple[TensorSpec, ...]] | None = None,
-) -> LogicalOpNode:
-    """# TEMP_B2_TO_B4_BRIDGE: project one legacy OpSpec onto a typed LogicalOpNode."""
-    mapped_family = lookup_or(_BRIDGE_FAMILY_ALIASES, op.family, op.family)
-    family = op_enums.parse_kernel_family(mapped_family if mapped_family in _SAFE_KERNEL_FAMILIES else "custom")
-    outputs = outputs_by_id[op.op_id] if (outputs_by_id is not None and op.op_id in outputs_by_id) else _op_logical_outputs(op)
-    controls = tuple(dict.fromkeys(edge.predecessor.value for edge in op.ports.control_edges.value_or(())))
-    inputs, producers = list[TensorSpec](), list[tuple[int, str, str]]()
-    if outputs_by_id is not None:
-        bound_prods: set[str] = set()
-        for rec in op.ports.input_bindings.value_or(()):
-            prod_outs = outputs_by_id.get(rec.producer.value)
-            if prod_outs:
-                matched = next((s for s in prod_outs if s.name == rec.port.value), prod_outs[0])
-                producers.append((len(inputs), rec.producer.value, matched.name))
-                inputs.append(matched)
-                bound_prods.add(rec.producer.value)
-        for dep in op.deps:
-            if dep not in bound_prods and outputs_by_id.get(dep):
-                spec = outputs_by_id[dep][0]
-                producers.append((len(inputs), dep, spec.name))
-                inputs.append(spec)
-    if not inputs and op.ports.tensor_inputs:
-        for geom in op.ports.tensor_inputs:
-            dt, sh = geom.dtype.value_or(_safe_dtype(op.dtype)), geom.shape.value_or(())
-            inputs.append(TensorSpec(geom.port.value, sh, dt, geom.storage_bytes.value_or(_logical_bytes(sh, dt))))
-    matrix_geo: Slot[LogicalMatrixGeometry] = EMPTY_SLOT
-    if op.execution.matrix.present and op.execution.matrix.value.matrix_shape.present:
-        m, n, k = op.execution.matrix.value.matrix_shape.value[:_MATRIX_RANK]
-        matrix_geo = Slot.of(LogicalMatrixGeometry(m, n, k))
-    elif len(op.local_shape) == _MATRIX_RANK and (op.execution.lowering.program_kind == Slot.of("matmul") or op.family in _MATRIX_FAMILIES):
-        matrix_geo = Slot.of(LogicalMatrixGeometry(op.local_shape[0], op.local_shape[1], op.local_shape[2]))
-    quant_role: op_enums.QuantRole = op.execution.lowering.structure_role.value if op.execution.lowering.structure_role.present else family
-    is_strided = op.layout.strip().lower() == "strided"
-    return LogicalOpNode(
-        op_id=op.op_id, semantic_kind=family, layer_idx=op.layer, role=_ssa_role(op.phase),
-        logical_inputs=tuple(inputs), logical_outputs=outputs, data_deps=op.deps, control_deps=controls,
-        quant_role=quant_role, semantics=op.semantics, input_producers=tuple(producers),
-        is_component_exit=op.ports.component_exit.value_or(False),
-        published_call_output_port=(Slot.of(op.ports.published_call_output.value.value) if op.ports.published_call_output.present else EMPTY_SLOT),
-        logical_attrs=LogicalOpAttributes(
-            matrix_geometry=matrix_geo, source_views=op.ports.source_views,
-            view=Slot.of(True) if is_strided else EMPTY_SLOT,
-        ),
-        ports=op.ports, quant=op.quant, sharding=op.sharding, execution=op.execution, capture=op.capture,
-        provenance=op.provenance, stage=op.stage, requests=op.requests, stream=op.stream,
-        source_boundary=op.source_boundary,
-        contraction_members=tuple(bridge_op_to_logical(m) for m in op.contraction_members),
-        speculative_role=op.speculative_role, kv_pointwise_kind=op.kv_pointwise_kind,
-    )
-
-
-def bridge_ops_to_logical(ops: Sequence[OpSpec]) -> tuple[LogicalOpNode, ...]:
-    """# TEMP_B2_TO_B4_BRIDGE: project an OpSpec sequence onto SSA LogicalOpNodes."""
-    outputs_by_id = {op.op_id: _op_logical_outputs(op) for op in ops}
-    return tuple(bridge_op_to_logical(op, outputs_by_id=outputs_by_id) for op in ops)
-
-
-def bridge_logical_to_op(
-    node: LogicalOpNode, *, orig_by_id: Mapping[str, OpSpec] | None = None,
-    orig_node_by_id: Mapping[str, LogicalOpNode] | None = None, default_phase: str = "decode",
-) -> OpSpec:
-    """# TEMP_B2_TO_B4_BRIDGE: project a LogicalOpNode back to legacy OpSpec."""
-    if orig_by_id is not None and orig_node_by_id is not None and node.op_id in orig_by_id:
-        orig_node = orig_node_by_id.get(node.op_id)
-        if orig_node is node:
-            return orig_by_id[node.op_id]
-        base = orig_by_id[node.op_id]
-        outs_changed = orig_node is None or node.logical_outputs != orig_node.logical_outputs
-        returns = tuple(s.name for s in node.logical_outputs[1:]) if outs_changed else base.returns
-        orig_out_dt = orig_node.logical_outputs[0].dtype if orig_node is not None and orig_node.logical_outputs else None
-        dtype = node.logical_outputs[0].dtype.value if (outs_changed and node.logical_outputs and node.logical_outputs[0].dtype != orig_out_dt and not node.quant.output_format.present) else base.dtype
-        members = (
-            tuple(bridge_logical_to_op(m, orig_by_id=orig_by_id, orig_node_by_id=orig_node_by_id, default_phase=base.phase) for m in node.contraction_members)
-            if orig_node is None or node.contraction_members != orig_node.contraction_members else base.contraction_members
-        )
-        shape_changed = orig_node is None or node_primary_shape(node) != node_primary_shape(orig_node) or node.logical_attrs.matrix_geometry != orig_node.logical_attrs.matrix_geometry
-        if shape_changed:
-            mat = node_matrix_shape(node)
-            sem_s = loc_s = pad_s = lau_s = (mat if len(mat) == _MATRIX_RANK and node.semantic_kind in _MATRIX_FAMILIES else node_primary_shape(node)) or base.local_shape
-        else:
-            sem_s, loc_s, pad_s, lau_s = base.semantic_shape, base.local_shape, base.padded_shape, base.launch_shape
-        out_family = base.family if orig_node is not None and node.semantic_kind == orig_node.semantic_kind else node.semantic_kind
-        return replace(
-            base, family=out_family, deps=node.data_deps, layer=node.layer_idx, stage=node.stage,
-            requests=node.requests, stream=node.stream, source_boundary=node.source_boundary, dtype=dtype,
-            returns=returns, semantic_shape=sem_s, local_shape=loc_s, padded_shape=pad_s, launch_shape=lau_s,
-            semantics=node.semantics, capture=node.capture, ports=node.ports, quant=node.quant,
-            sharding=node.sharding, execution=node.execution, provenance=node.provenance,
-            kv_pointwise_kind=node.kv_pointwise_kind, speculative_role=node.speculative_role, contraction_members=members,
-        )
-    mat = node_matrix_shape(node)
-    shape = mat if (len(mat) == _MATRIX_RANK and node.semantic_kind in _MATRIX_FAMILIES and not node.execution.moe.megamoe_geometry.present) else node_primary_shape(node)
-    read_b, write_b = float(sum(s.logical_bytes for s in node.logical_inputs)), float(sum(s.logical_bytes for s in node.logical_outputs))
-    members = tuple(bridge_logical_to_op(m, orig_by_id=orig_by_id, orig_node_by_id=orig_node_by_id, default_phase=default_phase) for m in node.contraction_members)
-    return OpSpec(
-        op_id=node.op_id, family=node.semantic_kind, phase=node.role or default_phase, stage=node.stage,
-        layer=node.layer_idx, requests=node.requests, semantic_shape=shape, local_shape=shape,
-        padded_shape=shape, launch_shape=shape, hbm_bytes=read_b + write_b, mte2_bytes=read_b, mte3_bytes=write_b,
-        deps=node.data_deps, dtype=node_primary_dtype(node).value,
-        returns=tuple(s.name for s in node.logical_outputs[1:]) if len(node.logical_outputs) > 1 else (),
-        stream=node.stream, source_boundary=node.source_boundary, semantics=node.semantics, capture=node.capture,
-        ports=node.ports, quant=node.quant, sharding=node.sharding, execution=node.execution,
-        provenance=node.provenance, precision_abi=EMPTY_SLOT,
-        kv_pointwise_kind=node.kv_pointwise_kind, speculative_role=node.speculative_role, contraction_members=members,
-    )
-
-
-def bridge_logical_to_ops(nodes: Sequence[LogicalOpNode], orig_ops: Sequence[OpSpec], orig_nodes: Sequence[LogicalOpNode]) -> list[OpSpec]:
-    """# TEMP_B2_TO_B4_BRIDGE: project rewritten LogicalOpNodes back to legacy OpSpecs."""
-    orig_by_id, orig_node_by_id = {op.op_id: op for op in orig_ops}, {node.op_id: node for node in orig_nodes}
-    phase = orig_ops[0].phase if orig_ops else "decode"
-    return [bridge_logical_to_op(n, orig_by_id=orig_by_id, orig_node_by_id=orig_node_by_id, default_phase=phase) for n in nodes]
-
-
-# ---------------------------------------------------------------------------
-# TEMP_B2_TO_B4_BRIDGE: Thin OpSpec public wrappers (deleted in Wave B3/B4)
-# ---------------------------------------------------------------------------
-
-def fold_fusion_execution(anchor: OpSpec, operands: Sequence[OpSpec], *, implementation: str = "") -> OpExecutionContract:
-    """# TEMP_B2_TO_B4_BRIDGE: thin OpSpec adapter over ``fold_fusion_execution_logical``."""
-    return fold_fusion_execution_logical(bridge_op_to_logical(anchor), tuple(bridge_op_to_logical(op) for op in operands), implementation=implementation) if operands else anchor.execution
-
-
-def fold_region_metadata_dict(
-    operands: Sequence[OpSpec], *, primary_anchor_id: str | None = None,
-    output_port_aliases: Mapping[str, WireValue] | None = None,
-    extra: Sequence[tuple[str, WireValue]] | Mapping[str, WireValue] = (),
-) -> dict[str, WireValue]:
-    """# TEMP_B2_TO_B4_BRIDGE: project a typed SSA fold for structure wire callers."""
-    if not operands:
-        return dict(extra)
-    anchor = next((op for op in operands if op.op_id == primary_anchor_id), operands[-1])
-    execution = fold_fusion_execution(anchor, operands)
-    lowering, by_key = execution.lowering, {g.key: op for op in operands for g in op.execution.lowering.structure_subgraphs}
-    fields: dict[str, WireValue] = {
-        "fused_origin_scopes": [
-            {"op_id": o.op_id, "block": project_json(o.scope), "family": project_json(o.family), "recipe": project_json(o.recipe)}
-            for o in execution.fusion.fused_origin_scopes
-        ],
-    }
-    for key, present, val in (
-        ("absorbed_source_ops", len(operands) > 1, execution.fusion.fusion_semantic_ids),
-        ("structure_block", lowering.structure_block.present, lowering.structure_block.text_or("")),
-        ("structure_role", lowering.structure_role.present, lowering.structure_role.text_or("")),
-        ("structure_subgraph_memberships", bool(lowering.structure_subgraph_memberships), tuple(g.key for g in lowering.structure_subgraph_memberships)),
-        ("structure_subgraph_entries", bool(lowering.structure_subgraph_entries), tuple(g.key for g in lowering.structure_subgraph_entries)),
-        ("structure_subgraphs", bool(lowering.structure_subgraphs), [{**group_wire_fields(g, by_key[g.key]), "anchor": anchor.op_id} for g in lowering.structure_subgraphs]),
-        ("output_port_aliases", bool(output_port_aliases), tuple(output_port_aliases.items()) if output_port_aliases else ()),
-    ):
-        if present:
-            fields[key] = val
-    fields.update(dict(extra))
-    return fields
-
-
-def fold_region_metadata(
-    operands: Sequence[OpSpec], *, primary_anchor_id: str | None = None,
-    output_port_aliases: Mapping[str, WireValue] | None = None,
-    extra: Sequence[tuple[str, WireValue]] | Mapping[str, WireValue] = (),
-) -> tuple[tuple[str, WireValue], ...]:
-    """# TEMP_B2_TO_B4_BRIDGE: return structure wire projection as ordered field pairs."""
-    return tuple(fold_region_metadata_dict(operands, primary_anchor_id=primary_anchor_id, output_port_aliases=output_port_aliases, extra=extra).items())
-
-
-def resolve_subgraph_groups(ops: Sequence[OpSpec]) -> Iterator[tuple[JsonObject, list[OpSpec]]]:
-    """# TEMP_B2_TO_B4_BRIDGE: yield declared subgraphs via ``resolve_subgraph_groups_logical``."""
-    by_id = {op.op_id: op for op in ops}
-    for group, anchor_node, members in resolve_subgraph_groups_logical(bridge_ops_to_logical(ops)):
-        yield group_wire_fields(group, by_id[anchor_node.op_id]), [by_id[m.op_id] for m in members]
-
-
-def retarget_layer_operator(
-    op: OpSpec, *, src_pfx: str, src_layer: int, src_prev: str, dst_pfx: str, dst_layer: int, dst_prev: str,
-) -> OpSpec:
-    """# TEMP_B2_TO_B4_BRIDGE: retarget one OpSpec via ``retarget_layer_node``."""
-    u = retarget_layer_node(bridge_op_to_logical(op), src_pfx=src_pfx, src_layer=src_layer, src_prev=src_prev, dst_pfx=dst_pfx, dst_layer=dst_layer, dst_prev=dst_prev)
-    return replace(op, op_id=u.op_id, deps=u.data_deps, layer=u.layer_idx, ports=u.ports, sharding=u.sharding, execution=u.execution, capture=u.capture)
-
-
-def retarget_layer_bindings(op: OpSpec, src_pfx: str, dst_pfx: str, src_prev: str, dst_prev: str) -> OpSpec:
-    """# TEMP_B2_TO_B4_BRIDGE: retarget bindings via ``retarget_layer_bindings_logical``."""
-    node = bridge_op_to_logical(op)
-    updated = retarget_layer_bindings_logical(node, src_pfx, dst_pfx, src_prev, dst_prev)
-    return op if updated is node else replace(op, ports=updated.ports, sharding=updated.sharding, execution=updated.execution)
-
-
 __all__ = (
-    "apply_subgraph_rewrite_logical", "apply_subgraph_rewrite_session", "attach_quantized_ports_logical", "bridge_logical_to_op",
-    "bridge_logical_to_ops", "bridge_op_to_logical", "bridge_ops_to_logical", "fold_fusion_execution",
-    "fold_fusion_execution_logical", "fold_region_metadata", "fold_region_metadata_dict",
-    "is_residual_add_node", "is_sandwich_residual_node", "lookup_or", "node_capture", "node_has_collective",
-    "node_matrix_shape", "node_output_spec", "node_primary_dtype", "node_primary_shape",
-    "node_users_map", "resolve_subgraph_groups", "resolve_subgraph_groups_logical",
-    "retarget_layer_bindings", "retarget_layer_bindings_logical", "retarget_layer_node",
-    "retarget_layer_operator", "rewire_execution_producers_logical", "strip_legacy_port_shapes",
+    "apply_subgraph_rewrite_logical",
+    "apply_subgraph_rewrite_session",
+    "attach_quantized_ports_logical",
+    "fold_fusion_execution_logical",
+    "is_residual_add_node",
+    "is_sandwich_residual_node",
+    "lookup_or",
+    "node_capture",
+    "node_has_collective",
+    "node_matrix_shape",
+    "node_output_spec",
+    "node_payload_shape",
+    "node_primary_dtype",
+    "node_primary_shape",
+    "node_users_map",
+    "resolve_subgraph_groups_logical",
+    "retarget_layer_bindings_logical",
+    "retarget_layer_node",
+    "rewire_execution_producers_logical",
+    "strip_legacy_port_shapes",
 )

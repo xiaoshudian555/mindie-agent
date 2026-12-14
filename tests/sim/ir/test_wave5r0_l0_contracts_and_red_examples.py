@@ -66,7 +66,9 @@ def test_physical_ports_closed(qwen):
     plan.validate_executable_abis()
     op = next(op for _, ops in plan.kernels_by_rank for op in ops if op.occurrence_key[-1] == "embedding_allreduce")
     port, *rest = op.input_ports
-    assert port.producer_op_id == "embedding"
+    assert port.producer_op_id == "embedding.mask"
+    masked = next(k for _, ops in plan.kernels_by_rank for k in ops if k.occurrence_key[-1] == port.producer_op_id)
+    assert masked.input_ports[0].producer_op_id == "embedding"
     for broken, error in (
         (replace(port, producer_port_name="nonexistent_output"), "dangling_input_port_producer_port"),
         (replace(port, dtype=ir.DTypeCode.FP32), "input_port_dtype_mismatch"),

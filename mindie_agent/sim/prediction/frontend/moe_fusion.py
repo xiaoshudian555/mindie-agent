@@ -27,7 +27,7 @@ from mindie_agent.contracts.abi_registry.symbols import CANN_CALL_NAMESPACE
 from mindie_agent.contracts.ir.types import MeshAxisName
 from mindie_agent.sim.ir import op_contracts, op_domain_contracts, op_enums, op_execution_contracts
 from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
-from mindie_agent.sim.ir.domain_types import AxisName, DTypeFlops, OpFamilyId, SymbolName
+from mindie_agent.sim.ir.domain_types import AxisName, OpFamilyId, SymbolName
 from mindie_agent.sim.ir.graph_rewriter import PortRef
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole
 from mindie_agent.sim.ir.op_extended_contracts import TransportExecutionDeclaration
@@ -38,10 +38,10 @@ from mindie_agent.sim.ir.op_semantics import (
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
 from mindie_agent.sim.prediction import fusion_regions as fr
+from mindie_agent.sim.prediction.sharding.sequence_parallel import derive_node_link_bytes
 from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
-from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef
-from mindie_agent.sim.schema.json_codec import declared_field
 
 if TYPE_CHECKING:
     from mindie_agent.sim.ir.leaf_linkage import RoutingRealizationContract
@@ -49,7 +49,6 @@ if TYPE_CHECKING:
     from mindie_agent.sim.ir.op_semantics import OpAlgebraicSemantics
     from mindie_agent.sim.ir.total_values import JsonValue
     from mindie_agent.sim.schema.case import Software
-    from mindie_agent.sim.schema.operators import OpSpec
 
 RECIPE = "megamoe_arch35"
 NATIVE_KIND = cann_symbols.MegaMoe
@@ -116,25 +115,8 @@ def _ssa_role(phase: str) -> LogicalRole:
             raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
 
 
-def _activation_ops(activation: str, *, clamped: bool = False) -> int:
-    act = str(activation or "swiglu").lower()
-    if act == "swigluoai" or clamped:
-        return OAI_SWIGLU_OPS_PER_ELEM + MX_QUANT_OPS_PER_ELEM
-    if act in {"situglu", "situ"}:
-        return SITUGLU_OPS_PER_ELEM + MX_QUANT_OPS_PER_ELEM
-    return SWIGLU_OPS_PER_ELEM + MX_QUANT_OPS_PER_ELEM
-
-
 def _gmm2_in_dim(inter: int, activation: str) -> int:
     return 2 * inter if str(activation or "").lower() in _ELEMENTWISE_ACTIVATIONS else inter
-
-
-def _merge_matrix_flops_entries(*entries: tuple[str, float]) -> dict[str, float]:
-    matrix: dict[str, float] = {}
-    for dt, flops in entries:
-        if flops > 0.0:
-            matrix[dt] = matrix.get(dt, 0.0) + flops
-    return matrix
 
 
 def _activation_format(quant: op_contracts.OpQuantContract) -> str:
@@ -157,15 +139,15 @@ def _is_w4a8_msd(quant: op_contracts.OpQuantContract) -> bool:
 
 
 def allow_abi_extension(runtime: Software | None) -> bool:
-    """Return True iff canonical ``stack_track`` is ``target`` or runtime explicitly opts in."""
-    fields = runtime.metadata if runtime is not None else ()
-    if bool(declared_field(fields, "allow_megamoe_abi_extension").value_or(False)) or bool(
-        declared_field(fields, "allow_extended_activation_abi").value_or(False)
-    ):
-        return True
-    single_spine = declared_field(fields, "single_spine").value_or(False)
-    raw_track = declared_field(fields, "stack_track").value_or("") or (single_spine.get("stack_track") if isinstance(single_spine, Mapping) else None) or ""
-    track = str(raw_track).strip().lower()
+    """Return True iff canonical ``stack_track`` is ``target``."""
+    if runtime is None:
+        return False
+    raw_track = (
+        runtime.stack_context.stack_track
+        if runtime.stack_context.stack_track
+        else (runtime.spine_contract.value.stack_track if runtime.spine_contract.present else "")
+    )
+    track = raw_track.strip().lower()
     if track and track not in {"eager", "shipping", "proposed", "target"}:
         raise ModelingError(f"megamoe_invalid_stack_track:{track!r}")
     return track == "target"
@@ -377,9 +359,12 @@ def _bind_arch22_fused_mc2_logical(node: LogicalOpNode, fused_level: int, weight
         native_call=Slot.of(op_domain_contracts.NativeCallDeclaration(abi_id=Slot.of(symbol) if bf16 else EMPTY_SLOT, caller=Slot.of(entry), source=Slot.of(native_src), native_kinds=(public_name,))),
     )
     quant = (
-        replace(node.quant, dtype_a=Slot.of(DTypeCode.BF16), dtype_b=Slot.of(DTypeCode.BF16), compute_dtype=Slot.of(DTypeCode.BF16), weight_format=Slot.of("bf16"))
+        replace(
+            node.quant, dtype_a=Slot.of(DTypeCode.BF16), dtype_b=Slot.of(DTypeCode.BF16),
+            compute_dtype=Slot.of(DTypeCode.BF16), weight_format=Slot.of(DTypeCode.BF16),
+        )
         if bf16 else replace(
-            node.quant, input_format=Slot.of("int8"), dtype_a=Slot.of(DTypeCode.INT8), dtype_b=Slot.of(DTypeCode.INT4 if is_w4 else DTypeCode.INT8),
+            node.quant, input_format=Slot.of(DTypeCode.INT8), dtype_a=Slot.of(DTypeCode.INT8), dtype_b=Slot.of(DTypeCode.INT4 if is_w4 else DTypeCode.INT8),
             compute_format=Slot.of(op_enums.parse_numeric_format("int4" if g1_msd and g2_msd else "int8")),
             linear_method=Slot.of("w4a8") if is_w4 else node.quant.linear_method,
         )
@@ -393,16 +378,6 @@ def _bind_arch22_fused_mc2_logical(node: LogicalOpNode, fused_level: int, weight
             token_work=replace(node.execution.token_work, expected_rows=Slot.of(float(routed_int)), logical_flops=Slot.of(logical) if logical else node.execution.token_work.logical_flops),
         ),
     )
-
-
-def _node_link_bytes(node: LogicalOpNode) -> float:
-    if node.sharding.peer_traffic.present:
-        pt = node.sharding.peer_traffic.value
-        if pt.source_bytes:
-            return float(pt.source_bytes[0])
-        if pt.rows:
-            return float(sum(sum(r.payload_bytes) for r in pt.rows))
-    return node.execution.memory.payload_edge_bytes.value_or(0.0)
 
 
 def try_lower_fused_frame_logical(
@@ -434,7 +409,7 @@ def try_lower_fused_frame_logical(
         return None
     up_n, down_k = int(up_sh[1]), int(down_sh[-1])
     assert e_act is not None
-    act_kind = e_act.execution.pointwise.activation.text_or(e_act.semantic_kind or "swiglu").lower()
+    act_kind = e_act.execution.pointwise.activation.text_or(e_act.semantic_kind).lower()
     if act_kind in _ELEMENTWISE_ACTIVATIONS and (e_act.semantic_kind == "geglu" or up_n == 2 * down_k):
         act_kind = "geglu"
     algebra = e_act.semantics.value if e_act.semantics.present else None
@@ -469,7 +444,15 @@ def try_lower_fused_frame_logical(
     elif fused_lvl not in {FUSED_MC2_ROUTED_MODE, FUSED_MC2_SHARED_MODE}:
         return None
     tr = dispatch.execution.transport
-    if (tr.present and tr.value.moe_dispatch.present and tr.value.moe_dispatch.value.has_lora) or (runtime is not None and bool(declared_field(runtime.metadata, "lora").value_or(False))):
+    has_lora = (
+        runtime is not None
+        and runtime.execution_overrides.lora.present
+        and (
+            runtime.execution_overrides.lora.value.max_loras > 0
+            or runtime.execution_overrides.lora.value.active_loras > 0
+        )
+    )
+    if (tr.present and tr.value.moe_dispatch.present and tr.value.moe_dispatch.value.has_lora) or has_lora:
         return None
     if fused_lvl == _FUSED_MC2_MODE_DISPATCH:
         if not 1 < ep <= _DISPATCH_FFN_MAX_EP or not (bf16_ok or int8_ok):
@@ -496,17 +479,23 @@ def try_lower_fused_frame_logical(
         removed_ids.add(e_down_q.op_id)
     if pack_quant is not None:
         removed_ids.add(pack_quant.op_id)
-    wcast = by_id.get(prefix + ".router_weights_cast")
-    skip_deps = {wcast.data_deps[0]} if (wcast is not None and wcast.semantic_kind == "cast" and len(wcast.data_deps) == 1 and wcast.op_id in (*pack.data_deps, *unpack.data_deps) and wcast.data_deps[0] in (*pack.data_deps, *unpack.data_deps)) else set[str]()
+    # Routing consumes two results of TopK. A cast on the probability
+    # branch does not supersede the ID operand of the dispatch.
+    ids = pack.ports.topk_ids_producer
+    if not ids.present:
+        return None
     target_id = unpack.op_id
-    mega_deps = [d for d in (*pack.data_deps, *unpack.data_deps) if d not in removed_ids and d not in skip_deps]
+    mega_deps = [d for d in (*pack.data_deps, *unpack.data_deps) if d not in removed_ids]
+    route_bindings: tuple[op_contracts.PortBindingRecord, ...] = (op_contracts.PortBindingRecord(ids.value, PortName("ids")),)
+    if ids.value.value in unpack.data_deps:
+        route_bindings += (op_contracts.PortBindingRecord(ids.value, PortName("weights")),)
     if fuse_shared:
         assert join_node is not None
         removed_ids.update(n.op_id for n in sh_nodes)
         removed_ids.add(join_node.op_id)
         target_id = join_node.op_id
         mega_deps.extend(d for n in sh_nodes for d in n.data_deps if d not in removed_ids)
-    mega_deps = list(dict.fromkeys(mega_deps))
+    mega_deps = list(dict.fromkeys(mega_deps, True))
     if any(d in removed_ids and d != target_id for n in nodes if n.op_id not in removed_ids for d in n.data_deps) or target_id not in by_id:
         return None
     fwd, rev = dispatch.sharding, combine.sharding
@@ -522,8 +511,8 @@ def try_lower_fused_frame_logical(
         routed_rows=float(received_assignments), enable_fused_mc2=fused_lvl if fuse_shared else FUSED_MC2_ROUTED_MODE,
         ep=int(ep), activation=act_kind, compute_dtype=_payload_dtype(up_q), output_dtype=dtype,
         gmm1_msd_w4a8=(allow_int8_arch22 and _is_w4a8_msd(up_q)), gmm2_msd_w4a8=(allow_int8_arch22 and _is_w4a8_msd(down_q)),
-        dispatch_link_bytes=_node_link_bytes(dispatch) if dispatch_link_bytes_override is None else dispatch_link_bytes_override,
-        combine_link_bytes=_node_link_bytes(combine) if combine_link_bytes_override is None else combine_link_bytes_override,
+        dispatch_link_bytes=derive_node_link_bytes(dispatch) if dispatch_link_bytes_override is None else dispatch_link_bytes_override,
+        combine_link_bytes=derive_node_link_bytes(combine) if combine_link_bytes_override is None else combine_link_bytes_override,
         group_axis=g_axis.value.value if g_axis.present else "ep", collective=fwd.collective,
         dispatch_peer_traffic=fwd.peer_traffic, combine_peer_traffic=rev.peer_traffic,
         source_stage=src_st.value if src_st.present else None, peer_volume_basis=p_basis or None,
@@ -543,162 +532,10 @@ def try_lower_fused_frame_logical(
     )
     low = replace(mega.execution.lowering, structure_subgraphs=groups, structure_subgraph_entries=groups, structure_subgraph_memberships=groups, structure_block=Slot.of("ffn"), structure_role=Slot.of("body")) if groups else mega.execution.lowering
     mega = replace(
-        mega, contraction_members=members,
+        mega, contraction_members=members, ports=replace(mega.ports, topk_ids_producer=ids, input_bindings=Slot.of(route_bindings)),
         execution=replace(mega.execution, lowering=low, fusion=replace(mega.execution.fusion, fusion_semantic_ids=tuple(m.op_id for m in members))),
     )
     matched = tuple(n for n in nodes if n.op_id in removed_ids)
     target_node = by_id[target_id]
     out_map = {PortRef(NodeId(target_id), PortName(s.name)): PortRef(NodeId(target_id), PortName(mega.logical_outputs[0].name)) for s in target_node.logical_outputs}
     return fr.apply_subgraph_rewrite_logical(nodes, matched, (mega,), out_map, preserve_shape=False, preserve_dtype=False, execution_aliases={m.op_id: target_id for m in matched})
-
-
-# ---------------------------------------------------------------------------
-# TEMP_B2_TO_B4_BRIDGE: Thin OpSpec public wrappers (deleted in Wave B3/B4)
-# ---------------------------------------------------------------------------
-
-def _legacy_megamoe_scalars(
-    *, tokens: int, hidden: int, moe_inter: int, top_k: int, routed_rows: float,
-    w13_bytes: float, w2_bytes: float, enable_fused_mc2: int, ep: int, activation: str,
-    compute_dtype: str, output_dtype: str, dispatch_link_bytes: float, combine_link_bytes: float,
-    shared_inter: int, shared_w13_bytes: float, shared_w2_bytes: float,
-    shared_compute_dtype: str | None, gmm1_compute_dtype: str | None, gmm2_compute_dtype: str | None,
-    shared_gmm2_compute_dtype: str | None, gmm1_msd_w4a8: bool, gmm2_msd_w4a8: bool,
-    semantics: Slot[OpAlgebraicSemantics],
-) -> tuple[float, tuple[DTypeFlops, ...], float, float, float, float, float]:
-    act = str(activation or "swiglu").strip().lower()
-    tok, width, inter, k_sel, r_rows = max(0, int(tokens)), max(1, int(hidden)), max(1, int(moe_inter)), max(1, int(top_k)), max(0.0, float(routed_rows))
-    sh_inter = int(shared_inter) if int(enable_fused_mc2) == FUSED_MC2_SHARED_MODE else 0
-    gmm2_in, sh_gmm2_in = _gmm2_in_dim(inter, act), (_gmm2_in_dim(sh_inter, act) if sh_inter > 0 else 0)
-    r1, r2 = 2.0 * r_rows * width * (2 * inter), 2.0 * r_rows * gmm2_in * width
-    s1, s2 = (2.0 * tok * width * (2 * sh_inter) if sh_inter > 0 else 0.0), (2.0 * tok * sh_gmm2_in * width if sh_inter > 0 else 0.0)
-    g1_dt, g2_dt = ("int4" if gmm1_msd_w4a8 else str(gmm1_compute_dtype or compute_dtype)), ("int4" if gmm2_msd_w4a8 else str(gmm2_compute_dtype or compute_dtype))
-    sh1_dt, sh2_dt = (str(shared_compute_dtype or g1_dt) if sh_inter > 0 else g1_dt), (str(shared_gmm2_compute_dtype or shared_compute_dtype or g2_dt) if sh_inter > 0 else g2_dt)
-    mf = _merge_matrix_flops_entries((g1_dt, r1 * (MSD_INT4_PASSES if gmm1_msd_w4a8 else 1)), (g2_dt, r2 * (MSD_INT4_PASSES if gmm2_msd_w4a8 else 1)), (sh1_dt, s1), (sh2_dt, s2))
-    out_elem = float(dtype_bytes(output_dtype))
-    mte2 = float(tok * (width * out_elem + k_sel * (FP32_BYTES + INT32_BYTES))) + float(w13_bytes) + float(w2_bytes) + (float(shared_w13_bytes) + float(shared_w2_bytes) if sh_inter > 0 else 0.0)
-    mte3 = float(tok * width * out_elem)
-    link = (float(dispatch_link_bytes) + float(combine_link_bytes)) if (int(enable_fused_mc2) >= FUSED_MC2_ROUTED_MODE and int(ep) > 1) else 0.0
-    clamped = semantics.present and isinstance(semantics.value, NormPointwiseSemantics) and semantics.value.activation.clamp_limit.value_or(0.0) > 0.0
-    msd_m = (r_rows * (2 * inter) * MSD_MERGE_OPS_PER_ELEM if gmm1_msd_w4a8 else 0.0) + (r_rows * width * MSD_MERGE_OPS_PER_ELEM if gmm2_msd_w4a8 else 0.0)
-    vec = float(tok * width * MX_QUANT_OPS_PER_ELEM) + (r_rows * gmm2_in + (tok * sh_gmm2_in if sh_inter > 0 else 0.0)) * _activation_ops(act, clamped=clamped) + float(tok * width * (k_sel * COMBINE_REDUCE_OPS_PER_ELEM + (1 if sh_inter > 0 else 0))) + msd_m
-    return sum(mf.values()), tuple(DTypeFlops(DTypeCode(dt), amt) for dt, amt in mf.items()), vec, mte2, mte3, mte2 + mte3, link
-
-
-def make_op(
-    *, op_id: str, deps: tuple[str, ...] = (), stage: int = 0, layer: int = 0, requests: tuple[str, ...] = (),
-    phase: str = "decode", tokens: int, hidden: int, moe_inter: int, top_k: int, routed_rows: float,
-    w13_bytes: float, w2_bytes: float, enable_fused_mc2: int = 2, ep: int = 1, activation: str = "swiglu",
-    compute_dtype: str = "fp8_e4m3", output_dtype: str = "bf16", dispatch_link_bytes: float = 0.0,
-    combine_link_bytes: float = 0.0, group_axis: str = "ep", collective: Slot[CollectiveKind] = _DEFAULT_COLLECTIVE,
-    dispatch_peer_traffic: Slot[op_contracts.PeerTraffic] = EMPTY_SLOT,
-    combine_peer_traffic: Slot[op_contracts.PeerTraffic] = EMPTY_SLOT,
-    source_stage: int | None = None, peer_volume_basis: str | None = None, shared_inter: int = 0,
-    shared_w13_bytes: float = 0.0, shared_w2_bytes: float = 0.0, shared_compute_dtype: str | None = None,
-    gmm1_compute_dtype: str | None = None, gmm2_compute_dtype: str | None = None,
-    shared_gmm2_compute_dtype: str | None = None, gmm1_msd_w4a8: bool = False, gmm2_msd_w4a8: bool = False,
-    allow_abi_extension: bool = False, semantics: Slot[OpAlgebraicSemantics] = EMPTY_SLOT,
-    routing: Slot[RoutingRealizationContract] = EMPTY_SLOT,
-) -> OpSpec:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt legacy kwargs to ``make_op_logical``."""
-    node = make_op_logical(
-        op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests, phase=phase, tokens=tokens,
-        hidden=hidden, moe_inter=moe_inter, top_k=top_k, routed_rows=routed_rows, enable_fused_mc2=enable_fused_mc2,
-        ep=ep, activation=activation, compute_dtype=compute_dtype, output_dtype=output_dtype,
-        dispatch_link_bytes=dispatch_link_bytes, combine_link_bytes=combine_link_bytes, group_axis=group_axis,
-        collective=collective, dispatch_peer_traffic=dispatch_peer_traffic, combine_peer_traffic=combine_peer_traffic,
-        source_stage=source_stage, peer_volume_basis=peer_volume_basis, shared_inter=shared_inter,
-        gmm1_msd_w4a8=gmm1_msd_w4a8, gmm2_msd_w4a8=gmm2_msd_w4a8, allow_abi_extension=allow_abi_extension,
-        semantics=semantics, routing=routing,
-    )
-    phys_flops, mf_typed, vec, mte2, mte3, hbm, link = _legacy_megamoe_scalars(
-        tokens=tokens, hidden=hidden, moe_inter=moe_inter, top_k=top_k, routed_rows=routed_rows,
-        w13_bytes=w13_bytes, w2_bytes=w2_bytes, enable_fused_mc2=enable_fused_mc2, ep=ep, activation=activation,
-        compute_dtype=compute_dtype, output_dtype=output_dtype, dispatch_link_bytes=dispatch_link_bytes,
-        combine_link_bytes=combine_link_bytes, shared_inter=shared_inter, shared_w13_bytes=shared_w13_bytes,
-        shared_w2_bytes=shared_w2_bytes, shared_compute_dtype=shared_compute_dtype,
-        gmm1_compute_dtype=gmm1_compute_dtype, gmm2_compute_dtype=gmm2_compute_dtype,
-        shared_gmm2_compute_dtype=shared_gmm2_compute_dtype, gmm1_msd_w4a8=gmm1_msd_w4a8,
-        gmm2_msd_w4a8=gmm2_msd_w4a8, semantics=semantics,
-    )
-    return replace(
-        fr.bridge_logical_to_op(node, default_phase=phase), phase=phase, recipe=RECIPE, dtype=output_dtype,
-        flops=phys_flops, matrix_flops_typed=mf_typed, vector_ops=vec, hbm_bytes=hbm, mte2_bytes=mte2,
-        mte3_bytes=mte3, link_bytes=link,
-    )
-
-
-def try_lower_fused_frame(
-    ops: Sequence[OpSpec], by_id: Mapping[str, OpSpec], selected: Mapping[str, JsonValue | None],
-    runtime: Software | None, prefix: str, tokens: int, width: int, top_k: int, received_assignments: float,
-    ep: int, dtype: str, pack: OpSpec, dispatch: OpSpec, combine: OpSpec, unpack: OpSpec, pack_quant: OpSpec | None,
-    *, allow_int8_arch22: bool = False, experts: int = 0,
-) -> list[OpSpec] | None:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec frame to ``try_lower_fused_frame_logical``."""
-    orig_nodes = fr.bridge_ops_to_logical(ops)
-    n_by_id = {n.op_id: n for n in orig_nodes}
-    rw = try_lower_fused_frame_logical(
-        orig_nodes, n_by_id, selected, runtime, prefix, tokens, width, top_k, received_assignments, ep, dtype,
-        n_by_id[pack.op_id], n_by_id[dispatch.op_id], n_by_id[combine.op_id], n_by_id[unpack.op_id],
-        n_by_id[pack_quant.op_id] if pack_quant is not None and pack_quant.op_id in n_by_id else None,
-        allow_int8_arch22=allow_int8_arch22, experts=experts,
-        dispatch_link_bytes_override=float(dispatch.link_bytes), combine_link_bytes_override=float(combine.link_bytes),
-    )
-    if rw is None:
-        return None
-    orig_by_id = {op.op_id: op for op in ops}
-    out: list[OpSpec] = []
-    for node in rw:
-        if node.op_id in orig_by_id and not (node.execution.moe.megamoe_geometry.present and not orig_by_id[node.op_id].execution.moe.megamoe_geometry.present):
-            out.append(orig_by_id[node.op_id])
-            continue
-        geo = node.execution.moe.megamoe_geometry.value
-        e_up, e_down = by_id[prefix + ".expert_up"], by_id[prefix + ".expert_down"]
-        sh_up, sh_down = by_id.get(prefix + ".shared.gate_up"), by_id.get(prefix + ".shared.down")
-        fuse_sh = geo.shared_intermediate > 0
-        w13 = e_up.quant.packed_weight_bytes.value_or(0) or max(0.0, e_up.mte2_bytes - received_assignments * width)
-        w2 = e_down.quant.packed_weight_bytes.value_or(0) or max(0.0, e_down.mte2_bytes - received_assignments * int(e_down.local_shape[-1]))
-        sh_w13 = sh_up.quant.packed_weight_bytes.value_or(0) if (fuse_sh and sh_up is not None) else 0.0
-        sh_w2 = sh_down.quant.packed_weight_bytes.value_or(0) if (fuse_sh and sh_down is not None) else 0.0
-        act_k = node.execution.pointwise.activation.text_or("swiglu")
-        inter_raw = (geo.intermediate // 2) if (allow_int8_arch22 and act_k in _ELEMENTWISE_ACTIVATIONS) else geo.intermediate
-        phys_f, mf_t, vec, mte2, mte3, hbm, link = _legacy_megamoe_scalars(
-            tokens=int(tokens), hidden=int(width), moe_inter=inter_raw, top_k=int(top_k),
-            routed_rows=float(received_assignments), w13_bytes=w13, w2_bytes=w2,
-            enable_fused_mc2=FUSED_MC2_SHARED_MODE if fuse_sh else FUSED_MC2_ROUTED_MODE, ep=int(ep),
-            activation=act_k, compute_dtype=_payload_dtype(e_up.quant), output_dtype=dtype,
-            dispatch_link_bytes=float(dispatch.link_bytes), combine_link_bytes=float(combine.link_bytes),
-            shared_inter=geo.shared_intermediate, shared_w13_bytes=sh_w13, shared_w2_bytes=sh_w2,
-            shared_compute_dtype=_payload_dtype(sh_up.quant) if (fuse_sh and sh_up) else None,
-            gmm1_compute_dtype=_payload_dtype(e_up.quant), gmm2_compute_dtype=_payload_dtype(e_down.quant),
-            shared_gmm2_compute_dtype=_payload_dtype(sh_down.quant) if (fuse_sh and sh_down) else None,
-            gmm1_msd_w4a8=geo.gmm1_msd_w4a8, gmm2_msd_w4a8=geo.gmm2_msd_w4a8, semantics=node.semantics,
-        )
-        if allow_int8_arch22:
-            lvl = node.execution.moe.fused_mc2_level.value_or(_FUSED_MC2_MODE_DISPATCH)
-            bf16 = node.execution.lowering.aclnn_symbol == Slot.of(SymbolName(DISPATCH_FFN_COMBINE_BF16))
-            routed_int = geo.base.physical_rows.value_or(round(geo.routed_rows))
-            if lvl == _FUSED_MC2_MODE_DISPATCH:
-                g2i = _gmm2_in_dim(inter_raw, act_k) if inter_raw > 0 else 0
-                uc = g2i if act_k in _ELEMENTWISE_ACTIVATIONS else 2 * inter_raw
-                rdt = DTypeCode.BF16 if bf16 else DTypeCode.INT8
-                uw, dw = 2.0 * routed_int * width * uc, 2.0 * routed_int * width * g2i
-                mf_t = tuple(DTypeFlops(DTypeCode(dt), amt) for dt, amt in _merge_matrix_flops_entries(
-                    (DTypeCode.INT4 if geo.gmm1_msd_w4a8 else rdt, uw * (1 + geo.gmm1_msd_w4a8)),
-                    (DTypeCode.INT4 if geo.gmm2_msd_w4a8 else rdt, dw * (1 + geo.gmm2_msd_w4a8)),
-                ).items())
-                phys_f = sum(t.flops for t in mf_t)
-            if geo.gmm1_msd_w4a8 or geo.gmm2_msd_w4a8:
-                g2i = _gmm2_in_dim(inter_raw, act_k) if inter_raw > 0 else 0
-                vec += float(received_assignments) * MSD_INT4_PASSES * ((width if geo.gmm1_msd_w4a8 else 0) + (g2i if geo.gmm2_msd_w4a8 else 0))
-        members_ops = tuple(
-            replace(orig_by_id[m.op_id], family=m.semantic_kind, deps=m.data_deps, semantics=m.semantics)
-            if m.op_id in orig_by_id else fr.bridge_logical_to_op(m, default_phase=unpack.phase)
-            for m in node.contraction_members
-        )
-        out.append(replace(
-            fr.bridge_logical_to_op(node, default_phase=unpack.phase), phase=unpack.phase,
-            recipe="mega_moe" if allow_int8_arch22 else RECIPE, dtype=dtype, flops=phys_f,
-            matrix_flops_typed=mf_t, vector_ops=vec, hbm_bytes=hbm, mte2_bytes=mte2, mte3_bytes=mte3,
-            link_bytes=link, contraction_members=members_ops,
-        ))
-    return out

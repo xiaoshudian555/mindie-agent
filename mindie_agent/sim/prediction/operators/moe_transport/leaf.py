@@ -21,6 +21,7 @@ from math import ceil
 from types import MappingProxyType
 from typing import Final, Generic, Protocol, TypeVar
 
+from mindie_agent.contracts.ir.hardware import hbm_service_time
 from mindie_agent.sim.ir import FabricPortKey, ResolvedHardwareEnv
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
 from mindie_agent.sim.ir.leaf_linkage import (
@@ -268,7 +269,11 @@ def project_native_dispatch_ports(
 
 
 # Caller citations used when projecting source evidence.
-_CALLER_OPS_FUSED_MOE_TOKEN_DISPATCHER_PY = SourceRef('', '', 'vllm_ascend/ops/fused_moe/token_dispatcher.py', '')
+_CALLER_OPS_FUSED_MOE_TOKEN_DISPATCHER_PY = SourceRef(
+    "vllm-project/vllm-ascend", "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+    "vllm_ascend/ops/fused_moe/token_dispatcher.py",
+    "aa39922b50f2ae0762cf97f4e450dc08d50681e2dd1ae9ddd78e84dc84bfa81e",
+)
 _EP_TRANSPORT_VARIANTS = frozenset({"moe_ep_alltoall_low_latency", "moe_ep_alltoall_normal"})
 _COLLECTIVES = MappingProxyType({
     "alltoallv": "moe_alltoallv",
@@ -364,7 +369,7 @@ def _hccl_exchange_stages(
     outgoing = tuple(DirectedPeerFlow(peer, round(cnt * row_bytes)) for peer, cnt in enumerate(traffic.sent) if cnt)
     incoming = tuple(DirectedPeerFlow(peer, round(cnt * row_bytes)) for peer, cnt in enumerate(traffic.received) if cnt)
     tx_total, rx_total = sum(f.byte_count for f in outgoing), sum(f.byte_count for f in incoming)
-    max_peer = round(max((*traffic.sent, *traffic.received), default=0) * row_bytes)
+    max_peer = round(max(max(traffic.sent, default=0), max(traffic.received, default=0)) * row_bytes)
     exec_payload = round(local_bytes) if (collective == "allgather" and local_bytes > 0) else (max_peer if collective == "allgather" else max(tx_total, rx_total))
     executor = resolve_hccl_executor(op, hw, route, collective=collective, payload_bytes=exec_payload, dtype=dtype)
     is_aiv, is_ccu, captured = executor == "aiv", executor in ("ccu_ms", "ccu_sched"), op.capture_mode == "aclgraph_full"
@@ -497,7 +502,6 @@ class _EpSync:
     barrier_ms: float
     flag_ms: float
     simt_ms: float
-    aiv_issue_ms: float
 
     @classmethod
     def from_hardware(cls, hw: ResolvedHardwareEnv) -> _EpSync:
@@ -505,7 +509,6 @@ class _EpSync:
             (hw.primitive_band(_P13, "mode0_aiv_barrier_ns").value_or(0.0)) / 1e6,
             (hw.primitive_band(_P12, "flag_ns").value_or(0.0)) / 1e6,
             (hw.primitive_band(_P11, "simt_launch_ns").value_or(0.0)) / 1e6,
-            (hw.primitive_band("P15_rts_stars", "aiv_first_issue_ns").value_or(0.0)) / 1e6,
         )
 
     def peer_barrier_ms(self, route: FabricRouteBinding | None) -> float:
@@ -528,10 +531,10 @@ def _local_ep_stages(
     full_call = op.abi_binding.implementation_id.startswith("EPBuffer.")
     sync = _EpSync.from_hardware(hw)
     barrier_ms, flag_ms, simt_ms = sync.barrier_ms, sync.flag_ms, sync.simt_ms
-    # InitSocState precedes both barriers and the SIMT launch. Charge first
-    # AIV issue on this kernel as well as on a separately launched epilogue.
+    # STARS issues each device task once at the runtime boundary. Only the
+    # two SyncAll barriers, the SIMT launch and its flag wait occur here.
     prologue = LeafStageSpec(
-        "local_route_ready", latency_ms=sync.aiv_issue_ms + barrier_ms + barrier_ms + simt_ms + flag_ms,
+        "local_route_ready", latency_ms=barrier_ms + barrier_ms + simt_ms + flag_ms,
     )
     weight_row = top_k * _WEIGHT_BYTES
     source_metadata_row = (top_k + _EP_SLOT_FIELDS) * _INDEX_BYTES
@@ -555,7 +558,7 @@ def _local_ep_stages(
         if not full_call:
             return prologue, reduce, drain
         # The wrapper launches the separate token-order epilogue afterwards.
-        join = LeafStageSpec("local_epilogue_ready", latency_ms=sync.aiv_issue_ms + barrier_ms + flag_ms)
+        join = LeafStageSpec("local_epilogue_ready", latency_ms=barrier_ms + flag_ms)
         epilogue = _aiv_stage(
             "local_unpermute", tokens * (window_row + top_k * _EXPERT_ID_BYTES),
             tokens * (payload + weight_row),
@@ -605,7 +608,7 @@ def _local_ep_stages(
                           latency_ms=flag_ms + flag_ms + worker_sync_ms * (1 + 1 + (not cached)))
     if not full_call:
         return prologue, metadata, copy, drain
-    join = LeafStageSpec("local_epilogue_ready", latency_ms=sync.aiv_issue_ms + barrier_ms + barrier_ms + flag_ms)
+    join = LeafStageSpec("local_epilogue_ready", latency_ms=barrier_ms + barrier_ms + flag_ms)
     permuted_rows = routing.dispatch_capacity_rows if routing.drop_pad_mode == "drop_pad" else expanded
     epilogue = _aiv_stage(
         "local_permute", tokens * (payload + scratch_row),
@@ -671,7 +674,7 @@ def _deep_exchange_demands(
         *(fabric_pipe_work("hccl_rx", amount, port, 0.0) for port, amount in rx_ports.items()),
     )
     wire = max(sum(tx_ports.values()), sum(rx_ports.values()))
-    max_peer = max((*traffic.sent, *traffic.received), default=0) * row
+    max_peer = max(max(traffic.sent, default=0), max(traffic.received, default=0)) * row
     p19_bw = hw.primitive_band("P19_direct_peer_window", "peer_bytes_per_s", mode=route.tier.tier)
     single_bw = min(route.service_bw_gbps, p19_bw.value / 1_000_000_000.0) if p19_bw.found else route.service_bw_gbps
     endpoint_bw = min(route.endpoint_peak_gbps, route.endpoint_peak_gbps * (single_bw / route.tier.physical_peak_gbps))
@@ -722,7 +725,7 @@ def _deep_stages(
     # Dispatch sets kSyncAtStart, while combine starts at the store fence.
     finish = sync.flag_ms
     if op.abi_binding.implementation_id.startswith("EPBuffer."):
-        finish += sync.aiv_issue_ms + sync.barrier_ms + (sync.peer_barrier_ms(route) if group else 0.0)
+        finish += sync.barrier_ms + (sync.peer_barrier_ms(route) if group else 0.0)
         if spec.stage == "dispatch":
             finish += sync.barrier_ms
         if submissions:
@@ -847,7 +850,7 @@ class MoeTransportLeaf:
         write_rate = arch.hbm_write_gbps if arch else hw.hbm_peak_gbps
         alpha = arch.hbm_rw_alpha if arch else 1.0
         read, write = work.hbm_read_bytes / (read_rate * 1000), work.hbm_write_bytes / (write_rate * 1000)
-        hbm = max(read + alpha * write, write + alpha * read)
+        hbm = hbm_service_time(read, write, alpha)
         vector = work.vector_time_us(dict(hw.vector_peaks_tflops))
         capture = op.capture_eligibility.value_or(CaptureEligibility(
             op.capture_mode != "eager", op.capture_mode,

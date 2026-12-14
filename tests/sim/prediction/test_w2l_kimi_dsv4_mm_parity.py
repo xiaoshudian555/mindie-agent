@@ -30,9 +30,9 @@ def _compile(model: str, sku: str, options: dict[str, object], *, tokens: int = 
     compiled.physical_plan.validate_executable_abis()
     receipt = compiled.physical_plan.verify_work_conservation().value
     assert receipt.is_clean, receipt.violations
-    ops = {op.op_id: op for entry in compiled.executable for op in entry.ops}
+    ops = {node.op_id: node for _, rank_nodes in inv.logical_graph.nodes_by_rank for node in rank_nodes}
     kernels = {k.occurrence_key[-1]: k for _, rank in compiled.physical_plan.kernels_by_rank for k in rank}
-    return compiled, ops, kernels
+    return inv, ops, kernels
 
 
 def test_norm_quant_msa_and_fp4_boundaries_preserve_dense_and_gemma4() -> None:
@@ -58,11 +58,12 @@ def test_minimax_a5_mxfp8_megamoe_admits_swigluoai() -> None:
 
 
 def test_grouped_int32_builders_lowers_bank_grouped_int8_with_int32_dtype() -> None:
-    compiled, _, _ = _compile("minimax-m3.1", _A3, {"layers": 4, "quant": "w8a8", "tp": 4, "dp": 1, "ep": 4}, tokens=4, context=512)
-    l3_ops = [op for op in compiled.executable[0].ops if op.layer == 3]
-    lowered = {op.op_id: op for op in grouped_int32_builders.lower(l3_ops, {}, set())}
-    assert lowered["s0.l3.expert_up"].dtype == "int32"
-    assert lowered["s0.l3.expert_act"].recipe == "grouped_int32_dequant_swiglu"
+    inv, _, _ = _compile("minimax-m3.1", _A3, {"layers": 4, "quant": "w8a8", "tp": 4, "dp": 1, "ep": 4}, tokens=4, context=512)
+    l3_nodes = [node for node in inv.logical_graph.nodes_by_rank[0][1] if node.layer_idx == 3]
+    lowered = {node.op_id: node for node in grouped_int32_builders._lower_logical(l3_nodes, {}, set())}
+    assert lowered["s0.l3.expert_up"].logical_outputs[0].dtype.value == "int32"
+    assert lowered["s0.l3.expert_act"].semantic_kind == "dequant_swiglu_quant"
+    assert lowered["s0.l3.expert_act"].execution.lowering.native_kind.value.value == "DequantSwigluQuant"
     assert "s0.l3.expert_down.quantize" not in lowered
 
 

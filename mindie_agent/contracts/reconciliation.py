@@ -27,6 +27,7 @@ from .cann_op_taxonomy import (
     strip_cann_host_api_prefix,
 )
 from .capture_evidence import CaptureEvidence
+from .ir.hardware import MAX_HBM_RW_ALPHA
 from .ir.types import AccuracyTier
 
 RECONCILIATION_REPORT_SCHEMA_V2: Final = "mindie-sim.reconciliation-report/2"
@@ -461,9 +462,10 @@ class ExpectedHardwareProfile:
         if any(not _positive_finite(bandwidth) for _, bandwidth in self.link_bw_gbps_by_tier):
             raise ValueError("link bandwidths must be finite and positive")
         if self.hbm_rw_alpha is not None and (
-            isinstance(self.hbm_rw_alpha, bool) or not isfinite(self.hbm_rw_alpha) or not 0.0 <= self.hbm_rw_alpha <= 1.0
+            isinstance(self.hbm_rw_alpha, bool) or not isfinite(self.hbm_rw_alpha)
+            or not 0.0 <= self.hbm_rw_alpha <= MAX_HBM_RW_ALPHA
         ):
-            raise ValueError("hbm_rw_alpha must be a finite ratio between 0 and 1")
+            raise ValueError(f"hbm_rw_alpha must be finite in [0, {MAX_HBM_RW_ALPHA}]")
 
 @dataclass(frozen=True, slots=True)
 class ExpectedKernelSpec:

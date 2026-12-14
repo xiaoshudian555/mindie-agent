@@ -29,9 +29,10 @@ from mindie_agent.sim.ir.bindings import (
     SortedLabels,
     parse_dtype_code,
 )
-from mindie_agent.sim.ir.domain_types import AxisName
+from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole, TensorSpec
 from mindie_agent.sim.ir.op_domain_contracts import LogicalOpAttributes
+from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpMoeContract
 from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.results import resolve_operator_kernel_binding
@@ -320,8 +321,7 @@ def test_a3_pipeline_mtp_sends_packed_int64_proposal_ids() -> None:
 def test_a3_w4a8_q_a_uses_quant_matmul_v5_nz_weight(a3: ResolvedStepEnvironment) -> None:
     node = LogicalOpNode(
         "s0.l0.q_a", "gemm", 0, "decode", (), (), (), (), "attention",
-        logical_attrs=LogicalOpAttributes(source_recipe=Slot.of("q_a"),
-                                          abi=Slot.of(SourceLogicalAbi(linear_method=Slot.of("w4a8")))),
+        logical_attrs=LogicalOpAttributes(abi=Slot.of(SourceLogicalAbi(linear_method=Slot.of("w4a8")))),
     )
     activation = replace(_port("x1", "int8", (4, 7168), mode="per_token_int8"), scale_dtype="fp32", scale_shape=(4,))
     weight = replace(_port("x2", "int4", (1536, 7168), mode="w4a8_int"), scale_dtype="fp32", transposed=True)
@@ -336,10 +336,7 @@ def test_a3_w4a8_q_a_uses_quant_matmul_v5_nz_weight(a3: ResolvedStepEnvironment)
 
 
 def test_a3_w8a8_pack_orders_scale_and_inverse_outputs_by_role(a3: ResolvedStepEnvironment) -> None:
-    node = LogicalOpNode(
-        "s0.l0.pack", "routing", 0, "decode", (), (), (), (), "moe",
-        logical_attrs=LogicalOpAttributes(source_recipe=Slot.of("route_pack")),
-    )
+    node = LogicalOpNode("s0.l0.pack", "routing", 0, "decode", (), (), (), (), "moe")
     activation = _port("x", "bf16", (4, 2048), mode="dense")
     ids = _port("expert_idx", "int32", (4, 8), mode="dense")
     packed = _port("expanded_x", "bf16", (32, 2048))
@@ -354,10 +351,7 @@ def test_a3_w8a8_pack_orders_scale_and_inverse_outputs_by_role(a3: ResolvedStepE
 
 
 def test_a3_int8_routing_payload_requires_a_sealed_int8_output_tuple(a3: ResolvedStepEnvironment) -> None:
-    node = LogicalOpNode(
-        "s0.l0.pack", "routing", 0, "decode", (), (), (), (), "moe",
-        logical_attrs=LogicalOpAttributes(source_recipe=Slot.of("moe_init_routing_v3")),
-    )
+    node = LogicalOpNode("s0.l0.pack", "routing", 0, "decode", (), (), (), (), "moe")
     activation = _port("x", "bf16", (8, 2048), mode="dense")
     ids = _port("expert_idx", "int32", (8, 8), mode="dense")
     packed = replace(_port("expanded_x", "int8", (19, 2048), mode="absorbed_dispatch_expert_input"),
@@ -377,7 +371,8 @@ def test_route_normalize_uses_div_for_backbone_and_mtp_draft(
 ) -> None:
     node = LogicalOpNode(
         f"{prefix}s0.l0.route_normalize", "elementwise", 0, role, (), (), (), (), "moe",
-        logical_attrs=LogicalOpAttributes(source_recipe=Slot.of("route_normalize")),
+        logical_attrs=LogicalOpAttributes(native_kind=Slot.of(SymbolName("RealDiv"))),
+        execution=OpExecutionContract(moe=OpMoeContract(ffn_role=Slot.of("route_normalize"))),
     )
     scores = _port("weights", "fp32", (8, 8))
     query = replace(_query(a3, "elementwise", (scores,), (replace(scores, role="output"),)), model_scope=scope)

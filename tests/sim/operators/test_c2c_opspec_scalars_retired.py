@@ -8,7 +8,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Sub-Wave C3a regression tests verifying retired ``declared_work`` / ``OpSpec`` scalar reads."""
+"""Sub-Wave C3a regression tests verifying retired ``declared_work`` / legacy operator scalar reads."""
 
 from __future__ import annotations
 
@@ -78,7 +78,6 @@ from mindie_agent.sim.prediction.operators.recurrent.leaf import RECURRENT_DESCR
 from mindie_agent.sim.prediction.operators.sparse_indexer.leaf import SPARSE_INDEXER_LEAF
 from mindie_agent.sim.prediction.operators.vector.leaf import VECTOR_DESCRIPTOR
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
-from mindie_agent.sim.schema.operators import OpSpec
 
 pytestmark = pytest.mark.tier0
 
@@ -338,24 +337,25 @@ def test_linear_attention_standalone_gdn_and_port_backed_transfer_ignore_declare
         kda=Slot.of(KdaParams(48, 48, 128, 128, chunk_size=64)),
     )
     cases = (
-        ("gdn_prepare", gdn32, 234_881_024.0, 52_441_088, 12_656_640.0, 2_965_504.0),
-        ("chunk_gated_delta_rule_fwd_kernel_h_blockdim64", gdn32, 805_306_368.0, 31_457_280, 29_409_280.0, 22_020_096.0),
-        ("chunk_fwd_kernel_o", gdn32, 603_979_776.0, 10_616_832, 17_874_944.0, 3_145_728.0),
-        ("chunk_scaled_dot_kkt_fwd_kernel", gdn64, 100_663_296.0, 1_572_864, 3_145_728.0, 1_572_864.0),
-        ("merge_16x16_to_64x64_inverse_kernel", gdn64, 16_777_216.0, 786_432, 1_572_864.0, 786_432.0),
-        (cann_symbols.TriangularSolve, kda64, 12_582_912.0, 100_663_296, 12_582_912.0, 12_582_912.0),
-        ("recompute_w_u_fwd_kernel", gdn64, 201_326_592.0, 0, 3_932_160.0, 3_145_728.0),
-        ("recompute_w_u_fwd_kernel", kda64, 201_326_592.0, 9_437_184, 7_864_320.0, 6_291_456.0),
-        ("chunk_gated_delta_rule_fwd_kernel_h_blockdim64", gdn64, 402_653_184.0, 4_730_880, 11_010_048.0, 7_864_320.0),
-        ("chunk_fwd_kernel_o", gdn64, 402_653_184.0, 393_216, 11_010_048.0, 1_572_864.0),
+        ("gdn_prepare", gdn32, 234_881_024.0, 52_441_088, 7_340_032.0, 5_316_608.0, 2_965_504.0),
+        ("chunk_gated_delta_rule_fwd_kernel_h_blockdim64", gdn32, 805_306_368.0, 31_457_280, 19_922_944.0, 9_486_336.0, 22_020_096.0),
+        ("chunk_fwd_kernel_o", gdn32, 603_979_776.0, 10_616_832, 17_825_792.0, 49_152.0, 3_145_728.0),
+        ("chunk_scaled_dot_kkt_fwd_kernel", gdn64, 100_663_296.0, 1_572_864, 1_572_864.0, 36_864.0, 1_572_864.0),
+        ("merge_16x16_to_64x64_inverse_kernel", gdn64, 16_777_216.0, 786_432, 1_572_864.0, 0.0, 786_432.0),
+        (cann_symbols.TriangularSolve, kda64, 12_582_912.0, 100_663_296, 12_582_912.0, 0.0, 12_582_912.0),
+        ("recompute_w_u_fwd_kernel", gdn64, 201_326_592.0, 0, 3_932_160.0, 36_864.0, 3_145_728.0),
+        ("recompute_w_u_fwd_kernel", kda64, 201_326_592.0, 9_437_184, 7_864_320.0, 0.0, 6_291_456.0),
+        ("chunk_gated_delta_rule_fwd_kernel_h_blockdim64", gdn64, 402_653_184.0, 4_730_880, 4_718_592.0, 3_170_304.0, 7_864_320.0),
+        ("chunk_fwd_kernel_o", gdn64, 402_653_184.0, 393_216, 7_864_320.0, 24_576.0, 1_572_864.0),
     )
-    for impl, spec, exp_flops, exp_vec, exp_read, exp_write in cases:
+    for impl, spec, exp_flops, exp_vec, exp_aic_read, exp_aiv_read, exp_write in cases:
         op = _op("linear_attention", impl, impl, spec)
         clean = LINEAR_ATTENTION_DESCRIPTOR.kernel.build_program(op, hw)
         assert clean.total_work.total_aic_flops == exp_flops
         assert clean.total_work.total_aiv_ops == exp_vec
-        assert clean.total_work.hbm_read_bytes == exp_read
-        assert clean.total_work.mte2_aiv_bytes == exp_read
+        assert clean.total_work.mte2_aic_bytes == exp_aic_read
+        assert clean.total_work.mte2_aiv_bytes == exp_aiv_read
+        assert clean.total_work.hbm_read_bytes == exp_aic_read + exp_aiv_read
         assert clean.total_work.hbm_write_bytes == exp_write
 
     # Port-backed state transfer derives bytes from bound ports and ignores declared_work.
@@ -376,32 +376,46 @@ def test_linear_attention_standalone_gdn_and_port_backed_transfer_ignore_declare
 
 
 def test_matrix_epilogue_ignores_opspec_vector_and_mte2_scalars() -> None:
+    from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
+    from mindie_agent.sim.ir.op_execution_contracts import OpLoweringContract
+
     quant = OpQuantContract(
         activation_format=Slot.of(DTypeCode.INT8),
         packed_weight_bytes=Slot.of(64 * 128 + 64 * 4),
         matrix_epilogue=Slot.of(MatrixEpilogueContract(16 * 4, 64 * 4, 2.0)),
     )
-    op = OpSpec(
-        "gemm",
-        "gemm",
-        "decode",
-        0,
-        0,
-        ("r0",),
-        (16, 64, 128),
-        (16, 64, 128),
-        (16, 64, 128),
-        (16, 64, 128),
-        recipe="w8a8",
-        dtype="bf16",
-        vector_ops=0.0,
-        mte2_bytes=0.0,
+    tensor = TensorSpec("x", (16, 64, 128), DTypeCode.BF16, 16 * 64 * 2)
+    op = LogicalOpNode(
+        op_id="gemm",
+        semantic_kind="gemm",
+        layer_idx=0,
+        role="decode",
+        logical_inputs=(tensor,),
+        logical_outputs=(tensor,),
+        data_deps=(),
+        control_deps=(),
+        quant_role="gemm",
+        requests=("r0",),
         quant=quant,
         execution=OpExecutionContract(
+            lowering=OpLoweringContract(
+                implementation=Slot.of("w8a8"),
+                resource_work=Slot.of(ResourceWorkTerms(aiv_ops=0.0, mte2_aiv_bytes=0.0)),
+            ),
             matrix=Slot.of(MatrixExecutionDeclaration(matrix_shape=Slot.of((16, 64, 128)))),
         ),
     )
-    mutated = replace(op, vector_ops=999_999.0, mte2_bytes=888_888.0)
+    mutated = replace(
+        op,
+        execution=replace(
+            op.execution,
+            lowering=replace(
+                op.execution.lowering,
+                resource_work=Slot.of(ResourceWorkTerms(aiv_ops=999_999.0, mte2_aiv_bytes=888_888.0)),
+            ),
+        ),
+    )
     ep_clean = MatrixEpilogue.from_op(op)
     ep_mutated = MatrixEpilogue.from_op(mutated)
     assert ep_clean == ep_mutated
@@ -766,3 +780,122 @@ def test_leaf_hard_line_caps() -> None:
     indexer_lines = len((_REPO_ROOT / "mindie_agent/sim/prediction/operators/sparse_indexer/leaf.py").read_text(encoding="utf-8").splitlines())
     assert mla_lines <= 900
     assert indexer_lines <= 1800
+
+
+def test_b4_dense_leaf_and_paged_mla_pure_ssa_contracts() -> None:
+    """Dense matrix epilogue and paged MLA dispatch run natively on LogicalOpNode and PhysicalKernelOp."""
+    from mindie_agent.sim.ir.bindings import PortName
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
+    from mindie_agent.sim.ir.op_domain_contracts import (
+        LogicalMatrixGeometry,
+        NativeCallDeclaration,
+        TensorGeometry,
+    )
+    from mindie_agent.sim.ir.op_execution_contracts import OpLoweringContract
+    from mindie_agent.sim.prediction.operators.matrix.dense_leaf import weight_scale_shape
+    from mindie_agent.sim.prediction.operators.paged_mla.paged_mla_dispatch import (
+        FIA_ABI,
+        FLASH_ABI,
+        resolve_paged_mla_native_abi,
+        resolve_paged_mla_sync_contract,
+    )
+
+    # W8A8 node whose output is BF16 must still resolve INT8 compute dtype via quant/input and not skip typed scales.
+    native_call = NativeCallDeclaration(
+        inputs=(
+            TensorGeometry(PortName("pertoken_scale"), Slot.of(DTypeCode.FP32), Slot.of((16,))),
+            TensorGeometry(PortName("scale"), Slot.of(DTypeCode.FP32), Slot.of((64,))),
+        ),
+    )
+    w8a8_quant = OpQuantContract(
+        compute_format=Slot.of(DTypeCode.INT8),
+        activation_format=Slot.of(DTypeCode.INT8),
+        activation_scale_format=Slot.of(DTypeCode.FP32),
+        activation_scale_bytes=Slot.of(16.0 * 4.0),
+        activation_scale_shape=Slot.of((16,)),
+        weight_scale_format=Slot.of(DTypeCode.FP32),
+        weight_scale_bytes=Slot.of(4.0),
+        weight_scale_shape=Slot.of((64,)),
+        int8_weight_metadata=Slot.of("scale_only"),
+        packed_weight_bytes=Slot.of(64 * 128 + 64 * 4),
+        matrix_epilogue=Slot.of(MatrixEpilogueContract(16 * 4, 64 * 4, 2.0)),
+    )
+    w8a8_node = LogicalOpNode(
+        "w8a8_gemm", "matmul", 0, "decode",
+        (TensorSpec("x", (16, 128), DTypeCode.INT8, 16 * 128),),
+        (TensorSpec("y", (16, 64), DTypeCode.BF16, 16 * 64 * 2),),
+        (), (), "matmul",
+        logical_attrs=LogicalOpAttributes(matrix_geometry=Slot.of(LogicalMatrixGeometry(16, 64, 128))),
+        quant=w8a8_quant,
+        execution=OpExecutionContract(lowering=OpLoweringContract(native_call=Slot.of(native_call))),
+    )
+    assert weight_scale_shape(w8a8_node, 64) == (64,)
+    ep = MatrixEpilogue.from_op(w8a8_node)
+    assert ep.row_scale_bytes == 64.0 and ep.column_scale_bytes == 256.0
+    assert ep.operands(w8a8_node) == (16 * 128.0, 64 * 128.0)
+
+    # Also verify input-dtype fallback when compute_format/activation_format are empty and output is BF16.
+    input_fallback_node = replace(
+        w8a8_node,
+        quant=replace(w8a8_quant, compute_format=EMPTY_SLOT, activation_format=EMPTY_SLOT),
+    )
+    assert weight_scale_shape(input_fallback_node, 64) == (64,)
+
+    # Paged MLA native ABI & sync contract on pure LogicalOpNode and PhysicalKernelOp.
+    mla_logical = LogicalOpNode(
+        "mla_0", "paged_mla", 0, "decode", (), (), (), (), "attention",
+        quant=OpQuantContract(compute_format=Slot.of(DTypeCode.BF16)),
+        execution=OpExecutionContract(
+            lowering=OpLoweringContract(abi_id=Slot.of(FLASH_ABI)),
+        ),
+    )
+    assert resolve_paged_mla_native_abi(mla_logical, arch_id="A3") == FLASH_ABI
+    sync_logical = resolve_paged_mla_sync_contract(mla_logical, arch_id="A3")
+    assert sync_logical.score_slots == 1
+
+    mla_phys = _op(
+        "paged_mla", FIA_ABI, FIA_ABI,
+        AttentionKernelSpec(
+            variant="paged_mla", phase="decode", batch_size=1, query_tokens=1,
+            num_q_heads=16, num_kv_heads=1, head_dim=576, v_head_dim=512, sequences=((1, 128),),
+        ),
+    )
+    assert resolve_paged_mla_native_abi(mla_phys, arch_id="A3") == FIA_ABI
+    sync_phys = resolve_paged_mla_sync_contract(mla_phys, arch_id="A3")
+    assert sync_phys.score_slots == 2
+
+    from mindie_agent.sim.schema.common import UnmodeledCapabilityError
+
+    with pytest.raises(UnmodeledCapabilityError, match="paged_mla"):
+        resolve_paged_mla_native_abi(mla_logical, arch_id="A3", requested_abi=FIA_ABI)
+    with pytest.raises(UnmodeledCapabilityError, match="paged_mla"):
+        resolve_paged_mla_sync_contract(mla_logical, arch_id="A3", requested_abi="unsupported.mla.abi")
+
+
+def test_b4_l3_operators_ast_purity_lock() -> None:
+    """L3 operator files must not import L4 modules, query_ports, or retired legacy operator helpers."""
+    import ast
+
+    l4_forbidden = ("fusion_regions", "graph_rewrite", "frontend.iteration")
+    op_files = (
+        "mindie_agent/sim/prediction/operators/matrix/dense_leaf.py",
+        "mindie_agent/sim/prediction/operators/mc2/tp_mc2.py",
+        "mindie_agent/sim/prediction/operators/paged_mla/paged_mla_dispatch.py",
+    )
+    for rel in op_files:
+        text = (_REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "query_ports" not in text, f"{rel} must not reference query_ports"
+        l4_hits = [
+            node.module
+            for node in ast.walk(ast.parse(text))
+            if isinstance(node, ast.ImportFrom) and node.module and any(bad in node.module for bad in l4_forbidden)
+        ]
+        assert not l4_hits, f"{rel} illegally imports L4 {l4_hits}"
+    mla_imports = {
+        alias.name
+        for node in ast.walk(ast.parse((_REPO_ROOT / op_files[2]).read_text(encoding="utf-8")))
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+    }
+    assert "operator_choice" not in mla_imports
+    assert "schema.operators" not in (_REPO_ROOT / op_files[1]).read_text(encoding="utf-8")

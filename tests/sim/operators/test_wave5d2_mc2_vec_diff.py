@@ -88,7 +88,14 @@ def test_mc2_tp_reduction_emits_canonical_precision(hardware: ResolvedHardwareEn
     program = MC2_LEAF_DESCRIPTOR.kernel.build_program(op, hardware)
     stages = {stage.stage_id: stage for stage in program.stages}
     assert stages["matmul_0"].work.aic_flops == (("bf16", 384.0),)
-    assert stages["comm_0"].work.aiv_ops_by_dtype == (("bf16", 24.0),)
+    # AIV orchestrates an atomic GM reduction. Count 48 BF16 bytes on
+    # the reduce-scatter half, with no extra vector arithmetic.
+    assert not stages["comm_0"].work.aiv_ops_by_dtype
+    reduced = sum(d.amount for d in stages["comm_0"].deliveries if d.counter_id == "hccl_reduce_elements")
+    assert reduced == 3 * 16 // 2
+    atomic = hardware.primitive_band("P04_mte3_store", "atomic_rmw_bytes_per_s").value / 1e3
+    cap = next(c for c in stages["comm_0"].caps if c.pipe_name == "hbm_w")
+    assert stages["comm_0"].work.hbm_write_bytes / cap.max_rate == pytest.approx(reduced * 2 / atomic)
     assert stages["comm_0"].work.hbm_write_bytes == 96
     ports = [term.fabric.value.port for term in stages["comm_0"].work.extended if term.fabric.present]
     assert ports and {port.direction for port in ports} == {"tx", "rx"}

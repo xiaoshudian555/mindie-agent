@@ -104,7 +104,12 @@ from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.hardware import Hardware
 from mindie_agent.sim.schema.json_wire import WireEncoder, is_wire_null, project_json, wire_integer
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
-from mindie_agent.sim.schema.model_types import DraftSpec, LayerSequence
+from mindie_agent.sim.schema.model_types import (
+    CacheRegionFormatSpec,
+    DraftSpec,
+    LayerSequence,
+    ModelCachePolicy,
+)
 from mindie_agent.sim.schema.operators import TensorPrecisionABI
 from mindie_agent.sim.schema.parallel import ParallelSpec, local_kv_heads
 from mindie_agent.sim.schema.stack import (
@@ -131,7 +136,6 @@ from .profiles import (
     A2_A3_INT_ONLY_FAMILIES,
     C8_KV_TAGS,
     VLLM_ASCEND_STACK_ID,
-    _model_label,
     normalize_hw_family,
     resolve_model_type,
 )
@@ -1952,7 +1956,7 @@ def _apply_speculative_recurrent_overlay(
         capacity_padded=False,
     )
     rec_plane, conv_plane = abi.planes[0], abi.planes[1]
-    paired = plan.attention == "kda" and _model_label(model.metadata, "cache_allocator") == "paired_sfa"
+    paired = plan.attention == "kda" and model.cache_policy.cache_allocator == "paired_sfa"
     compact_conv = paired and recoverssm_active
     rec_bytes = rec_plane.exact_bytes() if paired else round(spec_plan.recurrent_bytes)
     conv_bytes = conv_plane.exact_bytes() if compact_conv else round(spec_plan.conv_bytes)
@@ -2019,7 +2023,7 @@ def resolve_vllm_ascend_index_kernel_block_size(
         kblock = explicit_kernel_block_size.value
         validate_index_cache_page_geometry(mgr, kblock, require_v1_bounds=require_v1_bounds)
         return kblock
-    is_paired_sfa = _model_label(model.metadata, "cache_allocator") == "paired_sfa"
+    is_paired_sfa = model.cache_policy.cache_allocator == "paired_sfa"
     if is_paired_sfa:
         kblock = VLLM_ASCEND_INDEX_KERNEL_BLOCK_SIZE
         validate_index_cache_page_geometry(mgr, kblock, require_v1_bounds=require_v1_bounds)
@@ -2040,24 +2044,15 @@ def resolve_vllm_ascend_index_kernel_block_size(
 
 
 def _has_region_declaration(
-    fields: Mapping[str, JsonValue], region: str, *, plan: LayerPlan, phase: str,
+    cache_policy: ModelCachePolicy, region: str, *, plan: LayerPlan, phase: str,
 ) -> bool:
     keys = (f"{region}:{phase}", region) if phase else (region,)
-    layer_regions = fields.get("layer_cache_representations")
-    local = layer_regions.get(str(plan.index)) if isinstance(layer_regions, dict) else JsonNull.NULL
-    global_regions = fields.get("cache_representations")
-    return any(
-        not is_wire_null(declarations.get(key, JsonNull.NULL))
-        for declarations in (local, global_regions) if isinstance(declarations, dict)
-        for key in keys
-    )
-
-
-def _cache_fields(model: ModelSpec) -> JsonObject:
-    return {
-        key: value for key, value in model.metadata
-        if key in {"layer_cache_representations", "cache_representations", "native_keypool_caller"}
-    }
+    for layer_entry in cache_policy.layer_cache_representations:
+        if layer_entry.layer_index == plan.index:
+            if any(spec.region_key in keys for spec in layer_entry.regions):
+                return True
+            break
+    return any(spec.region_key in keys for spec in cache_policy.cache_representations)
 
 
 def _apply_vllm_index_overlay(
@@ -2074,8 +2069,8 @@ def _apply_vllm_index_overlay(
     scale_dtype: str,
 ) -> CacheStateABI:
     """Apply explicit ``cache_representations``, E8M0 scale groups, and exact KPool ``index_tail``."""
-    cache_fields = _cache_fields(model)
-    if _has_region_declaration(cache_fields, "index_k", plan=plan, phase=phase):
+    cache_policy = model.cache_policy
+    if _has_region_declaration(cache_policy, "index_k", plan=plan, phase=phase):
         resolved_format = _resolve_index_cache_format(model, plan, phase=phase)
         if not resolved_format.present:
             raise ModelingError(f"index_cache_format_missing:{plan.index}")
@@ -2126,9 +2121,9 @@ def _apply_vllm_index_overlay(
                 bytes_per_unit=tail_bytes,
             )
         else:
-            caller = cache_fields.get("native_keypool_caller")
-            raw_cap = caller.get("tail_capacity", pool) if isinstance(caller, dict) else pool
-            tail_slots = max(1, wire_integer(raw_cap, "native_keypool_tail_capacity"))
+            caller = cache_policy.native_keypool_caller
+            raw_cap = caller.value.tail_capacity if (caller.present and caller.value.tail_capacity > 0) else pool
+            tail_slots = max(1, int(raw_cap))
             tail_bytes = tail_slots * 2 * idx_dim * SCALE_BYTES_FP32
             tail_plane = CachePlaneABI(
                 plane_id="index_tail",
@@ -2486,7 +2481,7 @@ def _finalize_kv_cache_abi(
     plan: LayerPlan,
     *,
     parallel: ParallelSpec,
-    cache_fields: Mapping[str, JsonValue],
+    cache_policy: ModelCachePolicy,
     stage: int,
     kv_block_size: int,
     phase: str,
@@ -2551,7 +2546,7 @@ def _finalize_kv_cache_abi(
             "window" if abi.component_role == "window_kv"
             else ("compressed_kv" if abi.component_role == "compressed_kv" else "mla_kv")
         )
-        has_region_decl = is_mla and _has_region_declaration(cache_fields, region, plan=plan, phase=phase)
+        has_region_decl = is_mla and _has_region_declaration(cache_policy, region, plan=plan, phase=phase)
         if has_region_decl:
             planes = _row_planes_from_format(
                 cache_format(model, region, plan=Slot.of(plan), phase=phase),
@@ -2786,7 +2781,7 @@ def _append_draft_cache_abis(
     delegated_rule: CacheQuantRule,
     parallel: ParallelSpec,
     effective_opts: Mapping[str, JsonValue],
-    cache_fields: Mapping[str, JsonValue],
+    cache_policy: ModelCachePolicy,
     last_stage: int,
     kv_block_size: int,
     index_kernel_block_size: Slot[int] = EMPTY_SLOT,
@@ -2948,30 +2943,27 @@ def _append_draft_cache_abis(
     )
     draft_kv_differs = d_kv_mode != kv_mode or draft_spec.independent_context
     if dspark_c8_nz_a5:
-        draft_cache_fields: Mapping[str, JsonValue] = {
-            **cache_fields, "cache_representations": {"mla_kv": {"dtype": "fp8_e4m3"}},
-        }
-        draft_model_for_abi = replace(model, metadata=tuple(
-            (key, value) for key, value in model.metadata if key != "cache_representations"
-        ) + (("cache_representations", draft_cache_fields["cache_representations"]),))
+        draft_cache_policy = replace(
+            cache_policy,
+            cache_representations=(CacheRegionFormatSpec(region_key="mla_kv", dtype="fp8_e4m3"),),
+        )
+        draft_model_for_abi = replace(model, cache_policy=draft_cache_policy)
     elif draft_kv_differs:
-        draft_cache_fields = {
-            key: value for key, value in cache_fields.items()
-            if key not in {"cache_representations", "layer_cache_representations"}
-        }
-        draft_model_for_abi = replace(model, metadata=tuple(
-            (key, value) for key, value in model.metadata
-            if key not in {"cache_representations", "layer_cache_representations"}
-        ))
+        draft_cache_policy = replace(
+            cache_policy,
+            cache_representations=(),
+            layer_cache_representations=(),
+        )
+        draft_model_for_abi = replace(model, cache_policy=draft_cache_policy)
     else:
-        draft_cache_fields = cache_fields
+        draft_cache_policy = cache_policy
         draft_model_for_abi = model
     d_plan_by_native = {(p.native_layer_id if p.native_layer_id >= 0 else p.index): p for p in d_plans}
     for d_abi in d_raw_kv:
         d_plan = d_plan_by_native[d_abi.native_layer]
         dm, ds, df = d_layer_meta.get(d_abi.native_layer, (d_kv_mode, d_eff_scale, d_has_faq))
         kv_abis.append(_finalize_kv_cache_abi(
-            d_abi, draft_model_for_abi, d_plan, parallel=parallel, cache_fields=draft_cache_fields, stage=last_stage,
+            d_abi, draft_model_for_abi, d_plan, parallel=parallel, cache_policy=draft_cache_policy, stage=last_stage,
             kv_block_size=kv_block_size, phase=phase, native_float=native_float,
             ckpt_digest=ckpt_digest, eff_kv_scale=d_eff_scale,
             l_mode=dm, l_scale=ds, l_faq=df,
@@ -3148,7 +3140,7 @@ def build_cache_state_abis(
     pp_part = stack_partition(effective_opts.get("pp_layer_partition", JsonNull.NULL))
     stage_map = layer_stage_map(model, parallel, pp_part.value_or(()))
     last_stage = max(0, int(parallel.pp) - 1)
-    cache_fields = _cache_fields(model)
+    cache_policy = model.cache_policy
 
     def _stage_for(plan: LayerPlan) -> int:
         return stage_map[plan.index] if 0 <= int(plan.index) < len(stage_map) else last_stage
@@ -3159,14 +3151,14 @@ def build_cache_state_abis(
         l_mode, l_scale, l_faq = layer_kv_meta.get(abi.native_layer, (kv_mode, eff_kv_scale, has_faquant))
         plan = plan_by_native[abi.native_layer]
         finalized = _finalize_kv_cache_abi(
-            abi, model, plan, parallel=parallel, cache_fields=cache_fields, stage=_stage_for(plan),
+            abi, model, plan, parallel=parallel, cache_policy=cache_policy, stage=_stage_for(plan),
             kv_block_size=kv_block_size, phase=phase, native_float=native_float,
             ckpt_digest=ckpt_digest, eff_kv_scale=eff_kv_scale,
             l_mode=l_mode, l_scale=l_scale, l_faq=l_faq,
             unaligned_mxfp=(abi.native_layer in unaligned_mxfp_layers),
             cache_tag=cache_rule.kv_tag_for_layer(Slot.of(abi.native_layer)) if cache_rule.scope == "target" else "",
         )
-        if abi.component_role == "mla_latent" and _model_label(model.metadata, "cache_allocator") == "paired_sfa":
+        if abi.component_role == "mla_latent" and cache_policy.cache_allocator == "paired_sfa":
             finalized = replace(finalized, kernel_block_size=VLLM_ASCEND_SFA_KERNEL_BLOCK_SIZE)
         kv_abis.append(finalized)
     idx_abis: list[CacheStateABI] = []
@@ -3211,7 +3203,7 @@ def build_cache_state_abis(
 
     draft_kind = _append_draft_cache_abis(
         model, checkpoint, hw=hw, delegated_rule=delegated_rule, parallel=parallel,
-        effective_opts=effective_opts, cache_fields=cache_fields, last_stage=last_stage,
+        effective_opts=effective_opts, cache_policy=cache_policy, last_stage=last_stage,
         kv_block_size=kv_block_size, index_kernel_block_size=Slot.of(idx_kernel_block),
         role=role, phase=phase, native_float=native_float,
         ckpt_digest=ckpt_digest, kv_mode=kv_mode, eff_kv_scale=eff_kv_scale,

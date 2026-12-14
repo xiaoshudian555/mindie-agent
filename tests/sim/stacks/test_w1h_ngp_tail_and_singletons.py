@@ -16,14 +16,13 @@ from dataclasses import replace
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.catalog import load_model
-from mindie_agent.sim.catalog.config import replace_declarations
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.memory_ledger import StatePlaneResidency
-from mindie_agent.sim.ir.total_values import JsonNull, JsonValue
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.public.sdk import compose_case, evaluate_step
+from mindie_agent.sim.schema.case import Case, KvTransferConfigOption
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.step import StepRequest
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -38,16 +37,23 @@ _QWEN4_CONTEXT_32K = 32768
 _GLM53_CONTEXT = 512
 
 
-def _inject_spine_requested(case: object, extra: dict[str, JsonValue]) -> object:
-    runtime = case.runtime  # type: ignore[attr-defined]
-    raw_spine = declared_field(runtime.metadata, "single_spine").value_or(JsonNull.NULL)
-    assert isinstance(raw_spine, dict)
-    inputs = dict(raw_spine["contract_inputs"])
-    req_opts = {**inputs["requested_options"], **extra}
-    patched_spine = {**raw_spine, "contract_inputs": {**inputs, "requested_options": req_opts}}
+def _inject_spine_requested(
+    case: Case,
+    *,
+    mamba_cache_mode: str,
+    kv_connector: str,
+    kv_role: str,
+) -> Case:
+    assert case.runtime.spine_contract.present
+    receipt = case.runtime.spine_contract.value
+    req_opts = replace(
+        receipt.requested_options,
+        mamba_cache_mode=mamba_cache_mode,
+        kv_transfer_config=Slot.of(KvTransferConfigOption(kv_connector=kv_connector, kv_role=kv_role)),
+    )
     return replace(
         case,
-        runtime=replace(runtime, metadata=replace_declarations(runtime.metadata, {"single_spine": patched_spine})),
+        runtime=replace(case.runtime, spine_contract=Slot.of(replace(receipt, requested_options=req_opts))),
     )
 
 
@@ -68,29 +74,20 @@ def test_gdn_recoverssm_kv_transfer_connector_forwarded_end_to_end() -> None:
     }
     bad_case = _inject_spine_requested(
         compose_case("qwen3.6-35b-a3b", _A3_9362, options=base_opts),
-        {
-            "mamba_cache_mode": "align",
-            "kv_transfer_config": {
-                "kv_connector": "AscendStoreConnector",
-                "kv_role": "kv_both",
-                "kv_connector_extra_config": {"backend": "memcache"},
-            },
-        },
+        mamba_cache_mode="align",
+        kv_connector="AscendStoreConnector",
+        kv_role="kv_both",
     )
     with pytest.raises(ModelingError, match="gdn_recoverssm_unsupported_kv_connector:AscendStoreConnector"):
-        evaluate_step(bad_case, _DECODE_4K)  # type: ignore[arg-type]
+        evaluate_step(bad_case, _DECODE_4K)
 
     ok_case = _inject_spine_requested(
         compose_case("qwen3.6-35b-a3b", _A3_9362, options=base_opts),
-        {
-            "mamba_cache_mode": "align",
-            "kv_transfer_config": {
-                "kv_connector": "MooncakeConnectorV2",
-                "kv_role": "kv_both",
-            },
-        },
+        mamba_cache_mode="align",
+        kv_connector="MooncakeConnectorV2",
+        kv_role="kv_both",
     )
-    ev = evaluate_step(ok_case, _DECODE_4K)  # type: ignore[arg-type]
+    ev = evaluate_step(ok_case, _DECODE_4K)
     ev.physical_plan.validate_executable_abis()
 
 

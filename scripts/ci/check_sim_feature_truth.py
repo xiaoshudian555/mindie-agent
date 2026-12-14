@@ -347,7 +347,7 @@ def annotation_names(node: ast.AST) -> set[str]:
 def feature_readers(trees: Mapping[str, ast.Module]) -> set[str]:
     return {
         name for path, tree in trees.items()
-        if not path.startswith(("schema/", "ir/", "compose/")) and path != "rewrite/_stack.py"
+        if not path.startswith(("schema/", "ir/", "compose/"))
         for node in ast.walk(tree)
         for name in (
             node.attr if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load) else "",

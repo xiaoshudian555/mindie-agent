@@ -266,7 +266,6 @@ class LogicalOpAttributes:
     program_kind: Slot[op_enums.ProgramKind] = EMPTY_SLOT
     reduction_kind: Slot[op_enums.ReductionKind] = EMPTY_SLOT
     shape_basis: Slot[op_enums.ShapeBasis] = EMPTY_SLOT
-    source_recipe: Slot[str] = EMPTY_SLOT  # TEMP_B1_TO_B4_COMPAT
     norm_caller_weight_offset: Slot[float] = EMPTY_SLOT
     norm_weight_offset: Slot[float] = EMPTY_SLOT
     comm_dtype: Slot[DTypeCode] = EMPTY_SLOT
@@ -346,7 +345,7 @@ class LogicalOpAttributes:
             "norm_gamma_runtime_format": encode(self.norm_gamma_runtime_format),
             "parameter": encode(self.parameter), "producer_basis": encode(self.producer_basis),
             "program_kind": encode(self.program_kind), "reduction_kind": encode(self.reduction_kind),
-            "shape_basis": encode(self.shape_basis), "source_recipe": encode(self.source_recipe),
+            "shape_basis": encode(self.shape_basis),
             "norm_caller_weight_offset": encode(self.norm_caller_weight_offset),
             "norm_weight_offset": encode(self.norm_weight_offset), "comm_dtype": encode(self.comm_dtype),
             "norm_weight_dtype": encode(self.norm_weight_dtype),
@@ -379,7 +378,7 @@ class LogicalOpAttributes:
             wire(self.channel_quantization_sha256), wire(self.comm_quant_mode), wire(self.draft_quant_mode), wire(self.dispatch_quant_mode),
             wire(self.fa_quant_mode), wire(self.group), wire(self.input_layout), wire(self.layout_source), wire(self.linear_role),
             wire(self.materialization_reason), wire(self.native_kind), wire(self.norm_gamma_runtime_format), wire(self.parameter),
-            wire(self.producer_basis), wire(self.program_kind), wire(self.reduction_kind), wire(self.shape_basis), wire(self.source_recipe),
+            wire(self.producer_basis), wire(self.program_kind), wire(self.reduction_kind), wire(self.shape_basis),
             wire(self.norm_caller_weight_offset), wire(self.norm_weight_offset), wire(self.comm_dtype), wire(self.norm_weight_dtype),
             wire(self.prefill_kv_handoff_dtype), wire(self.weight_dtype), wire(self.speculative_role), wire(self.kv_pointwise_kind),
             wire(self.source), wire(self.declared_contract), wire(self.matrix_geometry), wire(self.source_views), wire(self.input_names),

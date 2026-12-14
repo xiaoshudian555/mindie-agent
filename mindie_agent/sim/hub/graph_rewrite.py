@@ -18,7 +18,7 @@ from math import prod
 from types import MappingProxyType
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
-from mindie_agent.contracts.stage_e_admission import STAGE_E_OFFICIAL_TRACK_PINS
+from mindie_agent.contracts.stage_e_admission import StackReleasePin
 from mindie_agent.sim.backends.abi_registry import ProbedAbiRegistry
 from mindie_agent.sim.ir import (
     affine_legalize,
@@ -28,26 +28,42 @@ from mindie_agent.sim.ir import (
     op_enums,
     op_execution_contracts,
     physical_plan,
-    subgraph_conservation,
 )
-from mindie_agent.sim.ir.bindings import DTypeCode, ResolvedAbiCapability, parse_dtype_code
-from mindie_agent.sim.ir.domain_types import AxisName, NodeId, PortName, SymbolName
+from mindie_agent.sim.ir.bindings import (
+    DTypeCode,
+    ResolvedAbiCapability,
+    domain_id_text,
+    parse_dtype_code,
+)
+from mindie_agent.sim.ir.domain_types import (
+    AxisName,
+    NodeId,
+    OpFamilyId,
+    PortName,
+    SymbolName,
+    parse_stack_revision,
+)
 from mindie_agent.sim.ir.feature_plan import ResolvedFeaturePlan
 from mindie_agent.sim.ir.graph_rewriter import SubgraphRewriteSession
 from mindie_agent.sim.ir.hub_contracts import CannAbiSnapshot
 from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
-from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
+from mindie_agent.sim.ir.logical_graph import (
+    ZERO_KERNEL_VIEW_FAMILIES,
+    LogicalOpNode,
+    TensorSpec,
+    is_zero_kernel_view_node,
+)
 from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
 from mindie_agent.sim.ir.op_semantics import VectorSemantics, VectorTermBinding
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction import fusion_regions as fr
-from mindie_agent.sim.prediction.execution.submission import ZERO_KERNEL_VIEW_FAMILIES
-from mindie_agent.sim.prediction.frontend.moe_native_calls import bind_mc2_call as bind_mc2_call
 from mindie_agent.sim.prediction.graph import GraphPolicy
-from mindie_agent.sim.prediction.program.recipes import expand_call
+from mindie_agent.sim.prediction.program.recipes import expand_call_logical
 from mindie_agent.sim.prediction.rewrite_mhc_rules import (
     HC_SCALE_PARAMETERS,
-    hc_down_logical_shape_logical,
+)
+from mindie_agent.sim.prediction.rewrite_mhc_rules import (
+    hc_down_logical_shape_logical as hc_down_logical_shape_logical,
 )
 from mindie_agent.sim.prediction.rewrite_mhc_rules import (
     rewrite_hyper_connections_logical as rewrite_hyper_connections_logical,
@@ -57,9 +73,7 @@ from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.model import ModelSpec
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.operators import rewritten_control_edges as rewritten_control_edges
-from mindie_agent.sim.schema.step import RankOps
 from mindie_agent.sim.schema.tensors import TensorLayout
 from mindie_agent.sim.schema.workload import RequestView
 
@@ -67,7 +81,6 @@ _Values = tuple[LoweringValue, ...]
 _Edges = tuple[tuple[str, ...], tuple[str, ...]]
 _PortKey = tuple[str, str]
 _ReadersByVersion = dict[tuple[str, int], dict[str, None]]
-_BindInputs = Callable[[OpSpec, tuple[str, ...], Mapping[str, _Values], Mapping[str, OpSpec]], _Values]
 _BindLogicalInputs = Callable[[LogicalOpNode, tuple[str, ...], Mapping[str, _Values], Mapping[str, LogicalOpNode]], _Values]
 
 rewritten_control_metadata = rewritten_control_edges
@@ -87,12 +100,17 @@ _AFFINE_SOURCE_REFS = MappingProxyType({
 _SLICE_CALL_REF = SourceRef(_CONTIGUOUS_REF.repository, _CONTIGUOUS_REF.revision, "conversion/slice/op_api/aclnn_slice.cpp#L182-L190", "").relative_path
 _HC_POST_SYMBOL, _HC_PRE_SYMBOL = "_C_ascend.hc_post", "_C_ascend.hc_pre"
 HC_NATIVE_ROLES = frozenset({"pre_fused", "post_fused", "text_gated_residual", "final_collapse_mix", "combine_norm", "combine", "post_mix"})
-_RANK_2D, _BITS_UNIT = 2, 8
-_NIGHTLY_ALLREDUCE_TENSOR_MOVE_MIN_BYTES, _NIGHTLY_SK_PLACEHOLDERS_PER_BOUNDARY = 393_216, 2
+_RANK_2D = 2
+# ops-math@7d6b3fab conversion/tensor_move/op_api/tensor_move.cpp:27,105-132.
+# DAV_2201 and RegBase dispatch CopyNpuToNpu through this inclusive byte limit.
+_D2D_COPY_LIMIT_BYTES = 400_000
+_NIGHTLY_SK_PLACEHOLDERS_PER_BOUNDARY = 2
 _NIGHTLY_SK_DAV_BY_ARCH: Mapping[str, str] = MappingProxyType({"A3": "2201", "A5": "3510"})
 _NIGHTLY_TENSOR_MOVE_DTYPES = frozenset({DTypeCode.BF16, DTypeCode.FP16, DTypeCode.FP32})
 _NIGHTLY_MOE_NORM_FAMILIES = frozenset({"rmsnorm", "add_rmsnorm", "rmsnorm_quant", "add_rmsnorm_quant"})
-_P253_STACK_REVISIONS = frozenset(pin.value for pin, cann in STAGE_E_OFFICIAL_TRACK_PINS.items() if cann == "9.3.0.P253")
+# This fast path in spine is keyed by framework revision, even for stacks
+# distributed with the same P253 runtime.
+_P253_STACK_REVISIONS = frozenset({StackReleasePin.ASCEND_NIGHTLY.value})
 _NIGHTLY_SK_MARKER_SHAPE, _NIGHTLY_SK_MARKER_BYTES = (1,), 2
 
 
@@ -138,6 +156,53 @@ def _hc_projection_slice(value: LoweringValue, start: int, width: int) -> Loweri
     layout = TensorLayout.contiguous(tuple(value["logical_shape"])).narrow(-1, start, width)
     payload = prod(layout.shape) * dtype_bytes(value["dtype"])
     return {**value, "logical_shape": layout.shape, "layout": layout.to_dict(), "shape": list(layout.shape), "bytes": payload, "read_bytes": payload}
+
+
+ATTN_RES_INPUTS = ("prefix_sum", "addend", "block_residual", "proj_weight", "norm_weight", "output_norm_weight")
+
+
+def node_source_ids(node: LogicalOpNode) -> tuple[str, ...]:
+    """Resolve the SSA sources carried by a contracted producer."""
+    fusion = node.execution.fusion
+    boundary = fusion.fusion_boundary if fusion.fusion_boundary.present else fusion.transform_boundary
+    if boundary.present and boundary.value.replaced_occurrences:
+        return boundary.value.replaced_occurrences
+    return fusion.fusion_semantic_ids or (node.op_id,)
+
+
+def is_attn_res(node: LogicalOpNode) -> bool:
+    hc = node.execution.kernels.value_or(KernelExecutionDeclarations()).hyper_connection
+    return (hc.present and hc.value.attn_res.present) or domain_id_text(node.execution.lowering.native_kind) == "AttnResFwd"
+
+
+def attn_res_physical_inputs_logical(
+    node: LogicalOpNode, inputs: _Values, by_id: Mapping[str, LogicalOpNode], values: Mapping[str, _Values],
+) -> _Values:
+    """Preserve the prefix return when consecutive calls also publish hidden states."""
+    declared = {p.port.value: p for p in node.ports.tensor_inputs}
+    result: list[LoweringValue] = []
+    for role in ATTN_RES_INPUTS:
+        port = declared.get(role)
+        if port is None or not port.shape.present:
+            continue
+        source, output = domain_id_text(port.producer), domain_id_text(port.producer_port)
+        if source and source != "analysis_input":
+            if source not in by_id:
+                parent = next((
+                    value for value in inputs
+                    if (ancestor := by_id.get(value["producer"])) is not None and source in node_source_ids(ancestor)
+                ), None)
+                if parent is None:
+                    raise ModelingError(f"attn_res_operand_producer_missing:{node.op_id}:{role}:{source}")
+                source, output = parent["producer"], str(parent["output"])
+            if not output:
+                output = ("prefix_out" if role == "prefix_sum" and is_attn_res(by_id[source])
+                          else str(values[source][0]["output"]))
+            if not any(str(value["output"]) == output for value in values[source]):
+                raise ModelingError(f"attn_res_operand_port_missing:{node.op_id}:{role}:{source}:{output}")
+        dtype = port.dtype.value_or(fr.node_primary_dtype(node))
+        result.append(bound_operand(role, dtype.value, port.shape.value, producer=source, output=output))
+    return tuple(result)
 
 
 def hc_physical_inputs_logical(node: LogicalOpNode, inputs: _Values, by_id: Mapping[str, LogicalOpNode], *, rank: int) -> _Values:
@@ -197,62 +262,32 @@ def materialize_affine_op_logical(node: LogicalOpNode, glue: affine_legalize.Mat
     )
 
 
-def _is_zero_kernel_view_node(node: LogicalOpNode) -> bool:
-    family, strided = node.semantic_kind, node.logical_attrs.view.value_or(False)
-    if strided or family in {"slice_view", "tensor_view"}:
-        if node.ports.materialized.value_or(False):
-            return False
-        declared = node.ports.source_layout if node.ports.source_layout.present else (node.ports.output_layout if node.ports.alias_of.present else EMPTY_SLOT)
-        if declared.present:
-            src, q, fb = declared.value, node.quant, fr.node_primary_dtype(node).value
-            shape = src.shape.value_or(fr.node_primary_shape(node))
-            src_dt = q.input_dtype.value.value if q.input_dtype.present else q.input_format.text_or(fb)
-            dst_dt = q.output_dtype.value.value if q.output_dtype.present else q.output_format.text_or(fb)
-            if src_dt.casefold() != dst_dt.casefold():
-                return False
-            eb = int(_BITS_UNIT * dtype_bytes(dst_dt))
-            if src.strides or not shape:
-                return src.offset * eb % max(_BITS_UNIT, eb) == 0 and affine_legalize.is_dense_bits(shape, tuple(s * eb for s in src.strides), eb)
-            return not strided and src.offset * eb % max(_BITS_UNIT, eb) == 0
-        if strided:
-            return False
-    if family in ZERO_KERNEL_VIEW_FAMILIES or node.ports.alias_of.present or node.execution.lowering.launch_count.value_or(-1) == 0:
-        return True
-    if family != "tensor_view" or node.ports.materialized.value_or(False):
-        return False
-    if node.execution.lowering.resource_work.present:
-        w = node.execution.lowering.resource_work.value
-        if (any((w.aiv_ops, w.mte1_bytes, w.mte2_aic_bytes, w.mte2_aiv_bytes, w.mte3_bytes, w.fixpipe_bytes,
-                 w.hbm_read_bytes, w.hbm_write_bytes, w.l2_bytes, w.hccl_bytes, w.aicpu_ms))
-                or any(a for _, a in (*w.aic_flops, *w.aiv_ops_by_dtype))
-                or any(t.amount for t in w.extended) or any(t.byte_count for t in w.fabric_work)):
-            return False
-    return not any((node.execution.memory.mte1_bytes.value_or(0.0), node.quant.fixpipe_bytes.value_or(0.0), fr.node_has_collective(node)))
-
-
 def _structural_node(node: LogicalOpNode, aliases: frozenset[str], affine_glue: Mapping[str, affine_legalize.MaterializeGlueOpWitness]) -> bool:
     return (
         node.semantic_kind == "barrier" or node.op_id in aliases
-        or (node.op_id not in affine_glue and _is_zero_kernel_view_node(node))
+        or (node.op_id not in affine_glue and is_zero_kernel_view_node(node))
         or (node.semantic_kind == "engram_broadcast" and node.sharding.group_axis == Slot.of(AxisName("local")))
     )
+
+
+_STRUCTURAL_OP_FAMILIES = ZERO_KERNEL_VIEW_FAMILIES | frozenset({"barrier", "slice_view", "tensor_view", "engram_broadcast"})
+
+
+def _contract_edges(op_ids: Sequence[str], structural: set[str], edges: Mapping[str, _Edges]) -> dict[str, _Edges]:
+    contracted: dict[str, tuple[str, ...]] = {}
+    def expand(plane: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(dict.fromkeys((p for dep in plane for p in fr.lookup_or(contracted, dep, (dep,))), False))
+    for op_id in op_ids:
+        if op_id in structural:
+            contracted[op_id] = expand((*edges[op_id][0], *edges[op_id][1]))
+    return {op_id: (expand(edges[op_id][0]), expand(edges[op_id][1])) for op_id in op_ids if op_id not in structural}
 
 
 def executable_edges_logical(
     nodes: Sequence[LogicalOpNode], edges: Mapping[str, _Edges], aliases: frozenset[str],
     affine_glue: Mapping[str, affine_legalize.MaterializeGlueOpWitness],
 ) -> dict[str, _Edges]:
-    """Contract structural boundaries before executable ABI admission on SSA ``LogicalOpNode``s."""
-    structural = {n.op_id for n in nodes if _structural_node(n, aliases, affine_glue)}
-    contracted: dict[str, tuple[str, ...]] = {}
-
-    def expand(plane: tuple[str, ...]) -> tuple[str, ...]:
-        return tuple(dict.fromkeys(p for dep in plane for p in fr.lookup_or(contracted, dep, (dep,))))
-
-    for node in nodes:
-        if node.op_id in structural:
-            contracted[node.op_id] = expand((*edges[node.op_id][0], *edges[node.op_id][1]))
-    return {n.op_id: (expand(edges[n.op_id][0]), expand(edges[n.op_id][1])) for n in nodes if n.op_id not in structural}
+    return _contract_edges([n.op_id for n in nodes], {n.op_id for n in nodes if _structural_node(n, aliases, affine_glue)}, edges)
 
 
 def validate_affine_contraction_logical(
@@ -299,15 +334,6 @@ class _AffineCopyKey:
 @dataclass(frozen=True, slots=True)
 class AffineLogicalRankRewrite:
     nodes: tuple[LogicalOpNode, ...]
-    inputs: Mapping[str, _Values]
-    transfers: Mapping[str, affine_legalize.AffineTransfer]
-    verdicts: Mapping[tuple[str, str], affine_legalize.LegalizationVerdict]
-    absorbed: Mapping[str, tuple[affine_legalize.AbsorbedByFusedKernelWitness, ...]]
-
-
-@dataclass(frozen=True, slots=True)
-class AffineRankRewrite:
-    ops: tuple[OpSpec, ...]
     inputs: Mapping[str, _Values]
     transfers: Mapping[str, affine_legalize.AffineTransfer]
     verdicts: Mapping[tuple[str, str], affine_legalize.LegalizationVerdict]
@@ -468,6 +494,16 @@ def prepare_affine_ports_logical(
             indices: defaultdict[str, list[int]] = defaultdict(list)
             for idx, v in enumerate(bound):
                 indices[_operand_name(v)].append(idx)
+            # Resolve only unnamed operands by their declared SSA origin.
+            # A realized view with operand_port creates its own slot below.
+            missing = {d.port_name for d in node.ports.affine_realizations if not d.operand_port} - indices.keys()
+            for port in node.ports.tensor_inputs:
+                if port.port.value in missing and port.producer.present and port.producer_port.present:
+                    indices[port.port.value].extend(
+                        i for i, v in enumerate(bound)
+                        if (v["producer"], v["output"]) == (port.producer.value.value, port.producer_port.value.value)
+                    )
+            for idx, v in enumerate(bound):
                 if (new := published.get((v["producer"], str(v["output"])))) is not None:
                     bound[idx] = {**new, "consumer_field": _operand_name(v)}
             formal, replaced_in = {d.port_name for d in node.ports.affine_realizations}, set[int]()
@@ -595,27 +631,6 @@ def affine_parent_id(kernel: physical_plan.PhysicalKernelOp) -> str:
     return (kernel.spec.affine_transfer.value.consumer_op_id or kernel.occurrence_key[-1]) if (kernel.spec.kind == "vector_norm" and kernel.spec.affine_transfer.present) else kernel.occurrence_key[-1]
 
 
-def seal_affine_inputs(kernel: physical_plan.PhysicalKernelOp, rewrite: AffineRankRewrite) -> physical_plan.PhysicalKernelOp:
-    op_id = kernel.occurrence_key[-1]
-    if (tr := rewrite.transfers.get(op_id)) is not None:
-        return replace(
-            kernel,
-            inputs=(replace(kernel.inputs[0], affine_view=Slot.of(tr.source), affine_version=Slot.of(tr.source_version)),),
-            outputs=(replace(kernel.outputs[0], affine_view=Slot.of(tr.destination), affine_version=Slot.of(tr.destination_version)),),
-            output_address_runs=(physical_plan.OutputAddressRunBinding(PortName("output"), physical_plan.affine_output_runs(tr.destination)),),
-        )
-    if op_id not in rewrite.inputs:
-        return kernel
-    layouts = list(kernel.inputs)
-    for idx, port in enumerate(kernel.input_ports):
-        v = rewrite.verdicts.get((op_id, port.port_name))
-        if isinstance(v, affine_legalize.AliasZeroCopyWitness):
-            layouts[idx] = replace(layouts[idx], affine_view=Slot.of(v.layout), affine_version=Slot.of(v.auth.version))
-        elif (copied := rewrite.transfers.get(port.producer_op_id)) is not None:
-            layouts[idx] = replace(layouts[idx], affine_view=Slot.of(copied.destination), affine_version=Slot.of(copied.destination_version))
-    return replace(kernel, inputs=tuple(layouts))
-
-
 def _nightly_copy_semantics(term_name: str, shape: tuple[int, ...], dt: DTypeCode, nbytes: int) -> VectorSemantics:
     return VectorSemantics(
         inputs=((PortName("x"), TensorPortContract("x", "ND", dt, shape, shape, nbytes, nbytes)),),
@@ -666,18 +681,94 @@ def _nightly_allreduce_tensor_move_node(ar: LogicalOpNode, shape: tuple[int, ...
     )
 
 
+def _clone_payload_bytes(shape: tuple[int, ...], dt: DTypeCode, capture: Slot[op_contracts.PhysicalCaptureDeclaration]) -> int:
+    """Return effective contiguous clone bytes, honoring captured bucket rows when padded."""
+    if shape and capture.present and capture.value.graph_captured.value_or(False) and capture.value.graph_physical_query_rows.present:
+        shape = (max(shape[0], capture.value.graph_physical_query_rows.value), *shape[1:])
+    return round(prod(shape) * dtype_bytes(dt.value))
+
+
+def _nightly_rotary_inputs(node: LogicalOpNode, by_id: Mapping[str, LogicalOpNode]) -> LogicalOpNode:
+    """Honor the out-of-place Triton Q/K contract from a28bbccfd, rotary_embedding.py:279-283."""
+    if (
+        node.execution.lowering.native_kind != Slot.of(SymbolName("_triton_rope"))
+        or fr.node_primary_dtype(node) not in _NIGHTLY_TENSOR_MOVE_DTYPES
+        or node.ports.affine_realizations or node.ports.tensor_inputs
+    ):
+        return node
+    bindings = tuple((b.producer.value, b.port.value) for b in node.ports.input_bindings.value_or(()))
+    if not bindings:
+        bindings = tuple((producer, port) for _, producer, port in sorted(node.input_producers))
+    if not bindings:
+        bindings = tuple((producer, "") for producer in node.data_deps)
+    if len(bindings) != _RANK_2D:
+        return node
+    copies: list[affine_legalize.AffinePortRealization] = []
+    operands: list[op_domain_contracts.TensorGeometry] = []
+    for role, (producer, output) in zip(("query", "key"), bindings, strict=True):
+        src = by_id.get(producer)
+        if src is None or (not output and len(src.logical_outputs) != 1):
+            return node
+        operand = fr.node_output_spec(src, output)
+        if operand is None or operand.dtype != fr.node_primary_dtype(node) or len(operand.shape) != 3:
+            return node
+        port = PortName(operand.name.removeprefix(producer + "."))
+        operands.append(op_domain_contracts.TensorGeometry(
+            PortName(role), Slot.of(operand.dtype), Slot.of(operand.shape), producer=Slot.of(NodeId(producer)), producer_port=Slot.of(port),
+        ))
+        # Payloads > 400_000 B launch AICore TensorMove; <= 400_000 B take CANN
+        # CopyNpuToNpu D2D DMA (0 AICore kernels, modeled inline by triton/profiles).
+        if _clone_payload_bytes(operand.shape, operand.dtype, node.capture) > _D2D_COPY_LIMIT_BYTES:
+            copies.append(affine_legalize.AffinePortRealization(role, intent="dense_copy", required_dtype=operand.dtype))
+    return replace(node, ports=replace(node.ports, tensor_inputs=tuple(operands), affine_realizations=tuple(copies)))
+
+
+def rotary_physical_inputs_logical(node: LogicalOpNode, inputs: _Values, *, extent: int) -> _Values:
+    """Bind a rotary pair after a28bbccfd's contiguous clones and views."""
+    if len(inputs) != _RANK_2D or tuple(v.port.value for v in node.ports.tensor_inputs) != ("query", "key"):
+        return inputs
+    # rotary_embedding.py:279-289 calls view(T, -1, D) after clone.
+    # GemmaRmsNorm exposes (T * H, D), regular RMSNorm (T, H, D).
+    pair: list[LoweringValue] = []
+    for value, view in zip(inputs, node.ports.tensor_inputs, strict=True):
+        shape, capacity = view.shape.value, prod(value["storage_shape"])
+        if len(shape) != 3 or prod(shape) != capacity:
+            raise ModelingError(f"rotary_view_geometry:{node.op_id}:{view.port.value}:{shape}:{capacity}")
+        pair.append(bound_operand(
+            view.port.value, value["dtype"], shape, producer=value["producer"], output=str(value["output"]),
+        ))
+    # ops/triton/rope.py:595-614 indexes one row per token. Backing cache
+    # capacity is independent of the size of the current launch.
+    rows, _, width = pair[0]["logical_shape"]
+    attn = node.execution.attention
+    rotary = attn.rope_parameters.value.rotary_dim if attn.rope_parameters.present else attn.rotary_dim.value_or(width)
+    return (
+        *pair,
+        bound_operand("cos_sin_cache", pair[0]["dtype"], (rows, rotary), storage_shape=(extent if extent > 0 else rows, rotary)),
+        bound_operand("positions", "int64", (rows,)),
+    )
+
+
 def apply_release_track_isolation_logical(
     nodes: Sequence[LogicalOpNode], *, soc_arch: str, feature_plan: ResolvedFeaturePlan, stack_revision: str,
 ) -> tuple[LogicalOpNode, ...]:
-    """Emit verified CANN 9.3.0.P253 runtime kernels on pure SSA ``LogicalOpNode``s."""
+    """Apply vLLM-Ascend source-specific launches independently of shared CANN releases."""
     work = tuple(nodes)
-    if stack_revision not in _P253_STACK_REVISIONS or soc_arch not in _NIGHTLY_SK_DAV_BY_ARCH:
+    if not stack_revision or parse_stack_revision(stack_revision) != StackReleasePin.ASCEND_NIGHTLY or soc_arch not in _NIGHTLY_SK_DAV_BY_ARCH:
         return work
+    existing = {node.op_id: node for node in work}
+    work = tuple(_nightly_rotary_inputs(node, existing) for node in work)
+    # a28bbccfd, npu_communicator.py:204-210. Both the ordinary path and
+    # an ineligible quantized request clone the payload. Only a reduction
+    # already expanded by the quantized communicator skips that clone.
     ar_targets = [
         (n, sh) for n in work
-        if (sh := fr.node_primary_shape(n)) and n.semantic_kind in {"allreduce", "tp_allreduce"}
+        if n.semantic_kind in {"allreduce", "tp_allreduce"} and (sh := fr.node_primary_shape(n))
+        and (n.semantic_kind == "tp_allreduce" or n.sharding.group_axis == Slot.of(AxisName("tp")))
+        and n.sharding.comm_group_size != Slot.of(1) and not n.sharding.quantized_allreduce.value_or(False)
+        and f"{n.op_id}.nightly_tensor_move" not in existing
         and (dt := fr.node_primary_dtype(n)) in _NIGHTLY_TENSOR_MOVE_DTYPES and len(n.data_deps) == 1
-        and prod(sh) * dtype_bytes(dt.value) >= _NIGHTLY_ALLREDUCE_TENSOR_MOVE_MIN_BYTES
+        and _clone_payload_bytes(sh, dt, n.capture) > _D2D_COPY_LIMIT_BYTES
     ]
     if ar_targets:
         session = SubgraphRewriteSession(work)
@@ -709,7 +800,7 @@ def apply_release_track_isolation_logical(
             if c.execution.pointwise.hc_role == Slot.of("gate_mix") or c.semantic_kind in _NIGHTLY_MOE_NORM_FAMILIES:
                 norm_idx = idx
                 break
-        if 0 <= norm_idx < exit_idx - 1:
+        if 0 <= norm_idx < exit_idx - 1 and f"{node.op_id}.nightly_exit_sk_0" not in existing:
             entry_ins[norm_idx + 1] = (begin_s, *(ph_s,) * _NIGHTLY_SK_PLACEHOLDERS_PER_BOUNDARY)
             exit_ins[exit_idx] = (*(ph_s,) * _NIGHTLY_SK_PLACEHOLDERS_PER_BOUNDARY, end_s)
     if not entry_ins and not exit_ins:
@@ -735,141 +826,63 @@ def apply_release_track_isolation_logical(
     return tuple(out)
 
 
+def _inherit_source_call_capture_logical(
+    child: LogicalOpNode, source: LogicalOpNode,
+) -> LogicalOpNode:
+    src_cap = fr.node_capture(source)
+    cur = fr.node_capture(child)
+    low = source.execution.lowering
+    src_impl = (
+        low.implementation.value if low.implementation.present
+        else low.kernel.value.value if low.kernel.present else ""
+    )
+    merged = replace(
+        cur,
+        producer_scope=cur.producer_scope or src_cap.producer_scope,
+        draft_step=cur.draft_step if cur.draft_step.present else src_cap.draft_step,
+        spec_module_idx=cur.spec_module_idx if cur.spec_module_idx.present else src_cap.spec_module_idx,
+        graph_captured=cur.graph_captured if cur.graph_captured.present else src_cap.graph_captured,
+        capture_split_source=(
+            cur.capture_split_source if cur.capture_split_source.present
+            else Slot.of(op_contracts.CaptureSplitSource(OpFamilyId(source.semantic_kind), src_impl))
+        ),
+    )
+    return replace(child, capture=Slot.of(merged))
+
+
+def bind_capture_regions_logical(
+    nodes: tuple[LogicalOpNode, ...], views: tuple[RequestView, ...], runtime: Software,
+) -> tuple[LogicalOpNode, ...]:
+    """Apply the graph boundary on SSA ``LogicalOpNode``s after source calls expand."""
+    policy = GraphPolicy()
+    bucket, scope = policy.select(views, runtime)
+    if scope == "none":
+        return tuple(nodes)
+    phase, phases = views[0].phase, {v.phase for v in views}
+    pool_key = f"{phase if len(phases) == 1 else 'mixed'}:{bucket}"
+    return policy.apply(
+        nodes, scope, runtime, pool_key=pool_key,
+        invocation_id=",".join(v.request_id for v in views),
+        phase=phase if len(phases) == 1 else None,
+    )
+
+
 def expand_source_calls_logical(nodes: Sequence[LogicalOpNode]) -> tuple[LogicalOpNode, ...]:
     """Expand source-owned call boundaries on an SSA ``LogicalOpNode`` sequence."""
     from mindie_agent.sim.prediction.frontend.context_parallel_attention import (
-        expand_dcp_merge_call,
+        expand_dcp_merge_call_logical,
     )
 
     out: list[LogicalOpNode] = []
     for node in nodes:
-        if node.source_boundary == "call" and ((node.execution.kernels.present and node.execution.kernels.value.dcp_lse_merge.present) or node.semantic_kind == "attention_merge"):
-            src = fr.bridge_logical_to_op(node)
-            out.extend(fr.bridge_op_to_logical(k.with_source_call_capture(src)) for k in expand_call(src, expand_dcp_merge_call))
+        if node.source_boundary == "call" and (
+            (node.execution.kernels.present and node.execution.kernels.value.dcp_lse_merge.present)
+            or node.semantic_kind == "attention_merge"
+        ):
+            expanded = expand_call_logical(node, expand_dcp_merge_call_logical)
+            out.extend(_inherit_source_call_capture_logical(child, node) for child in expanded)
         elif node.source_boundary == "call":
             raise ModelingError(f"source_kernel_expansion_required:{node.op_id}:{node.semantic_kind}")
         else:
             out.append(node)
     return tuple(out)
-
-
-# ---------------------------------------------------------------------------
-# TEMP_B2_TO_B4_BRIDGE: Thin OpSpec public wrappers (deleted in Wave B3/B4)
-# ---------------------------------------------------------------------------
-
-def bind_capture_regions(ops: tuple[OpSpec, ...], views: tuple[RequestView, ...], runtime: Software) -> tuple[OpSpec, ...]:
-    """Apply the graph boundary after source calls have expanded into kernels."""
-    policy = GraphPolicy()
-    bucket, scope = policy.select(views, runtime)
-    if scope == "none":
-        return tuple(ops)
-    phase, phases = views[0].phase, {v.phase for v in views}
-    return policy.apply(ops, scope, runtime, pool_key=f"{phase if len(phases) == 1 else 'mixed'}:{bucket}",
-                        invocation_id=",".join(v.request_id for v in views), phase=phase if len(phases) == 1 else None)
-
-
-def expand_source_calls(operators: tuple[OpSpec, ...], kernels: Mapping[str, JsonValue]) -> tuple[OpSpec, ...]:
-    """# TEMP_B2_TO_B4_BRIDGE: thin OpSpec adapter over ``expand_source_calls_logical``."""
-    del kernels
-    if not any(op.source_boundary == "call" for op in operators):
-        return operators
-    orig = fr.bridge_ops_to_logical(operators)
-    return tuple(fr.bridge_logical_to_ops(expand_source_calls_logical(orig), operators, orig))
-
-
-def _hc_down_logical_shape(down: OpSpec) -> tuple[int, ...]:
-    return hc_down_logical_shape_logical(fr.bridge_op_to_logical(down))
-
-
-def rewrite_hyper_connections(ops: tuple[OpSpec, ...], iterations: Mapping[int, int], *, text_gated: bool, combine_norm: bool) -> tuple[OpSpec, ...]:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec stream to ``rewrite_hyper_connections_logical``."""
-    orig = fr.bridge_ops_to_logical(ops)
-    rw = rewrite_hyper_connections_logical(orig, iterations, text_gated=text_gated, combine_norm=combine_norm)
-    return ops if rw == orig else tuple(fr.bridge_logical_to_ops(rw, ops, orig))
-
-
-def hc_physical_inputs(op: OpSpec, inputs: _Values, by_id: Mapping[str, OpSpec], *, rank: int) -> _Values:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec to ``hc_physical_inputs_logical``."""
-    needed = {v["producer"] for v in inputs if v["producer"] in by_id}
-    return hc_physical_inputs_logical(fr.bridge_op_to_logical(op), inputs, {p: fr.bridge_op_to_logical(by_id[p]) for p in needed}, rank=rank)
-
-
-def materialize_affine_op(op: OpSpec, glue: affine_legalize.MaterializeGlueOpWitness, outputs: _Values) -> OpSpec:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec to ``materialize_affine_op_logical``."""
-    node = fr.bridge_op_to_logical(op)
-    upd = materialize_affine_op_logical(node, glue, outputs)
-    if upd is node:
-        return op
-    sz = prod(outputs[0]["logical_shape"])
-    rd, wr = sz * dtype_bytes(glue.src_dtype), sz * dtype_bytes(glue.dst_dtype)
-    return replace(op, family=upd.semantic_kind, dtype=glue.dst_dtype, quant=upd.quant, vector_ops=sz if upd.semantic_kind == "cast" else 0, mte2_bytes=rd, mte3_bytes=wr, hbm_bytes=rd + wr)
-
-
-def executable_edges(ops: tuple[OpSpec, ...], edges: Mapping[str, _Edges], aliases: frozenset[str], affine_glue: Mapping[str, affine_legalize.MaterializeGlueOpWitness]) -> dict[str, _Edges]:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec stream to ``executable_edges_logical``."""
-    return executable_edges_logical(fr.bridge_ops_to_logical(ops), edges, aliases, affine_glue)
-
-
-def validate_affine_contraction(op: OpSpec, abi: ResolvedAbiCapability, witnesses: tuple[affine_legalize.AbsorbedByFusedKernelWitness, ...], inputs: _Values) -> None:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec to ``validate_affine_contraction_logical``."""
-    if witnesses:
-        validate_affine_contraction_logical(fr.bridge_op_to_logical(op), abi, witnesses, inputs)
-
-
-def has_affine_ports(entry: RankOps) -> bool:
-    return any(op.ports.affine_realizations for op in entry.ops)
-
-
-def _affine_glue_to_op(node: LogicalOpNode, tr: affine_legalize.AffineTransfer | None) -> OpSpec:
-    sh, dt = fr.node_primary_shape(node), fr.node_primary_dtype(node).value
-    rd = float(tr.source.payload_bytes if tr is not None else sum(s.logical_bytes for s in node.logical_inputs))
-    wr = float(tr.destination.payload_bytes if tr is not None else sum(s.logical_bytes for s in node.logical_outputs))
-    return OpSpec(node.op_id, node.semantic_kind, node.role, node.stage, node.layer_idx, node.requests,
-                  sh, sh, sh, sh, hbm_bytes=rd + wr, mte2_bytes=rd, mte3_bytes=wr, vector_ops=prod(sh) if node.semantic_kind == "cast" else 0,
-                  deps=node.data_deps, dtype=dt, layout="ND", stream=node.stream, capture=node.capture, precision_abi=EMPTY_SLOT, ports=node.ports)
-
-
-def prepare_affine_ports(
-    entry: RankOps, by_id: dict[str, OpSpec], values: dict[str, _Values], edges: dict[str, _Edges],
-    bind_inputs: _BindInputs, structural_aliases: frozenset[str], legacy_glue: Mapping[str, affine_legalize.MaterializeGlueOpWitness],
-) -> AffineRankRewrite:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt RankOps to ``prepare_affine_ports_logical``."""
-    if not has_affine_ports(entry):
-        return AffineRankRewrite(entry.ops, {}, {}, {}, {})
-    orig = fr.bridge_ops_to_logical(entry.ops)
-    node_by_id = {n.op_id: n for n in orig}
-
-    def _bind_node(node: LogicalOpNode, deps: tuple[str, ...], vals: Mapping[str, _Values], n_by_id: Mapping[str, LogicalOpNode]) -> _Values:
-        for oid, cand in n_by_id.items():
-            if oid not in by_id:
-                by_id[oid] = _affine_glue_to_op(cand, None)
-        return bind_inputs(by_id[node.op_id], deps, vals, by_id)
-
-    lrw = prepare_affine_ports_logical(orig, entry.replica, node_by_id, values, edges, _bind_node, structural_aliases, legacy_glue)
-    orig_by_id = {op.op_id: op for op in entry.ops}
-    out_ops = [orig_by_id[n.op_id] if n.op_id in orig_by_id else by_id.setdefault(n.op_id, _affine_glue_to_op(n, lrw.transfers.get(n.op_id))) for n in lrw.nodes]
-    return AffineRankRewrite(tuple(out_ops), lrw.inputs, lrw.transfers, lrw.verdicts, lrw.absorbed)
-
-
-def affine_transfer_demands(entry: RankOps, rewrite: AffineRankRewrite, owner_die: Callable[[int, int], int]) -> Iterable[subgraph_conservation.SubgraphDemandEntry]:
-    for op in rewrite.ops:
-        if (tr := rewrite.transfers.get(op.op_id)) is None:
-            continue
-        tgt, owner = tr.destination, (entry.replica, op.stage, owner_die(entry.replica, op.stage))
-        casts = prod(tgt.shape) if tr.kind == "Cast" else 0
-        yield subgraph_conservation.SubgraphDemandEntry(
-            *owner, op.op_id, f"{op.op_id}:affine:output", required_aiv_ops=casts, required_payload_bytes=tgt.payload_bytes,
-            address_runs=physical_plan.affine_output_runs(tgt),
-            semantic_work=(subgraph_conservation.SemanticWorkItem(f"{op.op_id}:cast", "vector_alu", tr.source.dtype, casts, ("aiv_simd", "aiv_simt"), replica=owner[0], pp_stage=owner[1], die=owner[2]),) if casts else (),
-            precision_transitions=(subgraph_conservation.PrecisionTransition(tr.source.dtype, tgt.dtype),) if casts else (),
-            payload_dtype=tgt.dtype, payload_shape=Slot.of(tgt.shape), bound_output_port="output",
-        )
-
-
-def apply_release_track_isolation(ops: tuple[OpSpec, ...], *, soc_arch: str, feature_plan: ResolvedFeaturePlan, stack_revision: str) -> tuple[OpSpec, ...]:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec stream to ``apply_release_track_isolation_logical``."""
-    if stack_revision not in _P253_STACK_REVISIONS or soc_arch not in _NIGHTLY_SK_DAV_BY_ARCH:
-        return ops
-    orig = fr.bridge_ops_to_logical(ops)
-    rw = apply_release_track_isolation_logical(orig, soc_arch=soc_arch, feature_plan=feature_plan, stack_revision=stack_revision)
-    return ops if rw == orig else tuple(fr.bridge_logical_to_ops(rw, ops, orig))

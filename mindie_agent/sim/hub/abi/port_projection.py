@@ -72,8 +72,6 @@ def _norm_query(call: AbiCallContext, symbol: str, query: AbiQueryKey) -> AbiQue
         shape = (prod(shape, start=1) // width, width)
         output = replace(output, shape=shape)
     operands, gamma_roles = query.operands, {"gamma", "weight"}
-    if native_rms and call.legacy_tag == "compress_norm":
-        operands = (operands[0], *(p for p in operands[1:] if p.role in gamma_roles))
     count = len(input_roles)
     if unit_offset and sum(p.role not in gamma_roles for p in operands) == 1:
         act = replace(act, role="x1")
@@ -237,12 +235,12 @@ def _masked_fill_query(_call: AbiCallContext, _abi: AbiDescriptor, query: AbiQue
     return project_ports(query, ("self", "mask"), ("self",))
 
 
-def _pre_mul(call: AbiCallContext, query: AbiQueryKey, ins: tuple[str, ...], outs: tuple[str, ...]) -> tuple[AbiQueryKey, tuple[str, ...], tuple[str, ...]]:
+def _pre_mul(_call: AbiCallContext, query: AbiQueryKey, ins: tuple[str, ...], outs: tuple[str, ...]) -> tuple[AbiQueryKey, tuple[str, ...], tuple[str, ...]]:
     if len(query.operands) == len(query.outputs) == 1:
         val, out = query.operands[0], query.outputs[0]
         match2d = len(out.shape) == _RANK_2D and val.dtype == out.dtype and val.layout == out.layout == "ND" and prod(val.shape) == prod(out.shape)
-        sc_shape = (out.shape[-1],) if match2d and call.legacy_tag == "router_dim_scale" else (1,)
-        query = replace(query, operands=(replace(val, shape=out.shape) if match2d else val, OperandPortSig.create("x2", val.dtype, "ND", False, sc_shape, "dense", (), "none", ())))
+        x1 = replace(val, shape=out.shape) if match2d else val
+        query = replace(query, operands=(x1, OperandPortSig.create("x2", val.dtype, "ND", False, (1,), "dense", (), "none", ())))
     return query, ins, outs
 
 
@@ -256,13 +254,7 @@ def _pre_matmul(call: AbiCallContext, query: AbiQueryKey, ins: tuple[str, ...], 
     return query, ins, outs
 
 
-def _pre_topk(call: AbiCallContext, query: AbiQueryKey, ins: tuple[str, ...], outs: tuple[str, ...]) -> tuple[AbiQueryKey, tuple[str, ...], tuple[str, ...]]:
-    if call.legacy_tag == "router_group_score_top2" and len(query.operands) == len(query.outputs) == 1:
-        sc, out = query.operands[0], query.outputs[0]
-        if len(sc.shape) == len(out.shape) == _RANK_2D and out.shape[1] and sc.shape[1] % out.shape[1] == 0:
-            rows, experts, groups = sc.shape[0], sc.shape[1], out.shape[1]
-            vals = replace(out, shape=(rows * groups, _RANK_2D))
-            query = replace(query, operands=(replace(sc, shape=(rows * groups, experts // groups)),), outputs=(vals, replace(vals, dtype="int64")))
+def _pre_topk(_call: AbiCallContext, query: AbiQueryKey, ins: tuple[str, ...], outs: tuple[str, ...]) -> tuple[AbiQueryKey, tuple[str, ...], tuple[str, ...]]:
     if len(query.operands) == len(query.outputs) == 1:
         out, in_dt = query.outputs[0], query.operands[0].dtype
         if out.dtype in {"int64", in_dt} or (out.dtype == "int32" and in_dt != out.dtype):
@@ -271,10 +263,18 @@ def _pre_topk(call: AbiCallContext, query: AbiQueryKey, ins: tuple[str, ...], ou
 
 
 def _pre_moe_routing(_call: AbiCallContext, query: AbiQueryKey, ins: tuple[str, ...], outs: tuple[str, ...]) -> tuple[AbiQueryKey, tuple[str, ...], tuple[str, ...]] | None:
-    if any(p.role == "activation_scales" for p in query.outputs):
-        aliases, target = {"expanded_x": "output", "expanded_row_idx": "inverse_indices"}, ("output", "activation_scales", "inverse_indices")
-        ports = {(a if (a := aliases.get(p.role)) is not None else p.role): p for p in query.outputs}
-        return (replace(query, outputs=tuple(ports[r] for r in target)), ins, target) if len(query.outputs) == len(target) and ports.keys() == set(target) else None
+    # Keep both dynamic and prequantized routes in the declared CANN order.
+    # A scale and expert counts are separate planes when both are requested.
+    aliases = {"output": "expanded_x", "inverse_indices": "expanded_row_idx", "activation_scales": "expanded_scale"}
+    ports = {p.role: p for p in query.outputs}
+    for name, slot in aliases.items():
+        if name in ports:
+            ports[slot] = ports.pop(name)
+    if ports.keys() == {"expanded_x", "expanded_scale", "expanded_row_idx"}:
+        ordered = (ports["expanded_x"], ports["expanded_scale"], ports["expanded_row_idx"])
+        return replace(query, outputs=ordered), ins, ("output", "activation_scales", "inverse_indices")
+    if len(ports) == len(query.outputs) and ports.keys() == set(outs):
+        return replace(query, outputs=tuple(ports[r] for r in outs)), ins, outs
     return query, ins, outs
 
 

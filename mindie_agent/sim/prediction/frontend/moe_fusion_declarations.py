@@ -33,7 +33,6 @@ from mindie_agent.sim.prediction.lowering import is_raw_eager
 from mindie_agent.sim.prediction.structure_groups import _DeclaredSubgraph, source_reference
 from mindie_agent.sim.schema.abi import AbiQueryKey, OperandPortSig, SocArch
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_codec import declared_field
 
 from .moe_router_builders import (
     _ABI_ARCH_SEARCH_ORDER,
@@ -49,7 +48,6 @@ if TYPE_CHECKING:
     from mindie_agent.sim.ir.total_values import JsonValue
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.model import ModelSpec
-    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.stack import StackPairs
 
     from .moe_router_builders import _AbiVerifier
@@ -201,9 +199,9 @@ def _probe_grouped_moe_fusion_status_logical(
 ) -> tuple[str, str]:
     if abi_registry is None:
         return "fused_new_kernel_required", "grouped_moe_abi_registry_missing"
-    entries = runtime.metadata if runtime is not None else ()
-    arch = str(declared_field(entries, "arch_family").value_or("") or "").strip().upper()
-    sku = str(declared_field(entries, "hardware_sku").value_or("") or "").strip().lower()
+    ctx = runtime.stack_context if runtime is not None else None
+    arch = str((ctx.target_arch or ctx.va_profile_hardware_arch) if ctx is not None else "").strip().upper()
+    sku = str(ctx.hardware_sku if ctx is not None else "").strip().lower()
     registered = registered_soc_archs()
     if arch and arch not in registered:
         return "fused_new_kernel_required", f"probed_abi_unsupported_arch:{arch}"
@@ -329,46 +327,3 @@ def declare_gate_up_fusion_group_logical(
         anchor=activation.op_id, source_fields=src_ref, fusion_status=f_status, fusion_reason=f_reason,
     )
     return updated, True, canonicalize_balanced
-
-
-# ---------------------------------------------------------------------------
-# TEMP_B2_TO_B4_BRIDGE: Thin OpSpec public wrappers (deleted in Wave B3/B4)
-# ---------------------------------------------------------------------------
-
-def _probe_grouped_moe_fusion_status(
-    *, runtime: Software | None, activation: OpSpec, gate: OpSpec, gate_quant: OpQuantContract,
-    down_quant: OpQuantContract, latent: int, expert_width: int, local_experts: int,
-    situ_mx_domain: bool, abi_registry: _AbiVerifier | None = None,
-) -> tuple[str, str]:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec to ``_probe_grouped_moe_fusion_status_logical``."""
-    return _probe_grouped_moe_fusion_status_logical(
-        runtime=runtime, activation=fr.bridge_op_to_logical(activation), gate=fr.bridge_op_to_logical(gate),
-        gate_quant=gate_quant, down_quant=down_quant, latent=latent, expert_width=expert_width,
-        local_experts=local_experts, situ_mx_domain=situ_mx_domain, abi_registry=abi_registry,
-    )
-
-
-def declare_gate_up_fusion_group(
-    *, ops: list[OpSpec], runtime: Software | None, prefix: str, activation: OpSpec,
-    gate_ops: Sequence[OpSpec], gate: OpSpec, down: OpSpec, local_experts: int, latent: int,
-    expert_width: int, routing_metadata: StackPairs, model: ModelSpec, abi_registry: _AbiVerifier | None = None,
-) -> bool:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec list to ``declare_gate_up_fusion_group_logical``."""
-    orig_nodes = fr.bridge_ops_to_logical(ops)
-    by_id = {n.op_id: n for n in orig_nodes}
-    updated, declared, canonicalize = declare_gate_up_fusion_group_logical(
-        nodes=orig_nodes, runtime=runtime, prefix=prefix,
-        activation=by_id.get(activation.op_id) or fr.bridge_op_to_logical(activation),
-        gate_nodes=tuple(by_id.get(g.op_id) or fr.bridge_op_to_logical(g) for g in gate_ops),
-        gate=by_id.get(gate.op_id) or fr.bridge_op_to_logical(gate),
-        down=by_id.get(down.op_id) or fr.bridge_op_to_logical(down),
-        local_experts=local_experts, latent=latent, expert_width=expert_width,
-        routing_metadata=routing_metadata, model=model, abi_registry=abi_registry,
-    )
-    for idx, (op, node) in enumerate(zip(ops, updated, strict=True)):
-        if node.execution != op.execution:
-            ops[idx] = op.with_execution(node.execution)
-    if canonicalize:
-        gate_index = next(index for index in reversed(range(len(ops))) if ops[index].op_id == gate.op_id)
-        ops[gate_index] = replace(ops[gate_index], recipe="grouped_gate_up")
-    return declared

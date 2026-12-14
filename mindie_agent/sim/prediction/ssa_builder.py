@@ -12,9 +12,8 @@
 
 [Role] Construct strongly-typed LogicalOpNode SSA graphs directly from typed
   TensorValue handles across the domain-typed planning-compiler primitives,
-  attaching AffinePortRealization on view-to-dense boundaries, emitting native
-  LogicalOpNode graphs via ``emit_logical_nodes``, and exposing a thin
-  ``# TEMP_B3_TO_B3B_BRIDGE`` OpSpec bridge for Step 3a incremental migration.
+  attaching AffinePortRealization on view-to-dense boundaries and emitting native
+  LogicalOpNode graphs via ``emit_logical_nodes``.
 [Invariants] Every primitive derives output geometry exclusively via pure
   ``infer_outputs``. Zero-copy views (narrow/permute/reshape) emit zero
   kernels and hand off non-dense consumer edges to ``legalize_affine_edge``.
@@ -45,12 +44,10 @@ from mindie_agent.sim.ir.domain_types import AxisName, OpFamilyId, SymbolName
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole, TensorSpec
 from mindie_agent.sim.ir.op_semantics import OpAlgebraicSemantics, VectorTermBinding
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.ssa.bridge import (
-    _apply_record_bridge_hints,
+from mindie_agent.sim.prediction.ssa.assemble import (
     _build_logical_node,
     _ssa_role,
     _tensor_geometry,
-    logical_nodes_to_ops_bridge,
 )
 from mindie_agent.sim.prediction.ssa.infer import (
     _build_vector_semantics,
@@ -105,7 +102,6 @@ from mindie_agent.sim.prediction.ssa.params import (
     _EmittedRecord,
     _logical_bytes,
 )
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
 
 
@@ -266,7 +262,7 @@ class LogicalGraphBuilder:
     def split_matrix(
         self, x: TensorValue, *, weight_shape: tuple[int, int] | tuple[int, int, int],
         axis: Literal["row", "col"], cut: int,
-        group_rows_parts: tuple[tuple[int, ...], tuple[int, ...]] = (),
+        group_rows_parts: tuple[tuple[int, ...], tuple[int, ...]] = ((), ()),
         transpose_b: bool = True, tile_alignment: int = _DEFAULT_MATRIX_SPLIT_ALIGNMENT,
         output_dtype: Slot[DTypeCode] = EMPTY_SLOT, weight_dtype: Slot[DTypeCode] = EMPTY_SLOT,
         compute_dtype: Slot[DTypeCode] = EMPTY_SLOT, accum_dtype: DTypeCode = DTypeCode.FP32,
@@ -298,7 +294,7 @@ class LogicalGraphBuilder:
                 raise ModelingError(f"ssa_split_matrix_row_cut_oob:cut={cut}:rows={x.layout.shape[0] if x.layout.shape else 0}")
             x0, x1 = self.narrow(x, axis=0, start=0, length=cut), self.narrow(x, axis=0, start=cut, length=x.layout.shape[0] - cut)
             if len(weight_shape) == 3:
-                g0, g1 = group_rows_parts if len(group_rows_parts) == 2 else ((), ())
+                g0, g1 = group_rows_parts
                 return _gmm(x0, weight_shape, g0, base_name), _gmm(x1, weight_shape, g1, second_name)
             return _mm(x0, weight_shape, base_name), _mm(x1, weight_shape, second_name)
         if len(weight_shape) == 3:
@@ -309,7 +305,7 @@ class LogicalGraphBuilder:
             rem = n_dim - cut
             ws0: tuple[int, int, int] = (e_dim, cut, k_dim) if transpose_b else (e_dim, k_dim, cut)
             ws1: tuple[int, int, int] = (e_dim, rem, k_dim) if transpose_b else (e_dim, k_dim, rem)
-            g0, g1 = group_rows_parts if len(group_rows_parts) == 2 else ((), ())
+            g0, g1 = group_rows_parts
             return _gmm(x, ws0, g0, base_name), _gmm(x, ws1, g1, second_name)
         w0, w1 = weight_shape
         n_dim, k_dim = (w0, w1) if transpose_b else (w1, w0)
@@ -771,14 +767,10 @@ class LogicalGraphBuilder:
         self, *, stage: int | None = None, requests: tuple[str, ...] | None = None,
         phase: SsaBridgePhase | None = None, layer_idx: int | None = None, stream: str = "",
     ) -> tuple[LogicalOpNode, ...]:
-        """Emit complete, strongly-typed SSA ``LogicalOpNode`` records with zero ``OpSpec`` construction."""
-        eff_stage, eff_reqs = self._stage if stage is None else stage, self._requests if requests is None else requests
-        eff_role = _ssa_role(self._role if phase is None else phase)
-        return tuple(_build_logical_node(r, stage=eff_stage, requests=eff_reqs, role=eff_role, layer_idx=layer_idx, stream=stream) for r in self._records)
-
-    def emit_op_spec_bridge(self, *, stage: int | None = None, requests: tuple[str, ...] | None = None, phase: SsaBridgePhase | None = None) -> tuple[OpSpec, ...]:
-        """# TEMP_B3_TO_B3B_BRIDGE: thin compatibility shell over ``emit_logical_nodes``."""
-        return emit_op_spec_bridge(self, stage=self._stage if stage is None else stage, requests=self._requests if requests is None else requests, phase=self._role if phase is None else phase)
+        """Emit complete, strongly-typed SSA ``LogicalOpNode`` records."""
+        return emit_logical_nodes(
+            self, stage=stage, requests=requests, phase=phase, layer_idx=layer_idx, stream=stream,
+        )
 
 
 def emit_logical_nodes(
@@ -786,16 +778,15 @@ def emit_logical_nodes(
     phase: SsaBridgePhase | None = None, layer_idx: int | None = None, stream: str = "",
 ) -> tuple[LogicalOpNode, ...]:
     """Emit complete, strongly-typed SSA ``LogicalOpNode`` records from ``builder``."""
-    return builder.emit_logical_nodes(stage=stage, requests=requests, phase=phase, layer_idx=layer_idx, stream=stream)
-
-
-def emit_op_spec_bridge(builder: LogicalGraphBuilder, *, stage: int = 0, requests: tuple[str, ...] = (), phase: SsaBridgePhase | None = None) -> tuple[OpSpec, ...]:
-    """# TEMP_B3_TO_B3B_BRIDGE: project ``emit_logical_nodes`` via ``logical_nodes_to_ops_bridge``."""
-    effective_phase: SsaBridgePhase = builder._role if phase is None else phase
-    nodes = emit_logical_nodes(builder, stage=stage, requests=requests, phase=effective_phase)
-    recipes = {r.node.op_id: r.recipe for r in builder._records if r.recipe}
-    ops = logical_nodes_to_ops_bridge(nodes, phase=effective_phase, recipes=recipes)
-    return tuple(_apply_record_bridge_hints(op, r) for op, r in zip(ops, builder._records, strict=True))
+    eff_stage = builder._stage if stage is None else stage
+    eff_reqs = builder._requests if requests is None else requests
+    eff_role = _ssa_role(builder._role if phase is None else phase)
+    return tuple(
+        _build_logical_node(
+            r, stage=eff_stage, requests=eff_reqs, role=eff_role, layer_idx=layer_idx, stream=stream,
+        )
+        for r in builder._records
+    )
 
 
 __all__ = (
@@ -808,6 +799,5 @@ __all__ = (
     "SsaMoeRoutingKind", "SsaMoeTransportKind", "SsaNormKind", "SsaPrimitiveParams",
     "SsaRecurrentKind", "SsaShardingFactor", "VectorSsaParams",
     "bit_affine_index_map", "build_affine_realization", "emit_logical_nodes",
-    "emit_op_spec_bridge", "infer_outputs", "logical_nodes_to_ops_bridge",
-    "scale_tensor_shape",
+    "infer_outputs", "scale_tensor_shape",
 )

@@ -1018,7 +1018,7 @@ def _infer_recover_ssm_policy_kind(
     spec_method: str,
 ) -> str:
     declared = (
-        _model_label(model.metadata, "recover_ssm_policy_kind")
+        model.cache_policy.recover_ssm_policy_kind
         or _model_label(model.catalog_facts, "recover_ssm_policy_kind")
     ).lower()
     if declared in {"kda_opt_in", "kda_dspark_mrv2", "gdn_v2", "none"}:

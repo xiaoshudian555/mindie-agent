@@ -41,7 +41,7 @@ def _compile(model: str, sku: str, *, options: dict[str, object], tokens: int = 
     compiled.physical_plan.validate_executable_abis()
     receipt = compiled.physical_plan.verify_work_conservation().value
     assert receipt.is_clean, receipt.violations
-    ops = {op.op_id: op for entry in compiled.executable for op in entry.ops}
+    ops = {op.op_id: op for _, rank_ops in compiled.logical_nodes for op in rank_ops}
     kernels = {kernel.occurrence_key[-1]: kernel for _, rank in compiled.physical_plan.kernels_by_rank for kernel in rank}
     return spine, compiled, ops, kernels
 
@@ -54,9 +54,9 @@ def test_shared_expert_gate_inserts_sigmoid_before_mul_on_shared_stream(sku: str
     gate = ops["s0.l0.shared_gate"]
     sigmoid = ops["s0.l0.shared_gate_sigmoid"]
     applied = ops["s0.l0.shared_gate_apply"]
-    assert sigmoid.deps == (gate.op_id,)
-    assert sigmoid.local_shape == (1, 1)
-    assert applied.deps == ("s0.l0.shared.down", sigmoid.op_id)
+    assert sigmoid.data_deps == (gate.op_id,)
+    assert sigmoid.logical_outputs[0].shape == (1, 1)
+    assert applied.data_deps == ("s0.l0.shared.down", sigmoid.op_id)
     assert gate.stream == sigmoid.stream == applied.stream
     assert kernels[sigmoid.op_id].abi_binding.aclnn_symbol == symbols.Sigmoid
     assert kernels[sigmoid.op_id].abi_binding.device_kernel_expansion == ("Sigmoid",)
@@ -85,7 +85,7 @@ def test_qsa_output_gate_emits_sigmoid_mul_and_step_headwise_emits_mul() -> None
     _, _, step_ops, step_kernels = _compile(
         "step-3.7-flash", _A3, options={"layers": 4, "quant": "bf16", "tp": 4, "dp": 1, "ep": 4},
     )
-    assert step_ops["s0.l0.g_sigmoid"].family == "sigmoid"
+    assert step_ops["s0.l0.g_sigmoid"].semantic_kind == "sigmoid"
     assert step_kernels["s0.l0.g_sigmoid"].abi_binding.device_kernel_expansion == ("Sigmoid",)
     assert step_kernels["s0.l0.output_gate"].abi_binding.aclnn_symbol == symbols.Mul
     assert step_kernels["s0.l0.output_gate"].abi_binding.device_kernel_expansion == ("Mul",)

@@ -135,8 +135,12 @@ def test_qwen3_decode_stream_binds_packed_kv_cache():
     reads = [access for access in stream.hbm_accesses if access.direction == "read"]
     assert len(reads) == 2
     assert _ports(reads) == {Slot.of(PortName("kv_cache"))}
+    append, = (port for port in op.input_ports if port.port_name == "kv_cache")
+    assert (append.producer_op_id, append.producer_port_name) == ("s0.l0.cache", "output")
+    # A full paged-history read must not alias the just-appended tokens at offset zero.
+    assert all(access.logical_bytes > append.physical_bytes for access in reads)
     assert {_access_stream(op, stream, access, {})[2].backing_allocation for access in reads} == {
-        "0:0:s0.l0.cache:output",
+        "history:0:0:s0.l0.attention:kv_cache",
     }
 
 
@@ -159,9 +163,8 @@ def test_qfa_binds_each_declared_scale_plane() -> None:
     program = ATTENTION_LEAF_DESCRIPTOR.kernel.build_program(op, hw)
     stages = _accesses(program)
     assert _ports(stages["query"]) == {Slot.of(PortName("query")), Slot.of(PortName("query_scale"))}
-    assert _ports(stages["kv_payload_and_scales"]) == {Slot.of(PortName(name)) for name in (
-        "key", "k_descale", "value", "v_descale",
-    )}
+    assert _ports(stages["key_load"]) == {Slot.of(PortName(name)) for name in ("key", "k_descale")}
+    assert _ports(stages["value_load"]) == {Slot.of(PortName(name)) for name in ("value", "v_descale")}
     assert _ports(stages["output"]) == {Slot.of(PortName("attn_out"))}
     _assert_execution(op, hw, program)
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from graphlib import TopologicalSorter
+from math import prod
 from typing import TYPE_CHECKING
 
 from mindie_agent.sim.ir import op_enums
@@ -21,7 +22,6 @@ from mindie_agent.sim.ir.bindings import DTypeCode, PortName, domain_id_text
 from mindie_agent.sim.ir.domain_types import NodeId, OpFamilyId
 from mindie_agent.sim.ir.feature_plan import CaptureSegmentKey
 from mindie_agent.sim.ir.graph_rewriter import PortRef, SubgraphRewriteSession
-from mindie_agent.sim.ir.leaf_specs import prolog_vector_work
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_contracts import PortBindingRecord
 from mindie_agent.sim.ir.op_domain_contracts import (
@@ -34,12 +34,10 @@ from mindie_agent.sim.prediction import fusion_regions as fr
 from mindie_agent.sim.prediction.frontend.packed_prolog import PROFILE as PACKED_PROFILE
 from mindie_agent.sim.prediction.frontend.packed_prolog import validate_view
 from mindie_agent.sim.prediction.frontend.packed_prolog import view as packed_view
-from mindie_agent.sim.prediction.mechanism import Work
 from mindie_agent.sim.prediction.structure_groups import declared_mla_prolog
 from mindie_agent.sim.schema.case import Software
-from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.json_wire import JsonValue, project_json
-from mindie_agent.sim.schema.operators import OpSpec, full_operand_ports, replace_input_ports
 
 if TYPE_CHECKING:
     from mindie_agent.sim.prediction.frontend.packed_prolog import _PackedDeclaration
@@ -54,8 +52,6 @@ _PROFILES = frozenset({"preserve_workspaces", PACKED_PROFILE, _ARCH35_PROFILE})
 _INPUT_NORM_PORT = PortName("input_norm_weight")
 _INPUT_NORM_PORTS = frozenset({"input_norm", "input_norm_weight", "weight_input_norm", "rmsnorm_gamma_input"})
 _WEIGHTED_NORM_FAMILIES = frozenset({"rmsnorm", "rmsnorm_quant", "add_rmsnorm", "add_rmsnorm_quant", "layernorm"})
-_KV_STORE_FAMILIES = frozenset({"kv_store", "cache_store", "kv_cache_write", "kv_compress_epilog"})
-_ROTARY_FAMILIES = frozenset({"rotary", "rotary_embedding"})
 _STATIC_PROLOG_QUANT_KIND = "AscendQuantV2"
 
 
@@ -191,6 +187,13 @@ def _external_outputs_logical(
         for s in m.logical_outputs:
             if (m.op_id, s.name) not in specs:
                 specs.append((m.op_id, s.name))
+    if (
+        len(specs) >= 2
+        and specs[0][0] in by_id and by_id[specs[0][0]].semantic_kind in _WEIGHTED_NORM_FAMILIES
+        and specs[1][0] in by_id and by_id[specs[1][0]].semantic_kind not in _WEIGHTED_NORM_FAMILIES
+        and specs[1][1] == "output"
+    ):
+        specs[0], specs[1] = specs[1], specs[0]
     counts: dict[str, int] = {}
     for _, out_name in specs:
         counts[out_name] = counts.get(out_name, 0) + 1
@@ -207,8 +210,34 @@ def _external_outputs_logical(
             seen[out_name] = ordinal + 1
             port = f"{out_name}__{ordinal}"
         resolved.append((mid, out_name, port, spec))
-    ext_member_ids = tuple(dict.fromkeys(mid for mid, _, _, _ in resolved))
+    ext_member_ids = tuple(dict.fromkeys((mid for mid, _, _, _ in resolved), False))
     return tuple(resolved), ext_member_ids
+
+
+def _mlapo_output_port(member: LogicalOpNode, anchor: LogicalOpNode) -> str:
+    """Map each externally used SSA value to the corresponding SFA return."""
+    if member is anchor:
+        return "q_out"
+    if member.semantic_kind in _WEIGHTED_NORM_FAMILIES:
+        return "norm"
+    if member.semantic_kind in {"cache_store", "kv_store", "kv_cache_write", "kv_compress_epilog"}:
+        return "kv_cache_out"
+    if member.semantic_kind in {"elementwise", "rotary"}:
+        return "q_rope_out"
+    raise ModelingError(f"mlapo_output_source_unsupported:{member.op_id}")
+
+
+def _bind_mlapo_cache_planes(session: SubgraphRewriteSession, fused: LogicalOpNode) -> None:
+    """A combined cache write now exposes independently addressed Ckv and Kr."""
+    for cid in session.users_of(fused.op_id):
+        node = session.by_id[cid]
+        bindings = node.ports.input_bindings.value_or(())
+        ports = {b.port.value for b in bindings if b.producer.value == fused.op_id}
+        if "kv_cache_out" in ports and "kr_cache_out" not in ports:
+            extra = PortBindingRecord(NodeId(fused.op_id), PortName("kr_cache_out"))
+            updated = replace(node.ports, input_bindings=Slot.of((*bindings, extra)))
+            at = session.pos[cid]
+            session.splice(at, at, (replace(node, ports=updated),))
 
 
 def _capture_segment_key_logical(node: LogicalOpNode) -> CaptureSegmentKey | None:
@@ -241,6 +270,71 @@ def _validate_capture_uniform_logical(members: Sequence[LogicalOpNode]) -> None:
         ord_val is not None and (type(ord_val) is not int or ord_val < 0)
     ):
         raise ModelingError("native_fusion_invalid_capture_assignment")
+
+
+def _canonicalize_fusion_consumers(
+    session: SubgraphRewriteSession, members: Sequence[LogicalOpNode], *, bind_bare_deps: bool,
+) -> None:
+    member_ids = {m.op_id for m in members}
+    valid_ports = {
+        m.op_id: (m.logical_outputs[0].name, {s.name for s in m.logical_outputs} | {f"{m.op_id}.{s.name}" for s in m.logical_outputs})
+        for m in members if m.logical_outputs
+    }
+    if not valid_ports:
+        return
+    consumers = {cid for mid in valid_ports for cid in session.users_of(mid) if cid not in member_ids}
+    for cid in consumers:
+        if (consumer := session.by_id.get(cid)) is None:
+            continue
+        changed = False
+        new_prods = consumer.input_producers
+        if consumer.input_producers:
+            prods_list: list[tuple[int, str, str]] = []
+            for idx, pid, pname in consumer.input_producers:
+                if (info := valid_ports.get(pid)) is not None and pname not in info[1]:
+                    prods_list.append((idx, pid, info[0]))
+                    changed = True
+                else:
+                    prods_list.append((idx, pid, pname))
+            if changed:
+                new_prods = tuple(prods_list)
+        new_ports = consumer.ports
+        binds_list: list[PortBindingRecord] = []
+        b_changed = False
+        if consumer.ports.input_bindings.present:
+            for rec in consumer.ports.input_bindings.value:
+                if (info := valid_ports.get(rec.producer.value)) is not None and rec.port.value not in info[1]:
+                    binds_list.append(PortBindingRecord(rec.producer, PortName(info[0])))
+                    b_changed = True
+                else:
+                    binds_list.append(rec)
+        member_data_deps = [dep for dep in consumer.data_deps if dep in valid_ports]
+        if bind_bare_deps or len(member_data_deps) > 1:
+            ctrl_only = set(consumer.control_deps) | {e.predecessor.value for e in consumer.ports.control_edges.value_or(())}
+            if not consumer.ports.input_bindings.present and new_prods:
+                binds_list = [
+                    PortBindingRecord(
+                        NodeId(pid),
+                        PortName(
+                            spec.name
+                            if pid in session.by_id and (spec := fr.node_output_spec(session.by_id[pid], pname)) is not None
+                            else pname
+                        ),
+                    )
+                    for _, pid, pname in new_prods
+                ]
+            bound_producers = {rec.producer.value for rec in binds_list}
+            for dep in member_data_deps:
+                if dep not in bound_producers and dep not in ctrl_only:
+                    binds_list.append(PortBindingRecord(NodeId(dep), PortName(valid_ports[dep][0])))
+                    bound_producers.add(dep)
+                    b_changed = True
+        if b_changed:
+            new_ports = replace(consumer.ports, input_bindings=Slot.of(tuple(binds_list)))
+            changed = True
+        if changed:
+            cpos = session.pos[cid]
+            session.splice(cpos, cpos, (replace(consumer, input_producers=new_prods, ports=new_ports),))
 
 
 def lower_native_fusions_logical(
@@ -293,8 +387,8 @@ def lower_native_fusions_logical(
         )
         key = group.key
         op_id = key + ".native"
-        deps = tuple(dict.fromkeys(dep for n in members for dep in n.data_deps if dep not in ids))
-        ctrl_deps = tuple(dict.fromkeys(dep for n in members for dep in n.control_deps if dep not in ids))
+        deps = tuple(dict.fromkeys((dep for n in members for dep in n.data_deps if dep not in ids), False))
+        ctrl_deps = tuple(dict.fromkeys((dep for n in members for dep in n.control_deps if dep not in ids), False))
         lowering = replace(anchor.execution.lowering, structure_subgraphs=(), structure_subgraph_entries=(), structure_subgraph_memberships=())
         attention, quant = anchor.execution.attention, anchor.quant
         if prolog.present and prolog.value.call.present:
@@ -312,9 +406,21 @@ def lower_native_fusions_logical(
             )
         out_geos = tuple(TensorGeometry(PortName(port), Slot.of(spec.dtype), Slot.of(spec.shape)) for _, _, port, spec in ext_vals)
         out_specs = tuple(replace(spec, name=port) for _, _, port, spec in ext_vals)
-        returns = tuple(port for _, _, port, _ in ext_vals)
+        call = lowering.native_call
+        if call.present and "MlaPreprocess" in call.value.native_kinds:
+            out_geos = call.value.outputs
+            out_specs = tuple(
+                TensorSpec(g.port.value, g.shape.value, g.dtype.value, round(prod(g.shape.value) * dtype_bytes(g.dtype.value)))
+                for g in out_geos
+            )
+            ext_vals = tuple((mid, old, _mlapo_output_port(by_id[mid], anchor), spec) for mid, old, _, spec in ext_vals)
+        returns = tuple(spec.name for spec in out_specs)
         inputs_v, norm_v = _prolog_input_views_logical(members, ids)
-        in_views = tuple(dict.fromkeys((*(v for v in anchor.ports.tensor_inputs if domain_id_text(v.producer) not in ids and v.port.value not in _INPUT_NORM_PORTS), *inputs_v)))
+        kept_anchor_inputs = (
+            v for v in anchor.ports.tensor_inputs
+            if domain_id_text(v.producer) not in ids and v.port.value not in _INPUT_NORM_PORTS
+        )
+        in_views = tuple(dict.fromkeys((*kept_anchor_inputs, *inputs_v), False))
         src_views = (*(v for v in anchor.ports.source_views if domain_id_text(v.producer) not in ids and v.port.value not in _INPUT_NORM_PORTS), *norm_v)
         in_specs: list[TensorSpec] = []
         in_prods: list[tuple[int, str, str]] = []
@@ -379,125 +485,22 @@ def lower_native_fusions_logical(
             if len(cur_m) != len(members):
                 continue
             m_ids = {m.op_id for m in cur_m}
-            cur_deps = tuple(dict.fromkeys(dep for m in cur_m for dep in m.data_deps if dep not in m_ids))
+            bind_bare = len(fused.logical_outputs) > 1 or any(
+                isinstance(old_k, PortRef) and isinstance(new_v, PortRef) and old_k.port != new_v.port
+                for old_k, new_v in out_map
+            )
+            _canonicalize_fusion_consumers(session, cur_m, bind_bare_deps=bind_bare)
+            cur_deps = tuple(dict.fromkeys((dep for m in cur_m for dep in m.data_deps if dep not in m_ids), False))
             cur_fused = replace(fused, data_deps=cur_deps)
             fr.apply_subgraph_rewrite_session(
                 session, cur_m, (cur_fused,), out_map, preserve_shape=False, preserve_dtype=False, execution_aliases=aliases,
             )
+            call = fused.execution.lowering.native_call
+            if call.present and "MlaPreprocess" in call.value.native_kinds:
+                _bind_mlapo_cache_planes(session, fused)
         work = session.result()
     if not any(pr for _, _, _, _, pr in rewrites):
         return work
     by_id = {n.op_id: n for n in work}
     order = TopologicalSorter({k: tuple(d for d in n.data_deps if d in by_id) for k, n in by_id.items()})
     return tuple(by_id[k] for k in order.static_order())
-
-
-# ---------------------------------------------------------------------------
-# TEMP_B2_TO_B4_BRIDGE: Thin OpSpec public wrapper (deleted in Wave B3/B4)
-# ---------------------------------------------------------------------------
-
-def _resource_work(op: OpSpec) -> Work:
-    ext = op.execution.lowering.resource_work
-    if not ext.present and not op.execution.memory.mte1_bytes.present:
-        return Work.from_op(op)
-    terms = ext.value if ext.present else None
-    matrix: dict[str, float] = {}
-    for item in op.matrix_flops_typed:
-        matrix[item.dtype.value] = matrix.get(item.dtype.value, 0.0) + item.flops
-    if not matrix and op.flops:
-        matrix[op.dtype] = op.flops
-    res = {"hbm": op.hbm_bytes, "mte2": op.mte2_bytes, "mte3": op.mte3_bytes, "vector": op.vector_ops,
-           "link": op.link_bytes, "mte1": op.execution.memory.mte1_bytes.value_or(0.0)}
-    if terms is not None:
-        for role, amt in (("hbm", terms.hbm_read_bytes + terms.hbm_write_bytes), ("mte2", terms.mte2_aic_bytes + terms.mte2_aiv_bytes),
-                          ("mte3", terms.mte3_bytes), ("mte1", terms.mte1_bytes), ("vector", terms.total_aiv_ops),
-                          ("fixpipe", terms.fixpipe_bytes), ("link", terms.hccl_bytes), ("l2", terms.l2_bytes)):
-            if amt:
-                res[role] = res.get(role, 0.0) + amt
-        for t in terms.extended:
-            res[t.pipe] = res.get(t.pipe, 0.0) + t.amount
-    return Work(matrix, {r: v for r, v in res.items() if v})
-
-
-def _local_cache_traffic_ops(members: Sequence[OpSpec], latent: int, rope: int, external: set[str]) -> tuple[OpSpec, ...]:
-    store = next(op for op in members if op.family in _KV_STORE_FAMILIES)
-    rotary = next((op for op in members if op.family in _ROTARY_FAMILIES and op.op_id in store.deps),
-                  next((op for op in members if op.family in _ROTARY_FAMILIES), None))
-    norm = next((op for op in members if op.family == "rmsnorm" and op.op_id in store.deps),
-                next(op for op in members if op.family == "rmsnorm"))
-    lat_read = min(store.mte2_bytes * latent / max(1, latent + rope), norm.mte3_bytes, store.mte2_bytes)
-    transfers: list[tuple[OpSpec, float]] = [(norm, lat_read)]
-    if rotary is not None:
-        transfers.append((rotary, min(rotary.mte3_bytes, store.mte2_bytes - lat_read)))
-    writes = {op.op_id: amt for op, amt in transfers if op.op_id not in external}
-    reads = sum(amt for _, amt in transfers)
-    return tuple(replace(
-        op, hbm_bytes=op.hbm_bytes - fr.lookup_or(writes, op.op_id, 0.0) - (reads if op is store else 0.0),
-        mte3_bytes=op.mte3_bytes - fr.lookup_or(writes, op.op_id, 0.0), mte2_bytes=op.mte2_bytes - (reads if op is store else 0.0),
-    ) for op in members)
-
-
-def _project_native_fusions_bridge(
-    rw: Sequence[LogicalOpNode], ops: Sequence[OpSpec], orig_nodes: Sequence[LogicalOpNode],
-    options: Mapping[str, JsonValue],
-) -> tuple[OpSpec, ...]:
-    """# TEMP_B2_TO_B4_BRIDGE: project fused native-fusion SSA nodes onto OpSpecs."""
-    profile = _profile(options)
-    orig_by_id = {op.op_id: op for op in ops}
-    out: list[OpSpec] = []
-    for op, node in zip(fr.bridge_logical_to_ops(rw, ops, orig_nodes), rw, strict=True):
-        if node.op_id in orig_by_id:
-            out.append(op)
-            continue
-        m_ops = tuple(orig_by_id[mid] for mid in node.execution.fusion.fusion_semantic_ids if mid in orig_by_id)
-        prolog_role = node.semantic_kind == "native_fusion"
-        anchor = m_ops[-1] if prolog_role else next((m for m in m_ops if m.execution.lowering.native_kind.present), m_ops[-1])
-        adj: Sequence[OpSpec] = m_ops
-        prolog = next((declared_mla_prolog(g) for m in m_ops for g in m.execution.lowering.structure_subgraphs
-                       if g.key == node.execution.fusion.fusion_group_key.text_or("") and prolog_role), EMPTY_SLOT)
-        if prolog_role and profile == _ARCH35_PROFILE and prolog.present:
-            adj = _local_cache_traffic_ops(m_ops, prolog.value.latent_rank, prolog.value.rope_width, set(node.execution.fusion.fusion_external_outputs))
-        work = Work()
-        for ph in adj:
-            work += _resource_work(ph)
-        if prolog.present and prolog.value.call.present:
-            resources = dict(work.resources)
-            resources["vector"] = max(resources.get("vector", 0.0), sum(prolog_vector_work(prolog.value.call.value.geometry)))
-            work = Work(work.matrix, resources)
-        m_ids = {m.op_id for m in m_ops}
-        operands = tuple((p, port) for m in m_ops for p, port in full_operand_ports(m, orig_by_id) if p not in m_ids)
-        phases = tuple(
-            FusionPhaseDeclaration(
-                name=ph.op_id, source_id=Slot.of(NodeId(ph.op_id)), family=Slot.of(OpFamilyId(ph.family)),
-                recipe=Slot.of(ph.recipe), phase=Slot.of(op_enums.parse_fusion_phase(ph.phase)), ordinal=Slot.of(i),
-                flops=Slot.of(ph.flops), hbm_bytes=Slot.of(ph.hbm_bytes), vector_ops=Slot.of(ph.vector_ops),
-                link_bytes=Slot.of(ph.link_bytes), shape=Slot.of(ph.local_shape),
-            ) for i, ph in enumerate(adj)
-        )
-        recipe_id = RECIPE if prolog_role else anchor.recipe
-        boundary = (
-            Slot.of(replace(node.execution.fusion.fusion_boundary.value, implementation=Slot.of(recipe_id)))
-            if node.execution.fusion.fusion_boundary.present else node.execution.fusion.fusion_boundary
-        )
-        fused = work.apply(replace(
-            anchor, op_id=node.op_id, family=node.semantic_kind, recipe=recipe_id,
-            deps=node.data_deps, source_boundary="kernel", coverage="declared_native_resource_phases",
-            returns=tuple(s.name for s in node.logical_outputs), ports=node.ports, quant=node.quant,
-            execution=replace(node.execution, fusion=replace(
-                node.execution.fusion, fusion_phases=phases, fusion_boundary=boundary,
-                member_recipes=tuple(ph.recipe for ph in adj),
-            )),
-            precision_abi=EMPTY_SLOT, kernel_binding=EMPTY_SLOT, owner_schedule=EMPTY_SLOT,
-        ))
-        out.append(replace_input_ports(fused, operands))
-    return tuple(out)
-
-
-def lower_native_fusions(
-    ops: tuple[OpSpec, ...], runtime: Software, options: Mapping[str, JsonValue],
-    *, public_outputs: tuple[str, ...] = (), binding_required: bool = True,
-) -> tuple[OpSpec, ...]:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec stream to ``lower_native_fusions_logical``."""
-    orig_nodes = fr.bridge_ops_to_logical(ops)
-    rw = lower_native_fusions_logical(orig_nodes, runtime, options, public_outputs=public_outputs, binding_required=binding_required)
-    return ops if rw == orig_nodes else _project_native_fusions_bridge(rw, ops, orig_nodes, options)

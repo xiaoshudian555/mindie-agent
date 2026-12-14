@@ -213,6 +213,16 @@ def test_two_rail_collective_respects_fabric_conservation(sku, collective, symbo
     work, = replay.kernel_work
     assert work.fabric_tier == tier.tier
     assert 0 < work.compulsory_link_us <= row.l_star_us <= row.duration_us
+    if tier.semantics == "per_pair":
+        # Full-duplex pair links carry one independent shard on each rail
+        # in each direction. TX and RX must not serialize on one port.
+        per_direction = 64 * 1024**2 / len(ranks)
+        expected_us = per_direction / (tier.physical_peak_gbps * tier.rails * 1000)
+        assert work.compulsory_link_us == pytest.approx(expected_us)
+        assert Counter(port.direction for port, _ in work.fabric_port_us) == {
+            "tx": len(ranks) - 1, "rx": len(ranks) - 1,
+        }
+        assert all(service == pytest.approx(expected_us) for _, service in work.fabric_port_us)
 
 
 @pytest.mark.parametrize("transport_cut", (0.0, 0.25, 1.5))

@@ -14,7 +14,7 @@ from __future__ import annotations
 import math
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, SupportsFloat, SupportsIndex, TypeVar
+from typing import TYPE_CHECKING
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.ir.bindings import (
@@ -22,7 +22,6 @@ from mindie_agent.sim.ir.bindings import (
     NodeId,
     PortName,
     parse_dtype_code,
-    parse_optional_dtype_code,
 )
 from mindie_agent.sim.ir.domain_types import ResourceKey, SymbolName
 from mindie_agent.sim.ir.graph_rewriter import PortRef, SubgraphRewriteSession
@@ -43,19 +42,14 @@ from mindie_agent.sim.prediction.frontend.native_norm_builders import (
     _GEMMA_NORM_SOURCE,
     _QUANT_INPUT_DTYPES,
     GAMMA_SOURCE,
-    _generic_norm_quant_work,
 )
-from mindie_agent.sim.prediction.values.typed import produced_values
-from mindie_agent.sim.prediction.values.uses import producer_input_values
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
 
 if TYPE_CHECKING:
     from mindie_agent.sim.ir.feature_plan import CaptureSegmentKey
     from mindie_agent.sim.ir.total_values import JsonValue
-    from mindie_agent.sim.prediction.values.typed import LoweringValue
     from mindie_agent.sim.schema.case import Software
-    from mindie_agent.sim.schema.operators import OpSpec
 
     _CaptureState = tuple[bool, CaptureSegmentKey]
     _CapturePartition = Mapping[str, _CaptureState]
@@ -77,7 +71,6 @@ _NORM_FAMILIES = frozenset({"rmsnorm", "rmsnorm_quant", "add_rmsnorm", "add_rmsn
 _NORM_QUANT_EXTERNAL_MODES = frozenset({
     "eliminate", "materialize", "native_eliminate", "native_add_eliminate", "native_add_materialize",
 })
-_Unvalidated = TypeVar("_Unvalidated")
 
 
 def _spec_geometry(spec: TensorSpec, port: str, storage_shape: Slot[tuple[int, ...]]) -> TensorGeometry:
@@ -335,6 +328,42 @@ def _declare_gemma_rmsnorm_node(node: LogicalOpNode, *, rows: int, width: int, g
     )))
 
 
+def _ensure_dep_input_bound(node: LogicalOpNode, dep_id: str, producer: LogicalOpNode) -> LogicalOpNode:
+    if dep_id not in node.data_deps or not producer.logical_outputs:
+        return node
+    if any(p == dep_id for _, p, _ in node.input_producers):
+        return node
+    bound = next((b.port.value for b in node.ports.input_bindings.value_or(()) if b.producer.value == dep_id), "")
+    spec = (fr.node_output_spec(producer, bound) if bound else None) or producer.logical_outputs[0]
+    if not node.input_producers and len(node.logical_inputs) == 1 and len(node.data_deps) == 1:
+        return replace(node, logical_inputs=(spec,), input_producers=((0, dep_id, spec.name),))
+    return replace(
+        node,
+        logical_inputs=(*node.logical_inputs, spec),
+        input_producers=(*node.input_producers, (len(node.logical_inputs), dep_id, spec.name)),
+    )
+
+
+def _bind_node_deps(node: LogicalOpNode, by_id: Mapping[str, LogicalOpNode]) -> LogicalOpNode:
+    updated = node
+    for dep_id in updated.data_deps:
+        if (producer := by_id.get(dep_id)) is not None:
+            updated = _ensure_dep_input_bound(updated, dep_id, producer)
+    return updated
+
+
+def _bind_redirect_consumers(session: SubgraphRewriteSession, producer_id: str, *, exclude: Collection[str]) -> None:
+    if (producer := session.by_id.get(producer_id)) is None or not producer.logical_outputs:
+        return
+    for cid in session.users_of(producer_id):
+        if cid in exclude or (consumer := session.by_id.get(cid)) is None:
+            continue
+        updated = _ensure_dep_input_bound(consumer, producer_id, producer)
+        if updated is not consumer:
+            cpos = session.pos[cid]
+            session.splice(cpos, cpos, (updated,))
+
+
 def norm_quant_logical(
     nodes: Sequence[LogicalOpNode], _: str | Software | None, *, consumers: _ConsumerSelectors | None = None,
     external_output: str = "eliminate", capture_state: _CapturePartition | None = None,
@@ -422,11 +451,17 @@ def norm_quant_logical(
         boundary = execution.fusion.fusion_boundary.value
         operands = execution.operands.value_or(OperandExecutionDeclaration())
         fused_id = norm.op_id if sandwich else quant.op_id
+        norm_in_dt = fr.node_primary_dtype(norm)
         fused = replace(
             quant, op_id=fused_id, semantic_kind="rmsnorm_quant", data_deps=norm.data_deps, control_deps=norm.control_deps,
             logical_inputs=norm.logical_inputs, input_producers=norm.input_producers, logical_outputs=tuple(out_specs),
             ports=replace(quant.ports, primary_output=Slot.of(PortName("payload")), tensor_outputs=tuple(out_geos), input_bindings=norm.ports.input_bindings),
-            quant=replace(quant.quant, norm_parameter_dtype=norm.quant.norm_parameter_dtype, norm_weight_dtype=norm.quant.norm_weight_dtype),
+            quant=replace(
+                quant.quant,
+                source_dtype=quant.quant.source_dtype if quant.quant.source_dtype.present else Slot.of(norm_in_dt),
+                norm_parameter_dtype=norm.quant.norm_parameter_dtype,
+                norm_weight_dtype=norm.quant.norm_weight_dtype,
+            ),
             execution=replace(
                 execution, pointwise=norm.execution.pointwise,
                 operands=Slot.of(replace(operands, parameter_read_bytes=_parameter_reads_logical(norm, quant))),
@@ -434,8 +469,18 @@ def norm_quant_logical(
             ),
         )
         out_map: dict[PortRef, PortRef] = {
-            **{PortRef(NodeId(norm.op_id), PortName(s.name)): PortRef(NodeId(fused_id), PortName(fr.lookup_or(exposed_map, s.name, "payload"))) for s in norm.logical_outputs},
-            **{PortRef(NodeId(quant.op_id), PortName(s.name)): PortRef(NodeId(fused_id), PortName("payload" if i == 0 else s.name)) for i, s in enumerate(quant.logical_outputs)},
+            **{
+                PortRef(NodeId(norm.op_id), PortName(s.name)): PortRef(
+                    NodeId(fused_id), PortName(fr.lookup_or(exposed_map, s.name, "payload")),
+                )
+                for s in norm.logical_outputs
+            },
+            **{
+                PortRef(NodeId(quant.op_id), PortName(s.name)): PortRef(
+                    NodeId(fused_id), PortName("payload" if i == 0 else s.name),
+                )
+                for i, s in enumerate(quant.logical_outputs)
+            },
         }
         aliases = {norm.op_id: fused_id, quant.op_id: fused_id}
         removed.add(quant.op_id if sandwich else norm.op_id)
@@ -450,11 +495,14 @@ def norm_quant_logical(
     for norm, quant, fused, out_map, aliases in rewrites:
         cur = session.by_id
         if norm.op_id in cur and quant.op_id in cur:
+            _bind_redirect_consumers(session, norm.op_id, exclude=(quant.op_id,))
+            cur = session.by_id
             cur_norm = cur[norm.op_id]
+            bound_norm = _bind_node_deps(cur_norm, cur)
             cur_fused = replace(
-                fused, data_deps=cur_norm.data_deps, control_deps=cur_norm.control_deps,
-                logical_inputs=cur_norm.logical_inputs, input_producers=cur_norm.input_producers,
-                ports=replace(fused.ports, input_bindings=cur_norm.ports.input_bindings),
+                fused, data_deps=bound_norm.data_deps, control_deps=bound_norm.control_deps,
+                logical_inputs=bound_norm.logical_inputs, input_producers=bound_norm.input_producers,
+                ports=replace(fused.ports, input_bindings=bound_norm.ports.input_bindings),
             )
             fr.apply_subgraph_rewrite_session(
                 session, (cur_norm, cur[quant.op_id]), (cur_fused,), out_map,
@@ -505,7 +553,6 @@ def residual_norm_logical(
         gamma_node: LogicalOpNode | None = None
         norm_sh = fr.node_primary_shape(norm)
         if gamma_dep is not None:
-            pointwise = replace(pointwise, norm_weight_offset=by_id[gamma_dep].quant.weight_offset)
             fused_deps = (*fused_deps, gamma_dep)
             g_spec = by_id[gamma_dep].logical_outputs[0]
             fused_prods.append((len(fused_inputs), gamma_dep, g_spec.name))
@@ -519,19 +566,32 @@ def residual_norm_logical(
                 fused_prods.append((len(fused_inputs), gamma_id, gamma_node.logical_outputs[0].name))
                 fused_inputs.append(gamma_node.logical_outputs[0])
             fused_deps = (*fused_deps, gamma_id)
-        if not quantized and pointwise.norm_weight_offset.value_or(0.0) == 0.0 and norm.role == "draft" and not lowering.native_kind.present:
+        # AscendGemmaRMSNorm.forward_oot adds one in the parameter
+        # dtype before npu_add_rms_norm. Preserve the gamma read, but
+        # do not apply the scalar again for each activation row.
+        external_gamma = len(fused_deps) > len(residual.data_deps)
+        if external_gamma:
+            pointwise = replace(pointwise, norm_weight_offset=Slot.of(0.0))
+        elif not quantized and pointwise.norm_weight_offset.value_or(0.0) == 0.0 and norm.role == "draft" and not lowering.native_kind.present:
             lowering = replace(lowering, native_kind=Slot.of(SymbolName("AddRmsNormBias")))
         if rebindable:
             lowering = replace(lowering, native_implementation=EMPTY_SLOT, native_source=EMPTY_SLOT, native_kind=EMPTY_SLOT)
             operands = replace(operands, native_norm_vector_ops=EMPTY_SLOT, native_norm_quant_vector_ops=EMPTY_SLOT, native_norm_extra_vector_ops=EMPTY_SLOT)
         sem = norm.semantics
-        if sem.present and isinstance(sem.value, NormPointwiseSemantics) and sem.value.gamma_offset == 1.0:
-            sem = Slot.of(replace(sem.value, op_kind="add_rmsnorm", residual_order="pre_add_emit_both"))
+        if sem.present and isinstance(sem.value, NormPointwiseSemantics) and (external_gamma or sem.value.gamma_offset == 1.0):
+            sem = Slot.of(replace(
+                sem.value, op_kind="add_rmsnorm", residual_order="pre_add_emit_both",
+                gamma_offset=0.0 if external_gamma else sem.value.gamma_offset,
+            ))
+        fused_quant = norm.quant
+        if quantized and not fused_quant.source_dtype.present:
+            fused_quant = replace(fused_quant, source_dtype=Slot.of(fr.node_primary_dtype(residual)))
         fused = replace(
             norm, semantic_kind="add_rmsnorm_quant" if quantized else "add_rmsnorm",
             data_deps=fused_deps, control_deps=residual.control_deps,
             logical_inputs=tuple(fused_inputs), input_producers=tuple(fused_prods), logical_outputs=tuple(out_specs),
             semantics=sem,
+            quant=fused_quant,
             ports=replace(norm.ports, primary_output=Slot.of(PortName("payload" if quantized else "norm")),
                           tensor_outputs=tuple(out_geos), input_bindings=residual.ports.input_bindings),
             execution=replace(
@@ -555,18 +615,21 @@ def residual_norm_logical(
     for residual, norm, gamma_node, fused, out_map in rewrites:
         cur = session.by_id
         if residual.op_id in cur and norm.op_id in cur:
+            _bind_redirect_consumers(session, residual.op_id, exclude=(norm.op_id,))
+            cur = session.by_id
             cur_res, cur_norm = cur[residual.op_id], cur[norm.op_id]
+            bound_res = _bind_node_deps(cur_res, cur)
             extra_deps = tuple(d for d in fused.data_deps if d not in residual.data_deps)
-            cur_inputs = list(cur_res.logical_inputs)
-            cur_prods = list(cur_res.input_producers)
+            cur_inputs = list(bound_res.logical_inputs)
+            cur_prods = list(bound_res.input_producers)
             for idx, prod_id, port_name in fused.input_producers:
                 if prod_id in extra_deps:
                     cur_prods.append((len(cur_inputs), prod_id, port_name))
                     cur_inputs.append(fused.logical_inputs[idx])
             cur_fused = replace(
-                fused, data_deps=(*cur_res.data_deps, *extra_deps), control_deps=cur_res.control_deps,
+                fused, data_deps=(*bound_res.data_deps, *extra_deps), control_deps=bound_res.control_deps,
                 logical_inputs=tuple(cur_inputs), input_producers=tuple(cur_prods),
-                ports=replace(fused.ports, input_bindings=cur_res.ports.input_bindings),
+                ports=replace(fused.ports, input_bindings=bound_res.ports.input_bindings),
             )
             reps = (gamma_node, cur_fused) if gamma_node is not None else (cur_fused,)
             fr.apply_subgraph_rewrite_session(
@@ -613,9 +676,16 @@ def lower_standalone_unit_offset_norms_logical(
     by_id, out, changed = {n.op_id for n in work}, list[LogicalOpNode](), False
     for node in work:
         bd = node.execution.fusion.fusion_boundary
-        if bd.present and bd.value.implementation == _SPLIT_QKV_FUSED_IMPL and (shifts := _qk_gamma_shifts_logical(node, work, by_id, mrope_qk_shift=mrope_qk_shift)):
+        if (bd.present and bd.value.implementation == _SPLIT_QKV_FUSED_IMPL
+                and (shifts := _qk_gamma_shifts_logical(node, work, by_id, mrope_qk_shift=mrope_qk_shift))):
             edges = (*node.ports.control_edges.value_or(()), *(ControlEdgeRecord(NodeId(s.op_id)) for s in shifts))
-            out.extend((*shifts, replace(node, control_deps=(*node.control_deps, *(s.op_id for s in shifts)), ports=replace(node.ports, control_edges=Slot.of(edges)))))
+            out.extend((
+                *shifts,
+                replace(
+                    node, control_deps=(*node.control_deps, *(s.op_id for s in shifts)),
+                    ports=replace(node.ports, control_edges=Slot.of(edges)),
+                ),
+            ))
             by_id.update(s.op_id for s in shifts)
             changed = True
             continue
@@ -651,162 +721,9 @@ def lower_standalone_unit_offset_norms_logical(
     return tuple(out) if changed else work
 
 
-# ---------------------------------------------------------------------------
-# TEMP_B2_TO_B4_BRIDGE: Thin OpSpec public wrappers (deleted in Wave B3/B4)
-# ---------------------------------------------------------------------------
-
-def _byte_count(value: _Unvalidated) -> float:
-    if isinstance(value, (str, bytes, bytearray, SupportsFloat, SupportsIndex)):
-        return float(value)
-    raise TypeError("norm_quant_byte_count_expected")
-
-
-def _access_read(values: Sequence[LoweringValue], fallback: float) -> float:
-    reads = [float(r) for v in values if (r := v.get("read_bytes")) is not None and isinstance(r, (int, float))]
-    return sum(reads) if reads else fallback
-
-
-def _same_representation(op: OpSpec, values: Sequence[LoweringValue]) -> bool:
-    if not values:
-        return not op.deps and not op.ports.input_bindings.value_or(())
-    operands = op.execution.operands.value_or(OperandExecutionDeclaration())
-    if operands.input_repeats.value_or(0) or operands.operand_read_bytes.present:
-        return False
-    declared = op.quant.input_format.text_or("") or (op.quant.activation_format.value.value if op.quant.activation_format.present else "") or op.dtype
-    elems = math.prod(op.local_shape)
-    for v in values:
-        if str(v.get("dtype")) != declared:
-            return False
-        le, se, wb = math.prod(v.get("logical_shape") or ()), math.prod(v.get("storage_shape") or ()), v.get("write_bytes")
-        dt_code = parse_optional_dtype_code(declared)
-        exp = elems * dtype_bytes(dt_code.value) if dt_code else None
-        if le != elems and se != elems and (wb is None or exp is None or not math.isclose(_byte_count(wb), float(exp))):
-            return False
-    return True
-
-
-def _param_read_op(op: OpSpec) -> float:
-    operands = op.execution.operands.value_or(OperandExecutionDeclaration())
-    tr, tg = operands.parameter_read_bytes.value_or(0.0), op.execution.pointwise.norm_gamma_runtime_bytes.value_or(0.0)
-    total = (sum(i.bytes for i in tr) + (tg if tg and not any(any(t in i.port.value.lower() for t in ("gamma", "weight")) for i in tr) else 0.0)) if isinstance(tr, tuple) else tr
-    return max(total, tg, operands.parameter_bytes.value_or(0.0))
-
-
-def _project_norm_quant_bridge(
-    rewritten: Sequence[LogicalOpNode], orig_ops: Sequence[OpSpec], orig_nodes: Sequence[LogicalOpNode], *,
-    gamma_recipe: str,
-) -> list[OpSpec]:
-    orig_by_id = {op.op_id: op for op in orig_ops}
-    values_by_id = {op.op_id: produced_values(op) for op in orig_ops}
-    out: list[OpSpec] = []
-    for op, node in zip(fr.bridge_logical_to_ops(rewritten, orig_ops, orig_nodes), rewritten, strict=True):
-        orig_op = orig_by_id.get(op.op_id)
-        if orig_op is None and node.semantic_kind == "elementwise" and not node.data_deps and node.quant.weight_offset.value_or(0.0) != 0.0:
-            w = op.local_shape[0] if op.local_shape else 0
-            b = float(w * dtype_bytes(op.dtype))
-            out.append(replace(op, recipe=gamma_recipe, vector_ops=float(w), mte2_bytes=b, mte3_bytes=b, hbm_bytes=2.0 * b))
-            continue
-        members = node.execution.fusion.fused_members
-        if not members or (orig_op is not None and members == orig_op.execution.fusion.fused_members and op.family == orig_op.family):
-            out.append(op)
-            continue
-        sem_ids = node.execution.fusion.fusion_semantic_ids
-        m_ops = tuple(orig_by_id[mid] for mid in members if mid in orig_by_id)
-        if op.family == "add_rmsnorm_quant" and len(m_ops) == _BINARY_RESIDUAL_INPUTS and m_ops[1].family != "rmsnorm_quant":
-            m_ops = tuple(orig_by_id[mid] for mid in sem_ids if mid in orig_by_id)
-        if op.family == "rmsnorm_quant" and len(m_ops) == _BINARY_RESIDUAL_INPUTS:
-            norm_o, quant_o = m_ops
-            nv = fr.lookup_or(values_by_id, norm_o.op_id, ())
-            ni, qi = producer_input_values(norm_o, values_by_id), producer_input_values(quant_o, values_by_id)
-            n_rd = norm_o.mte2_bytes if _same_representation(norm_o, ni) else (_access_read(ni, norm_o.mte2_bytes) + _param_read_op(norm_o))
-            if _same_representation(quant_o, qi):
-                prim = nv[0] if nv else None
-                lr = _access_read(qi, _byte_count(prim.get("write_bytes") or prim.get("bytes") or norm_o.mte3_bytes)) if prim else float(norm_o.mte3_bytes)
-                stor = prim.get("storage_bytes") if prim else None
-                elim = float(stor) if (stor is not None and float(stor) > lr and float(norm_o.mte3_bytes) >= float(stor) and (float(quant_o.mte2_bytes) - _param_read_op(quant_o)) >= float(stor)) else lr
-                q_extra = max(0.0, float(quant_o.mte2_bytes) - elim)
-            else:
-                q_extra = _param_read_op(quant_o)
-            rd = n_rd + q_extra
-            ext_outs = set(node.execution.fusion.fusion_boundary.value.external_outputs) if node.execution.fusion.fusion_boundary.present else set()
-            ext_w = sum(_byte_count(v.get("write_bytes") or 0.0) for i, v in enumerate(nv) if (("norm" if i == 0 else str(v.get("output"))) in ext_outs))
-            wr = quant_o.mte3_bytes + ext_w
-            out.append(replace(op, recipe="rmsnorm_quantize", vector_ops=norm_o.vector_ops + quant_o.vector_ops, mte2_bytes=rd, mte3_bytes=wr, hbm_bytes=rd + wr))
-        elif op.family in {"add_rmsnorm", "add_rmsnorm_quant"} and len(m_ops) >= _BINARY_RESIDUAL_INPUTS:
-            res_o = m_ops[0]
-            if len(m_ops) == _BINARY_RESIDUAL_INPUTS:
-                norm_o = m_ops[1]
-                vec = norm_o.vector_ops
-                ops_d = norm_o.execution.operands.value_or(OperandExecutionDeclaration())
-                if (norm_o.family == "rmsnorm_quant" and norm_o.execution.lowering.native_implementation.present
-                        and norm_o.execution.lowering.native_implementation.value.abi_id.value_or("") == "RmsNormDynamicMxQuant"
-                        and ops_d.native_norm_vector_ops.present and ops_d.native_norm_quant_vector_ops.present
-                        and norm_o.vector_ops == ops_d.native_norm_vector_ops.value + ops_d.native_norm_quant_vector_ops.value + ops_d.native_norm_extra_vector_ops.value_or(0.0)):
-                    r, w = norm_o.local_shape
-                    vec = norm_o.vector_ops - ops_d.native_norm_quant_vector_ops.value + _generic_norm_quant_work(r, w, math.ceil(w / norm_o.quant.activation_group_size.value))
-                ri, ni = producer_input_values(res_o, values_by_id), producer_input_values(replace(norm_o, deps=(res_o.op_id,)), values_by_id)
-                rd = (res_o.mte2_bytes + norm_o.mte2_bytes - res_o.mte3_bytes) if (_same_representation(res_o, ri) and _same_representation(norm_o, ni)) else (_access_read(ri, res_o.mte2_bytes) + _param_read_op(res_o) + _access_read(ni, norm_o.mte2_bytes) + _param_read_op(norm_o) - res_o.mte3_bytes)
-                wr = norm_o.mte3_bytes + res_o.mte3_bytes
-                tot_vec = res_o.vector_ops + vec
-            else:
-                norm_o, quant_o = m_ops[1], m_ops[2]
-                ni, qi = producer_input_values(norm_o, values_by_id), producer_input_values(quant_o, values_by_id)
-                nv = fr.lookup_or(values_by_id, norm_o.op_id, ())
-                ri = producer_input_values(res_o, values_by_id)
-                n_rd = norm_o.mte2_bytes if _same_representation(norm_o, ni) else (_access_read(ni, norm_o.mte2_bytes) + _param_read_op(norm_o))
-                q_extra = max(0.0, float(quant_o.mte2_bytes) - _access_read(qi, float(norm_o.mte3_bytes))) if _same_representation(quant_o, qi) else _param_read_op(quant_o)
-                nq_rd = n_rd + q_extra
-                rd = (res_o.mte2_bytes + nq_rd - res_o.mte3_bytes) if _same_representation(res_o, ri) else (_access_read(ri, res_o.mte2_bytes) + _param_read_op(res_o) + nq_rd - res_o.mte3_bytes)
-                ext_outs = set(node.execution.fusion.fusion_boundary.value.external_outputs) if node.execution.fusion.fusion_boundary.present else set()
-                ext_w = sum(_byte_count(v.get("write_bytes") or 0.0) for i, v in enumerate(nv) if (("norm" if i == 0 else str(v.get("output"))) in ext_outs))
-                wr = quant_o.mte3_bytes + ext_w + res_o.mte3_bytes
-                tot_vec = res_o.vector_ops + norm_o.vector_ops + quant_o.vector_ops
-            out.append(replace(
-                op, recipe="add_rmsnorm_quantize" if op.family == "add_rmsnorm_quant" else "add_rmsnorm",
-                vector_ops=tot_vec, mte2_bytes=rd, mte3_bytes=wr, hbm_bytes=rd + wr,
-            ))
-        else:
-            out.append(op)
-    return out
-
-
-def norm_quant(
-    ops: Sequence[OpSpec], runtime: str | Software | None, *, consumers: _ConsumerSelectors | None = None,
-    external_output: str = "eliminate", capture_state: _CapturePartition | None = None,
-) -> list[OpSpec]:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec stream to ``norm_quant_logical``."""
-    orig = fr.bridge_ops_to_logical(ops)
-    rw = norm_quant_logical(orig, runtime, consumers=consumers, external_output=external_output, capture_state=capture_state)
-    return list(ops) if rw == orig else _project_norm_quant_bridge(rw, ops, orig, gamma_recipe="gemma_gamma_shift")
-
-
-def residual_norm(
-    ops: Sequence[OpSpec], runtime: str | Software | None, *,
-    capture_state: _CapturePartition | None = None, targets: Collection[str] | None = None,
-) -> list[OpSpec]:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec stream to ``residual_norm_logical``."""
-    orig = fr.bridge_ops_to_logical(ops)
-    rw = residual_norm_logical(orig, runtime, capture_state=capture_state, targets=targets)
-    return list(ops) if rw == orig else _project_norm_quant_bridge(rw, ops, orig, gamma_recipe="gemma_gamma_shift")
-
-
-def lower_standalone_unit_offset_norms(
-    ops: Sequence[OpSpec], *, arch: str, mrope_qk_shift: bool = True, fp32_residual: bool = False,
-) -> tuple[OpSpec, ...]:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec stream to ``lower_standalone_unit_offset_norms_logical``."""
-    if arch not in {"a2", "a3", "a5"}:
-        return tuple(ops)
-    orig = fr.bridge_ops_to_logical(ops)
-    rw = lower_standalone_unit_offset_norms_logical(orig, arch=arch, mrope_qk_shift=mrope_qk_shift, fp32_residual=fp32_residual)
-    return tuple(ops) if rw == orig else tuple(_project_norm_quant_bridge(rw, ops, orig, gamma_recipe=""))
-
-
 __all__ = (
     "_norm_quant_domain",
-    "lower_standalone_unit_offset_norms",
     "lower_standalone_unit_offset_norms_logical",
-    "norm_quant",
     "norm_quant_logical",
-    "residual_norm",
     "residual_norm_logical",
 )

@@ -25,9 +25,9 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
-from math import ceil, isfinite, prod
+from math import ceil, expm1, fsum, isfinite, log1p, prod
 from types import MappingProxyType
-from typing import Literal, get_args
+from typing import Literal
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.abi_registry.symbols import CANN_ENTRY_PREFIX
@@ -51,11 +51,14 @@ from .bindings import (
     ResolvedAbiCapability,
     ResolvedCheckpointQuant,
     ResolvedHardwareEnv,
+    _bounded_lru_cache,
+    _IdentityKey,
     _require_dtype_code,
     _require_optional_dtype_code,
     _validate_admission_commitment,
     cached_canonical_sha256,
     canonical_sha256,
+    is_format_token,
     parse_dtype_code,
     validate_executable_abi,
 )
@@ -65,6 +68,7 @@ from .conservation import DeadObligationNodeError
 from .domain_types import HostDmaRateEntry, SubmissionScheduleSpec
 from .feature_plan import CaptureBoundaryPolicy, CaptureSegmentKey, ResolvedFeaturePlan, StepPhase
 from .leaf_linkage import (
+    STORAGE_FORMATS,
     CaptureEligibility,
     StorageFormat,
     StreamOverlapContract,
@@ -108,7 +112,12 @@ from .leaf_specs import (
     split_qkv_rotary_work,
 )
 from .linear_sharding import QuantFormatSpec
-from .logical_graph import ParallelTopology, SpeculativeContract, logical_boundary_sha256
+from .logical_graph import (
+    ParallelTopology,
+    SpeculativeContract,
+    TensorSpec,
+    logical_boundary_sha256,
+)
 from .memory_ledger import ResidentMemoryLedger
 from .op_contracts import FusedExpertTransportGeometry
 from .op_contracts import PhysicalCaptureDeclaration as PhysicalCaptureDeclaration
@@ -434,7 +443,7 @@ class HcclCommGroup:
 
 PhysicalStorageFormat = StorageFormat | Literal["strided", "PA_NZ_SCALE", "packed_row"]
 _PHYSICAL_STORAGE_FORMATS: tuple[PhysicalStorageFormat, ...] = (
-    *get_args(StorageFormat),
+    *STORAGE_FORMATS,
     "strided",
     "PA_NZ_SCALE",
     "packed_row",
@@ -474,6 +483,8 @@ _PHYSICAL_STORAGE_FORMAT_LOWER: Mapping[str, PhysicalStorageFormat] = MappingPro
     "bsnd_bnsd": "BNSD",
     "paged": "PA_BSND",
     "paged_kv": "PA_BSND",
+    "hnd": "PA_BNBD",
+    "lbhnc": "PA_BNBD",
     "tnd/pa_bbnd": "TND",
     "packed_k_plus_scale_suffix": "PACKED_LATENT",
     "packed_int8_bf16_rope_fp32_scale": "PACKED_LATENT",
@@ -507,7 +518,7 @@ class PhysicalTensorLayout:
     affine_version: Slot[int] = EMPTY_SLOT
 
     def __post_init__(self) -> None:
-        if type(self.storage_format) is not str or self.storage_format not in _PHYSICAL_STORAGE_FORMAT_BY_TOKEN:
+        if not is_format_token(self.storage_format) or self.storage_format not in _PHYSICAL_STORAGE_FORMAT_BY_TOKEN:
             raise ModelingError(f"invalid_physical_storage_format:{self.storage_format!r}")
         _require_dtype_code(self.dtype, "physical_tensor_layout_dtype")
 
@@ -538,6 +549,7 @@ _FOUR_BIT_PAYLOAD_DTYPES = frozenset({"fp4", "fp4_e2m1", "int4", "mxfp4", "mxfp4
 _STANDALONE_SCALE_PORTS = frozenset({
     "weight_scale", "weight_scales", "activation_scale", "activation_scales", "scale", "index_scales",
     "pertoken_scale", "per_token_scale", "mx_scale", "scale_b", "x2_scale", "antiquant_scale",
+    "descale_0", "descale_1",
 })
 _MX_SCALE_GROUP = 32
 _MX_SCALE_PACK = 2
@@ -585,6 +597,89 @@ def tensor_port_scale_demand(
     return Slot.of(SubgraphScaleDemand(port.port_name, dtype, "shard_local_requant", size, size, group))
 
 
+GMM_WEIGHT_SCALE_PORTS = (
+    "antiquant_scale", "weight_scale", "weight_scales", "scale", "scale_weight", "dequant_scale",
+    "x2_scale", "scale_b",
+)
+GMM_ACTIVATION_SCALE_PORTS = (
+    "activation_scale", "activation_scales", "per_token_scale", "pertoken_scale", "x_scale",
+    "scale_x", "x1_scale", "scale_a",
+)
+
+
+def zipf_active_experts(experts: int, assignments: float, tokens: int) -> float:
+    """Expected occupancy with harmonic per-token inclusion weights.
+
+    Saturate each expert's inclusion probability at one and redistribute the
+    remaining mass so a token contributes at most one row to any expert.
+    Tokens are independent; choices within a token need not be independent.
+    """
+    if not experts or assignments <= 0 or tokens <= 0:
+        return 0.0
+    mass = assignments / tokens
+    if mass >= experts:
+        return float(experts)
+    remaining = fsum(1 / rank for rank in range(1, experts + 1))
+    for rank in range(1, experts + 1):
+        scale = mass / remaining
+        if scale <= rank:
+            return rank - 1 + fsum(
+                1.0 if scale >= index else -expm1(tokens * log1p(-scale / index))
+                for index in range(rank, experts + 1)
+            )
+        mass -= 1
+        remaining -= 1 / rank
+    return float(experts)
+
+
+def estimated_group_rows(
+    assignments: int, tokens: int, banks: int, storage_banks: int, declared_active: int = 0,
+) -> tuple[tuple[int, ...], int]:
+    """Share the integerized occupancy of an unrouted GMM across data and scale planes."""
+    if banks <= 0 or storage_banks < banks:
+        raise ModelingError("grouped_matrix_invalid_bank_count")
+    tokens = tokens if tokens > 0 else max(1, assignments)
+    minimum = min(storage_banks, ceil(assignments / tokens))
+    if declared_active:
+        # The frontend already selected the assignment distribution. A
+        # fractional expectation still needs an integral number of banks.
+        if declared_active > storage_banks:
+            raise ModelingError(f"grouped_matrix_active_bank_overflow:{declared_active}:{storage_banks}")
+        banks = max(minimum, declared_active)
+    elif banks < storage_banks and banks < assignments:
+        # This view selects a strict subset, unlike a capacity capped at
+        # one possible distinct expert per assignment.
+        banks = max(minimum, banks)
+    elif storage_banks > 1 and assignments:
+        banks = max(minimum, round(zipf_active_experts(storage_banks, assignments, tokens)))
+    per_bank, tail = divmod(assignments, banks)
+    rows = (per_bank + 1,) * tail + (per_bank,) * (banks - tail) + (0,) * (storage_banks - banks)
+    return rows, minimum
+
+
+def _grouped_scale_rows(spec: MatrixKernelSpec, weight: TensorPortContract) -> tuple[int, ...]:
+    grouped = spec.grouped.value
+    if grouped.group_rows:
+        return grouped.group_rows
+    if grouped.routing.present:
+        return grouped.routing.value.per_expert_token_counts
+    if grouped.group_list:
+        if grouped.group_list_type == "count":
+            return grouped.group_list
+        if grouped.group_list_type == "cumsum":
+            ends = grouped.group_list
+            return tuple(b - a for a, b in zip((0, *ends[:-1]), ends, strict=True))
+        return ()
+    if (grouped.group_list_type == "key_value" or weight.port_name != "weight" or weight.producer_op_id
+            or len(weight.logical_shape) != 3 or len(weight.physical_shape) < 3
+            or (weight.logical_shape[1], weight.logical_shape[2]) not in {(spec.k, spec.n), (spec.n, spec.k)}):
+        return ()
+    count = weight.logical_shape[0]
+    return estimated_group_rows(
+        spec.m, grouped.routing_valid_tokens, count, max(count, weight.physical_shape[0]), grouped.declared_active_banks,
+    )[0]
+
+
 def invocation_tensor_scale_demand(
     spec: LeafKernelSpec, port: TensorPortContract, *, box: tuple[tuple[int, int], ...],
     full_shape: tuple[int, ...],
@@ -594,10 +689,7 @@ def invocation_tensor_scale_demand(
             and len(port.logical_shape) == 3 and not port.scales.expert_banks
             and isinstance(spec, MatrixKernelSpec) and spec.grouped.present):
         return demand
-    grouped = spec.grouped.value
-    rows = grouped.group_rows
-    if not rows and grouped.routing.present:
-        rows = grouped.routing.value.per_expert_token_counts
+    rows = _grouped_scale_rows(spec, port)
     if len(rows) != port.scale_shape[0]:
         return demand
     plane = demand.value
@@ -621,16 +713,13 @@ def implicit_weight_scale_demand(
     if (not isinstance(spec, MatrixKernelSpec) or weight.port_name != "weight"
             or not matrix_geometry_flops(spec)
             or weight.scale_dtype.strip().lower() not in {"", "none"}
-            or any(port.port_name in {"weight_scale", "weight_scales", "scale_b", "x2_scale", "scale"}
+            or any(port.port_name in {"weight_scale", "weight_scales", "scale_b", "x2_scale", "scale", "antiquant_scale"}
                    for port in kernel.input_ports)):
         return EMPTY_SLOT
     scale_dtype = spec.weight_scale_format.lower()
     if (spec.grouped.present and spec.dtype_b == "int8" and len(weight.logical_shape) == 3
             and scale_dtype in {"bf16", "fp16", "fp32"}):
-        grouped = spec.grouped.value
-        rows = grouped.group_rows or (
-            grouped.routing.value.per_expert_token_counts if grouped.routing.present else ()
-        )
+        rows = _grouped_scale_rows(spec, weight)
         banks = sum(count > 0 for count in rows) if rows else weight.logical_shape[0]
         size = ceil(banks * spec.n * dtype_bytes(scale_dtype))
         return Slot.of(SubgraphScaleDemand(
@@ -642,7 +731,7 @@ def implicit_weight_scale_demand(
     epilogue = spec.mx_quant
     group = epilogue.value.weight_scale_group_size if epilogue.present else 0
     if spec.grouped.present and len(weight.logical_shape) == 3:
-        active_banks = sum(row > 0 for row in spec.grouped.value.group_rows)
+        active_banks = sum(row > 0 for row in _grouped_scale_rows(spec, weight))
         if active_banks:
             weight = replace(weight, logical_shape=(active_banks, weight.logical_shape[1], weight.logical_shape[2]))
             box = tuple((0, dim) for dim in weight.logical_shape)
@@ -669,7 +758,22 @@ def _gemm_geometry_flops(spec: MatrixKernelSpec) -> int:
     if spec.variant == "dequant_swiglu_quant":
         return 0
     rows = sum(spec.grouped.value.group_rows) if spec.grouped.present and spec.grouped.value.group_rows else spec.m
-    return 2 * rows * spec.n * spec.k if min(rows, spec.n, spec.k) > 0 else 0
+    return 2 * spec.batch_groups * rows * spec.n * spec.k if min(rows, spec.n, spec.k) > 0 else 0
+
+
+def _prolog_geometry(spec: AttentionKernelSpec) -> tuple[int, int, int]:
+    """Logical down/up projections, BF16 absorption and projected elements."""
+    prolog = spec.prolog.value
+    rows = spec.query_tokens
+    latent = prolog.dsl_d_width or prolog.kv_lora_rank + prolog.qk_rope_head_dim
+    query = prolog.dsl_d_width or prolog.qk_nope_head_dim + prolog.qk_rope_head_dim
+    down = prolog.q_lora_rank + latent
+    up = spec.num_q_heads * query
+    projections = 2 * rows * (prolog.hidden_size * down + prolog.q_lora_rank * up)
+    absorption = 0 if prolog.dsl_d_width else (
+        2 * rows * spec.num_q_heads * prolog.qk_nope_head_dim * prolog.kv_lora_rank
+    )
+    return projections, absorption, rows * (down + up)
 
 
 def _attention_geometry_flops(spec: AttentionKernelSpec) -> int:
@@ -678,10 +782,8 @@ def _attention_geometry_flops(spec: AttentionKernelSpec) -> int:
     rows = sum(query for query, kv in spec.sequences if kv > 0) if spec.sequences else spec.query_tokens
     if spec.variant == "mla_prolog":
         if spec.prolog.present:
-            prolog = spec.prolog.value
-            reduction = prolog.q_lora_rank + prolog.kv_lora_rank + prolog.qk_rope_head_dim
-            if min(rows, prolog.hidden_size, reduction) > 0:
-                return 2 * rows * prolog.hidden_size * reduction
+            projections, absorption, _ = _prolog_geometry(spec)
+            return projections + absorption
         return 0
     return 2 * rows * spec.num_q_heads * spec.head_dim if min(rows, spec.num_q_heads, spec.head_dim) > 0 else 0
 
@@ -774,6 +876,13 @@ class PhysicalKernelOp:
             )
         for item in self.fused_expert_compute_dtypes:
             _require_optional_dtype_code(item, "fused_expert_compute_dtypes")
+
+    def carries_allreduce_shape(self) -> bool:
+        """HCCL may receive an extent in the caller's vector descriptor."""
+        abi = self.abi_binding
+        return (self.spec.kind == "vector_norm" and abi.launch_path == "hccl"
+                and abi.implementation_id == "allreduce" and abi.aclnn_symbol in {"HcclAllReduce", "HcclAllreduce"}
+                and not self.spec.vector_terms.present and not self.spec.affine_transfer.present)
 
     def validate_executable_abi(self, *, allow_ideal: bool = False) -> ResolvedAbiCapability:
         """Require a concrete ABI before passing this op to typed replay."""
@@ -880,17 +989,11 @@ class _KernelWorkBudget:
 def _attention_budget(kernel: PhysicalKernelOp, spec: AttentionKernelSpec, budget: _KernelWorkBudget) -> None:
     if spec.variant == "mla_prolog":
         if spec.prolog.present:
-            prolog = spec.prolog.value
-            latent = prolog.dsl_d_width or prolog.kv_lora_rank + prolog.qk_rope_head_dim
-            query = prolog.dsl_d_width or prolog.qk_nope_head_dim + prolog.qk_rope_head_dim
-            rows = spec.query_tokens
-            budget.add("matrix_mac", spec.query_dtype, 2 * rows * (
-                prolog.hidden_size * (prolog.q_lora_rank + latent) + prolog.q_lora_rank * spec.num_q_heads * query
-            ))
-            if not prolog.dsl_d_width:
-                budget.add("matrix_mac", "bf16", 2 * rows * spec.num_q_heads * prolog.qk_nope_head_dim * prolog.kv_lora_rank)
+            projections, absorption, projected = _prolog_geometry(spec)
+            budget.add("matrix_mac", spec.query_dtype, projections)
+            if absorption:
+                budget.add("matrix_mac", "bf16", absorption)
             if spec.query_dtype == "int8":
-                projected = rows * (prolog.q_lora_rank + latent + spec.num_q_heads * query)
                 budget.add("matrix_epilogue", spec.output_dtype, projected * int8_dequant_ops_per_output(spec.output_dtype))
                 budget.transition("int32", spec.output_dtype)
             alu, reduce, sfu = prolog_vector_work(spec)
@@ -1439,7 +1542,7 @@ def _kernel_work_budget(kernel: PhysicalKernelOp) -> _KernelWorkBudget:
                 budget.transition(src_dt, dst_dt)
             return budget
         budget.add("matrix_mac", spec.compute_dtype, _gemm_geometry_flops(spec))
-        elements = spec.m * spec.n
+        elements = spec.batch_groups * spec.m * spec.n
         epilogue_ops = round(elements * kernel.matrix_epilogue_ops_per_element)
         accumulator = "fp32"
         if spec.compute_dtype in {"int8", "int4"}:
@@ -1487,6 +1590,12 @@ def _kernel_work_budget(kernel: PhysicalKernelOp) -> _KernelWorkBudget:
             budget.add("attention_qk", spec.head_weight_dtype, cube)
             budget.vector(spec.query_dtype, sort=round(vector))
             return budget
+        if spec.quant_v2_vector_reduction:
+            # Per-head query descale, ReLU, weight and reduction, including
+            # the final key descale. Each requested slot needs one index.
+            vector = 4 * pairs * spec.index_heads + spec.query_tokens * spec.topk_items
+            budget.vector(spec.query_dtype, sort=vector)
+            return budget
         sort_dtype = spec.sort_dtype.value_or(spec.query_dtype)
         if spec.selection_scan_rows.present:
             budget.vector(sort_dtype, sort=index_score_selection_work(
@@ -1500,7 +1609,10 @@ def _kernel_work_budget(kernel: PhysicalKernelOp) -> _KernelWorkBudget:
     elif spec.kind == "moe_routing":
         _moe_routing_budget(kernel, spec, budget)
     elif spec.kind == "vector_norm":
-        _vector_budget(kernel, spec, budget)
+        # An HCCL shape describes a wire payload. Its reducer supplies
+        # hccl_reduce_elements, independent of any Vector normalization.
+        if not kernel.carries_allreduce_shape():
+            _vector_budget(kernel, spec, budget)
     elif spec.kind == "cache_commit":
         if (spec.state_plane == "index_k" and spec.index_write_kind == "scatter"
                 and kernel.logical_attrs.kv_plane_count == Slot.of(1)):
@@ -1555,7 +1667,7 @@ def _kernel_work_budget(kernel: PhysicalKernelOp) -> _KernelWorkBudget:
 
 def _scale_operand(port: TensorPortContract) -> str:
     name = port.port_name.rsplit(":", 1)[-1]
-    if name.startswith(("weight", "shared_weight")) or name in {"scale_b", "x2_scale", "antiquant_scale"}:
+    if name.startswith(("weight", "shared_weight")) or name in {"scale_b", "x2_scale", "antiquant_scale", "descale_0", "descale_1"}:
         return "weight"
     return "activation"
 
@@ -1567,10 +1679,7 @@ def _scale_capacity(
     weight = _scale_operand(port) == "weight"
     rows: tuple[int, ...] = ()
     if weight and spec.kind == "matrix" and spec.grouped.present:
-        grouped = spec.grouped.value
-        rows = grouped.group_rows or (
-            grouped.routing.value.per_expert_token_counts if grouped.routing.present else ()
-        )
+        rows = _grouped_scale_rows(spec, port)
     elif spec.kind == "moe_dispatch" and spec.routing.present and port.port_name in {"weight1", "weight2"}:
         rows = spec.routing.value.per_expert_token_counts
     scaled = invocation_tensor_scale_demand(kernel.spec, port, box=(), full_shape=())
@@ -1605,6 +1714,14 @@ def _scale_capacity(
     if port.port_name in _STANDALONE_SCALE_PORTS:
         group = (spec.quant_group_size if spec.kind == "vector_norm" else
                  spec.k if spec.kind == "matrix" and weight else 0)
+        if port.port_name in {"descale_0", "descale_1"}:
+            if (spec.kind != "attention" or spec.variant != "mla_prolog" or not spec.prolog.present
+                    or kernel.abi_binding.abi_id != "MlaPreprocess" or port.dtype != "fp32"):
+                return None
+            # Fused Wdqkv and Wuq use separate FP32 per-channel scales
+            # over their respective input reduction lengths.
+            prolog = spec.prolog.value
+            group = prolog.hidden_size if port.port_name == "descale_0" else prolog.q_lora_rank
         packed = port.dtype in _E8M0_DTYPES
         if packed and spec.kind == "matrix" and spec.mx_quant.present and weight:
             group = spec.mx_quant.value.weight_scale_group_size
@@ -1659,6 +1776,29 @@ def _kernel_claims(
             operand = _scale_operand(port)
             producer = port.producer_op_id or kernel.occurrence_key[-1]
             name = port.port_name if operand == "weight" or port.onchip_ub_resident else operand
+            if prolog.present and port.port_name in {"descale_0", "descale_1"}:
+                # MlaPreprocess packs KV before Q in Wdqkv. Preserve the
+                # original logical bindings with disjoint byte ranges so a
+                # short Q plane can never borrow the already consumed KV part.
+                plane, available = capacity
+                p = prolog.value
+                if port.port_name == "descale_0":
+                    projections: tuple[tuple[str, int], ...] = (("weight_dkv_kr", p.kv_lora_rank + p.qk_rope_head_dim),
+                                   ("weight_dq", p.q_lora_rank))
+                elif spec.kind == "attention":
+                    projections = (("weight_uq_qr", spec.num_q_heads * (p.qk_nope_head_dim + p.qk_rope_head_dim)),)
+                else:
+                    raise ModelingError("prolog_scale_requires_attention")
+                offset = 0
+                for projection, width in projections:
+                    length = width * int(dtype_bytes(port.dtype))
+                    supplied = max(0, min(length, available - offset, port.payload_bytes - offset))
+                    if supplied:
+                        view = replace(plane, required_logical_scale_bytes=length, required_physical_scale_bytes=length,
+                                       address_runs=(RegionAddressRun(offset, length, 1, supplied),))
+                        planes.setdefault((operand, producer, projection), (view, supplied))
+                    offset += length
+                continue
             if prolog.present and operand == "activation":
                 if direction == "input" and port.logical_shape[-1:] == (prolog.value.hidden_size,):
                     name = "token_x"
@@ -1950,6 +2090,8 @@ class SealedDiePhysics:
     service_class: int
     arch_preset: str
     l2_capacity_bytes: int
+    raw_l2_bytes: int
+    write_allocate: bool
     memory_access: Slot[ReplayPhysicsRecord]
     stars: Slot[ReplayStars]
 
@@ -1961,6 +2103,8 @@ class SealedDiePhysics:
             "service_class": encode(self.service_class),
             "arch_preset": encode(self.arch_preset),
             "l2_capacity_bytes": encode(self.l2_capacity_bytes),
+            "raw_l2_bytes": encode(self.raw_l2_bytes),
+            "write_allocate": encode(self.write_allocate),
             "memory_access": encode(self.memory_access),
             "stars": encode(self.stars),
         }
@@ -2188,7 +2332,10 @@ def _validate_live_occurrences(
                    if (parent := (replica, stage, rank, port.producer_op_id)) in by_key}
         for dep in (*kernel.data_deps, *kernel.control_deps):
             local = replica, stage, rank, dep
-            lineage.update((local,) if local in by_key else by_id.get((replica, dep), ()))
+            if local in by_key:
+                lineage.add(local)
+            elif (replica, dep) in by_id:
+                lineage.update(by_id[replica, dep])
         parents[key] = lineage
     roots = set(logical_roots)
     pending = [key for key, kernel in by_key.items() if (key[0], key[-1]) in roots or any(
@@ -2215,9 +2362,17 @@ class StructuralAliasWitness:
     address_runs: tuple[RegionAddressRun, ...]
     dtype: DTypeCode
     logical_shape: tuple[int, ...]
+    boundary_input: Slot[TensorSpec] = EMPTY_SLOT
 
     def __post_init__(self) -> None:
         _require_dtype_code(self.dtype, "structural_alias_witness_dtype")
+        if self.boundary_input.present:
+            tensor = self.boundary_input.value
+            replica, stage, die, _ = self.occurrence
+            if (self.producer != (replica, stage, die, "analysis_input") or tensor.name != self.producer_port
+                    or tensor.dtype != self.dtype or not tensor.shape or min(tensor.shape) < 1
+                    or tensor.logical_bytes != ceil(prod(tensor.shape) * dtype_bytes(tensor.dtype))):
+                raise ModelingError("invalid_structural_alias_boundary_input")
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -2225,6 +2380,7 @@ class StructuralAliasWitness:
             "producer_port": encode(self.producer_port), "port": encode(self.port),
             "payload_bytes": encode(self.payload_bytes), "address_runs": encode(self.address_runs),
             "dtype": encode(self.dtype), "logical_shape": encode(self.logical_shape),
+            "boundary_input": encode(self.boundary_input),
         }
 
 
@@ -2237,12 +2393,13 @@ def _structural_claim(
     witness = witnesses[source, name]
     producer, port_name = witness.producer, witness.producer_port
     seen = {source}
+    parent = witness
     while (producer, port_name) in witnesses and producer not in seen:
         seen.add(producer)
         parent = witnesses[producer, port_name]
         producer, port_name = parent.producer, parent.producer_port
     parent_kernel = kernels.get(lineage.get(producer) or producer)
-    backing = 0
+    backing = parent.boundary_input.value.logical_bytes if parent.boundary_input.present else 0
     if parent_kernel is not None:
         backing = max((
             port.physical_bytes for port in parent_kernel.output_ports if port.port_name == port_name
@@ -2256,6 +2413,28 @@ def _structural_claim(
         entry.source_id, entry.semantic_role, payload_bytes=witness.payload_bytes, address_runs=witness.address_runs,
         payload_dtype=witness.dtype, payload_shape=Slot.of(witness.logical_shape),
     )
+
+
+_REALIZED_PLAN_DIGEST_CACHE_SIZE = 16
+
+
+@_bounded_lru_cache(_REALIZED_PLAN_DIGEST_CACHE_SIZE)
+def _realized_plan_digest(key: _IdentityKey[PhysicalKernelPlan]) -> str:
+    plan = key.value
+    envelope = plan.execution_envelope
+    if envelope.present and (
+        envelope.value.logical_admission_sha256 or envelope.value.logical_graph_payload_sha256
+    ):
+        envelope = Slot.of(replace(
+            envelope.value, logical_admission_sha256="", logical_graph_payload_sha256="",
+        ))
+    normalized = replace(
+        plan,
+        logical_graph_sha256="",
+        resolved_deployment_sha256="",
+        execution_envelope=envelope,
+    )
+    return canonical_sha256(normalized)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2508,8 +2687,13 @@ class PhysicalKernelPlan:
             raise ModelingError("physical_port_binding_bijection_mismatch")
 
     @property
+    def realized_execution_sha256(self) -> str:
+        """Canonical digest of realized physical execution, excluding unexecuted request metadata."""
+        return _realized_plan_digest(_IdentityKey(self))
+
+    @property
     def physical_plan_sha256(self) -> str:
-        return cached_canonical_sha256(self)
+        return self.realized_execution_sha256
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         fields = {

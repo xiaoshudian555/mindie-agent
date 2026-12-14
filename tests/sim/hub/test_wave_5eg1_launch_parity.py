@@ -182,9 +182,9 @@ def test_kimi_pcp2_float_sparse_mla_publishes_output_only():
 @pytest.mark.parametrize(("enabled", "launch"), [(False, "RecurrentKda"), (True, "_kda_recoverssm_verify_kernel")])
 def test_kimi_recover_ssm_launch_follows_typed_switch(enabled, launch):
     case = compose_case("kimi-k3.1", _A3, options={
-        "layers": 1, "quant": "bf16", "spec_method": "ngram", "mtp_proposal_tokens": 2, "recover_ssm": enabled,
+        "layers": 1, "quant": "bf16", "spec_method": "ngram", "mtp_proposal_tokens": 2, "recover_ssm": not enabled,
     })
-    runtime = replace(case.runtime, metadata=(*case.runtime.metadata, ("recover_ssm", not enabled)))
+    runtime = replace(case.runtime, recover_ssm=enabled)
     spine = CanonicalOriginSpine(replace(case, runtime=runtime))
     view = RequestView("req", 3, 256, True, "decode", state_slot=Slot.of(1),
                        draft_proposal_tokens=2, draft_advanced_tokens=2)

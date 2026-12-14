@@ -12,7 +12,7 @@
 
 [Role] Define immutable, domain-typed primitive parameter dataclasses, sharding
   descriptors, and emitted SSA record containers shared by ``ssa.infer``,
-  ``ssa.bridge``, and ``ssa_builder``.
+  ``ssa.assemble``, and ``ssa_builder``.
 [Invariants] Zero legacy parallel-shape pass-through fields; every parameter
   contract carries only domain semantics, typed layouts, or kernel declarations.
 [Timeouts & Locks] Pure frozen dataclass definitions; no I/O or locks.
@@ -50,16 +50,12 @@ from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
 _DEFAULT_MX_GROUP_SIZE = 32
 _DEFAULT_MX_SCALE_PACK = 2
 _DEFAULT_MATRIX_SPLIT_ALIGNMENT = 16
-_DYNAMIC_QUANT_OPS_PER_ELEMENT = 4
-_NORM_OPS_PER_ELEMENT = 5
-_RESIDUAL_NORM_OPS_PER_ELEMENT = 6
 _VALID_ELEMENT_BIT_WIDTHS = frozenset({1, 2, 4, 8, 16, 32, 64})
 _DEFAULT_OUTPUT_PORT, _PAYLOAD_PORT, _SCALES_PORT = PortName("output"), PortName("payload"), PortName("activation_scales")
 _RESIDUAL_PORT, _VIEW_PORT, _ELEMENTWISE_FAMILY = PortName("residual"), PortName("src"), OpFamilyId("elementwise")
 _LSE_PORT, _SPARSE_INDICES_PORT, _SPARSE_VALUES_PORT = PortName("lse"), PortName("sparse_indices"), PortName("sparse_values")
 _SCORES_PORT, _WEIGHT_PORT = PortName("scores"), PortName("weight")
 _GDN_DEFAULT_GATING_PORTS = (PortName("g"), PortName("beta"))
-_SINGLE_BLOCK_LAUNCH_SHAPE = (1,)
 _FP32_VARIANCE_TREE = op_semantics.ReductionTreeSpec(
     (-1,), op_semantics.ReductionOrderKind.PAIRWISE_TREE, 1, DTypeCode.FP32,
     op_semantics.RoundingMode.RNE, op_semantics.SaturationMode.IEEE_OVERFLOW,

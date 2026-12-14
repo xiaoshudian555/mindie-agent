@@ -16,6 +16,7 @@ import pytest
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
+from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.schema.stack import compute_model_checkpoint_fingerprint
 from mindie_agent.sim.schema.step import OriginStepRow, StepEvaluation, StepRequest
 from mindie_agent.sim.schema.workload import RequestView
@@ -60,7 +61,7 @@ def test_qwen38_flash_next_binds_gbsa_metadata(hardware: str, quant: str) -> Non
     # and runs a single fused QSA index_qk_proj (index_wq, no separate index_wk).
     decode_result = _decode_step("qwen3.8-flash-next", hardware, quant)
     assert not [row for row in decode_result.operators if row.implementation == "gbsa_metadata"]
-    op_ids = {row.op_spec.value.op_id for row in decode_result.operators if row.op_spec.present}
+    op_ids = {row.occurrence.op_id for row in decode_result.operators}
     assert any(op_id.endswith(".index_wq") for op_id in op_ids)
     assert not any(op_id.endswith(".index_wk") for op_id in op_ids)
 
@@ -70,6 +71,12 @@ def test_qwen38_flash_next_binds_gbsa_metadata(hardware: str, quant: str) -> Non
         RequestView(request_id="r1", phase="decode", q_len=2, context=_PROMPT_TOKENS, samples=1),
     )
     mixed_result = _decode_step("qwen3.8-flash-next", hardware, quant, requests=mixed_requests)
+    mixed_inv = CanonicalOriginSpine(mixed_result.effective_case.value).resolve_invocation(mixed_result.request)
+    logical_by_key = {
+        (rep, node.op_id): node
+        for rep, rank_nodes in mixed_inv.logical_graph.nodes_by_rank
+        for node in rank_nodes
+    }
     metadata = [row for row in mixed_result.operators if row.implementation == "gbsa_metadata"]
     assert metadata
     for row in metadata:
@@ -78,7 +85,8 @@ def test_qwen38_flash_next_binds_gbsa_metadata(hardware: str, quant: str) -> Non
         assert abi.aclnn_symbol == symbols.GenericBlockSparseAttentionMetadata
         assert abi.abi_available and abi.abi_verification_basis == "verified_shipping"
 
-        call = row.op_spec.value.execution.lowering.metadata_call.value
+        logical_node = logical_by_key[row.occurrence.replica, row.occurrence.op_id]
+        call = logical_node.execution.lowering.metadata_call.value
         assert tuple((port.port.value, port.dtype.value) for port in call.inputs) == (
             ("sparse_block_idx", "int32"), ("sparse_block_count", "int32"),
         )

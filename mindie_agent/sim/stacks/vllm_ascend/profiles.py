@@ -58,6 +58,7 @@ from mindie_agent.sim.feature_mechanisms import (
 )
 from mindie_agent.sim.hub.abi_resolver import is_shipping_abi_available
 from mindie_agent.sim.hub.feature_resolver import FeatureMechanismResolver
+from mindie_agent.sim.hub.hardware_env import decode_hccl_expansion_mode
 from mindie_agent.sim.ir.total_values import (
     EMPTY_SLOT,
     JsonNull,
@@ -142,9 +143,7 @@ def normalize_canonical_model(model_or_name: ModelSpec | str) -> str:
 
 def resolve_model_type(model: ModelSpec) -> str:
     """Extract declared HF ``model_type`` metadata without model-name heuristics."""
-    catalog_type = _model_label(model.catalog_facts, "model_type")
-    source_type = _model_label(model.metadata, "source_model_type")
-    return (catalog_type or source_type or _model_label(model.metadata, "model_type")).strip().lower()
+    return (model.fact_model_type or model.source_model_type).strip().lower()
 
 
 def _model_label(entries: tuple[tuple[str, JsonValue], ...], field: str) -> str:
@@ -283,6 +282,7 @@ def shipping_collective_policy(
             "executor": "ccu_sched",
             "fabric": "ub_direct",
             "oneshot_active": True,
+            "provenance": "stack_policy",
         })
     if arch_norm == "a3":
         return Slot.of({
@@ -292,6 +292,7 @@ def shipping_collective_policy(
             "executor": "aiv",
             "fabric": "hccs_sw",
             "oneshot_active": True,
+            "provenance": "stack_policy",
         })
     if arch_norm == "a2":
         return Slot.of({
@@ -301,6 +302,7 @@ def shipping_collective_policy(
             "executor": "aiv",
             "fabric": "hccs_8p_roce",
             "oneshot_active": True,
+            "provenance": "stack_policy",
         })
     return Slot()
 
@@ -379,6 +381,7 @@ def simulation_config(
     *,
     role: Slot[str] = EMPTY_SLOT,
     model: Slot[ModelSpec] = EMPTY_SLOT,
+    hccl_op_expansion_mode: Slot[str | int] = EMPTY_SLOT,
 ) -> JsonObject:
     """Derive vLLM-Ascend runtime defaults purely from structural ``ModelSpec``, hardware, and role."""
     if not str(sku or "").strip():
@@ -393,9 +396,21 @@ def simulation_config(
     spec = model if model.present else _load_structural_model(Slot.of(model_or_key))
     caps = extract_model_capabilities(spec.value if spec.present else None, arch=hw)
     coll = shipping_collective_policy(hw, role=Slot.of(role_norm), model=spec)
+    coll_obj: JsonObject = dict(coll.value) if coll.present else {}
+    if hccl_op_expansion_mode.present:
+        raw_exp = hccl_op_expansion_mode.value
+        if str(raw_exp).strip().upper() not in {"", "UNSPECIFIED", "0"}:
+            mode_val, forced_only = decode_hccl_expansion_mode(raw_exp, hw)
+            coll_obj.update(
+                process_env_mode=mode_val,
+                executor=mode_val.lower(),
+                oneshot_active=mode_val in {"AIV", "CCU_SCHED", "CCU_MS"},
+                provenance="env_explicit",
+                forced_only=forced_only,
+            )
     env: JsonObject = {"VLLM_USE_V1": "1"}
-    if coll.present and coll.value.get("process_env_mode"):
-        env["HCCL_OP_EXPANSION_MODE"] = str(coll.value["process_env_mode"])
+    if coll_obj.get("process_env_mode"):
+        env["HCCL_OP_EXPANSION_MODE"] = str(coll_obj["process_env_mode"])
 
     has_latent_mla_rope = bool(
         spec.present and any(
@@ -424,7 +439,7 @@ def simulation_config(
         tutorial_flags["kv_cache_dtype"] = "int8"
     mso = bool(caps["has_moe"] and caps["has_shared_expert"])
     engram_offload = spec.present and spec.value.engram.present
-    allocator = _model_label(spec.value.metadata, "cache_allocator") if spec.present else ""
+    allocator = spec.value.cache_policy.cache_allocator if spec.present else ""
     kv_block_size: Slot[int] = EMPTY_SLOT
     if allocator == "paired_sfa":
         kv_block_size = Slot.of(PAIRED_SFA_DOC_BLOCK_SIZE)
@@ -466,7 +481,7 @@ def simulation_config(
         "tutorial_flags": tutorial_flags,
         "mla_prolog_enabled": str(env.get("VLLM_ASCEND_ENABLE_MLAPO", "")).strip().lower()
         not in {"0", "false", "no"},
-        "shipping_collective_policy": coll.value if coll.present else JsonNull.NULL,
+        "shipping_collective_policy": coll_obj if coll_obj else JsonNull.NULL,
         "source": "structural_vllm_ascend_defaults",
     }
 

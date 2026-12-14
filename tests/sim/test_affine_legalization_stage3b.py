@@ -37,17 +37,16 @@ from mindie_agent.sim.ir.affine_legalize import (
 from mindie_agent.sim.ir.bindings import DTypeCode, SortedLabels
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.frontend.index_pool_builders import (
-    producer as analytic_keypool_producer,
+    producer_logical as analytic_keypool_producer,
 )
-from mindie_agent.sim.prediction.frontend.mla_tensor_declarations import _MlaBuilder
+from mindie_agent.sim.prediction.frontend.mla_head_builders import LogicalMlaBuilder
 from mindie_agent.sim.prediction.frontend.native_index_pool_builders import (
     prepare_model,
 )
 from mindie_agent.sim.prediction.frontend.native_index_pool_builders import (
-    producer as keypool_producer,
+    producer_logical as keypool_producer,
 )
 from mindie_agent.sim.prediction.operators.vector.leaf import VectorPhysicsKernel
-from mindie_agent.sim.prediction.rewrite import RankOps
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.parallel import ParallelSpec
@@ -430,22 +429,26 @@ def test_quantized_indexer_guard7_and_keypool_rollback_fp32_output() -> None:
         RequestView("r1", _ROLLBACK_Q_LEN, _ROLLBACK_CONTEXT, True, "decode"),
     )
     padded_tokens = sum(view.q_len for view in views)
-    builder = _MlaBuilder("s0.l3", plan, 0, views, prepared, "decode")
-    hidden = builder.work("norm1", (), (padded_tokens, prepared.hidden_size), dtype="bf16")
-    keypool_producer(
-        builder, source=hidden, views=views, plan=plan, model=prepared,
-        quant=prepared.quant.value, padded_tokens=padded_tokens,
+    builder = LogicalMlaBuilder("s0.l3", plan, 0, views, prepared, "decode")
+    hidden = builder.vector(
+        "norm1", (), padded_tokens * prepared.hidden_size, 0.0,
+        shape=Slot.of((padded_tokens, prepared.hidden_size)),
     )
-    index_norm = next(op for op in builder.ops if op.op_id == "s0.l3.index_norm")
-    assert index_norm.dtype == "fp32"
+    kp_nodes = keypool_producer(
+        prefix=builder.prefix, common=builder.common, model=prepared, builder_quant=builder.quant,
+        source=hidden, views=views, plan=plan, quant=prepared.quant.value, padded_tokens=padded_tokens,
+    )[0]
+    builder.extend(kp_nodes)
+    index_norm = next(op for op in builder.nodes if op.op_id == "s0.l3.index_norm")
+    assert index_norm.logical_outputs[0].dtype == DTypeCode.FP32
     assert len(index_norm.ports.affine_realizations) == 1
     assert index_norm.ports.affine_realizations[0].required_dtype == DTypeCode.FP32
-    assert not any("index_norm_output" in op.op_id for op in builder.ops)
+    assert not any("index_norm_output" in op.op_id for op in builder.nodes)
     for role in ("key", "gate"):
-        rollback_proj = next(op for op in builder.ops if op.op_id == f"s0.l3.cann_keypool_rollback_{role}")
+        rollback_proj = next(op for op in builder.nodes if op.op_id == f"s0.l3.cann_keypool_rollback_{role}")
         assert len(rollback_proj.ports.tensor_outputs) == 1
         assert rollback_proj.ports.tensor_outputs[0].shape == Slot.of((padded_tokens, plan.index_dim))
-    rank_inputs = _rank_inputs(RankOps(0, tuple(builder.ops)))
+    rank_inputs = _rank_inputs(0, tuple(builder.nodes))
     cast_transfer = rank_inputs.affine.transfers["s0.l3.index_norm.affine.before.output.0"]
     assert cast_transfer.kind == "Cast"
     assert cast_transfer.source.shape == (padded_tokens, plan.index_dim)
@@ -467,16 +470,22 @@ def test_analytic_index_pool_honors_native_layer_norm_without_unsliced_cast() ->
     padded_tokens = sum(view.q_len for view in views)
     for model in (base_model, prepared):
         plan = next(layer for layer in model.layer_plans if layer.index_kpool > 1)
-        builder = _MlaBuilder("s0.l3", plan, 0, views, model, "decode")
-        hidden = builder.work("norm1", (), (padded_tokens, model.hidden_size), dtype="bf16")
-        analytic_keypool_producer(
-            builder, source=hidden, views=views, plan=plan, model=model,
-            quant=model.quant.value, padded_tokens=padded_tokens,
+        builder = LogicalMlaBuilder("s0.l3", plan, 0, views, model, "decode")
+        hidden = builder.vector(
+            "norm1", (), padded_tokens * model.hidden_size, 0.0,
+            shape=Slot.of((padded_tokens, model.hidden_size)),
         )
-        index_norm = next(op for op in builder.ops if op.op_id == "s0.l3.index_norm")
+        kp_nodes = analytic_keypool_producer(
+            prefix=builder.prefix, stage=builder.common["stage"], layer=builder.common["layer"],
+            requests=builder.common["requests"], phase=builder.common["phase"], source=hidden,
+            views=views, plan=plan, model=model, quant=model.quant.value, matmul_quant=builder.quant,
+            padded_tokens=padded_tokens,
+        )[0]
+        builder.extend(kp_nodes)
+        index_norm = next(op for op in builder.nodes if op.op_id == "s0.l3.index_norm")
         assert len(index_norm.ports.affine_realizations) == 1
         assert index_norm.ports.affine_realizations[0].required_dtype == ""
-        rank_inputs = _rank_inputs(RankOps(0, tuple(builder.ops)))
+        rank_inputs = _rank_inputs(0, tuple(builder.nodes))
         assert not any(
             op_id.startswith("s0.l3.index_norm.affine.") or transfer.kind == "Cast"
             for op_id, transfer in rank_inputs.affine.transfers.items()

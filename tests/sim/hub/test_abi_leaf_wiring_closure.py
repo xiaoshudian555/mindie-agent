@@ -40,9 +40,8 @@ from mindie_agent.sim.ir.leaf_specs import (
     PagedAttentionParams,
     VectorNormKernelSpec,
 )
-from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_contracts import OpShardingContract
-from mindie_agent.sim.ir.op_domain_contracts import LogicalOpAttributes
 from mindie_agent.sim.ir.op_execution_contracts import OpAttentionContract
 from mindie_agent.sim.ir.physical_plan import HcclCommGroup, PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
@@ -58,7 +57,6 @@ from mindie_agent.sim.prediction.operators.triton import (
 )
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.step import StepRequest
 from scripts.ci import check_sim_abi_leaf_closure as gate
 from scripts.ci.check_sim_abi_leaf_closure import _tensor, triton_witness
@@ -118,7 +116,7 @@ def test_triton_leaf_derives_rope_and_rejects_invalid_geometry():
     with pytest.raises(ModelingError, match="triton_geometry_tensor_required:.*cos_sin_cache"):
         _program(replace(op, inputs=op.inputs[:-1]), hw)
     def source(width):
-        return attrs.with_execution(replace(attrs.execution, attention=OpAttentionContract(rotary_dim=Slot.of(width))))
+        return replace(attrs, execution=replace(attrs.execution, attention=OpAttentionContract(rotary_dim=Slot.of(width))))
 
     with pytest.raises(ModelingError, match="triton_invalid_rotary_geometry"):
         _bind_triton_profile(op, source(63))
@@ -199,8 +197,7 @@ def test_softplus_and_fused_gdn_have_distinct_vector_routes():
     policy = StackBindingPolicy("raw-eager", "decode", "colocated")
     resolver = abi_resolver.DefaultAbiCapabilityResolver()
     snapshot = abi_resolver.load_cann_abi_snapshot("A5")
-    node = LogicalOpNode("softplus", "elementwise", 0, "decode", (), (), (), (), "",
-                         logical_attrs=LogicalOpAttributes(source_recipe=Slot.of("gate_alpha_softplus")))
+    node = LogicalOpNode("softplus", "softplus", 0, "decode", (), (), (), (), "")
     abi = resolver.resolve_abi(logical_op=node, hw=hw, cann_abi_snapshot=snapshot, stack_policy=policy,
                                quant_binding=quant, requested_layout="ND")
     assert abi.implementation_id == "aclnnSoftplus"
@@ -210,7 +207,7 @@ def test_softplus_and_fused_gdn_have_distinct_vector_routes():
     assert any(stage.stage_id == "sfu" and stage.work.total_aiv_ops == 128 for stage in program.stages)
     registry = DefaultLeafFamilyRegistry()
     gating_recipe = "ascend_gdn_decode_gating"
-    call = abi_resolver._Call(replace(node, logical_attrs=LogicalOpAttributes(source_recipe=Slot.of(gating_recipe))), "A5", quant,
+    call = abi_resolver._Call(replace(node, semantic_kind="gdn_gating"), "A5", quant,
                               "ND", policy, Slot(), frozenset())
     (gating,), _ = abi_resolver._candidates(call, Slot())
     assert gating.implementation == "fused_gdn_gating_kernel"
@@ -221,8 +218,7 @@ def test_softplus_and_fused_gdn_have_distinct_vector_routes():
 def test_engram_resolves_and_replays_the_broadcast_abi():
     hw = resolve_hardware_env("a5")
     quant = LayerQuantBinding(0, "bf16", "bf16", "bf16", "bf16", DTypeCode.BF16, "stack_default")
-    node = LogicalOpNode("engram", "engram_broadcast", 0, "decode", (), (), (), (), "",
-                         logical_attrs=LogicalOpAttributes(source_recipe=Slot.of("catalog_engram_tp_broadcast")))
+    node = LogicalOpNode("engram", "engram_broadcast", 0, "decode", (), (), (), (), "")
     tier = hw.fabric.value.resolve_tier_for_group(2, spans_packages=False, spans_nodes=False, spans_pods=False)
     group = HcclCommGroup("tp:0,1", (0, 1), "HCCS", fabric_tier=tier.tier, link_semantics=tier.semantics)
     shape = (8, 128)
@@ -232,20 +228,24 @@ def test_engram_resolves_and_replays_the_broadcast_abi():
     spine = CanonicalOriginSpine(parse_case(case))
     graph = spine.build_logical_graph(request, spine.resolve_environment(request))
     snapshot = abi_resolver.load_cann_abi_snapshot("A5")
-    op_spec = OpSpec("engram", "engram_broadcast", "decode", 0, 0, (), shape, shape, shape, shape,
-                     recipe="catalog_engram_tp_broadcast", dtype="bf16", link_bytes=payload.payload_bytes,
-                     sharding=OpShardingContract(group_axis=Slot.of(AxisName("tp"))))
+    engram_tensor = TensorSpec("payload", shape, DTypeCode.BF16, payload.payload_bytes)
+    engram_node = replace(
+        node,
+        logical_inputs=(engram_tensor,),
+        logical_outputs=(engram_tensor,),
+        sharding=OpShardingContract(group_axis=Slot.of(AxisName("tp")), wire_bytes=Slot.of(float(payload.payload_bytes))),
+    )
     port = _declared_abi_port("payload", "bf16", shape)
-    query = _abi_query(node, hw, snapshot, graph, Slot.of(group), (port,), (port,),
-                       op_spec, {"engram": op_spec})
+    query = _abi_query(engram_node, hw, snapshot, graph, Slot.of(group), (port,), (port,),
+                       {"engram": engram_node})
     assert query.value.graph_motif == "catalog_engram_tp_broadcast"
     abi = abi_resolver.DefaultAbiCapabilityResolver().resolve_abi(
-        logical_op=node, hw=hw, cann_abi_snapshot=snapshot,
+        logical_op=engram_node, hw=hw, cann_abi_snapshot=snapshot,
         stack_policy=StackBindingPolicy("raw-eager", "decode", "colocated"),
         quant_binding=quant, requested_layout="ND", abi_query=query,
     )
     assert (abi.implementation_id, abi.aclnn_symbol, abi.launch_path) == ("engram_broadcast", "HcclBroadcast", "hccl")
-    spec = _kernel_spec(op_spec, graph, abi, (), comm_group=Slot.of(group))
+    spec = _kernel_spec(engram_node, graph, abi, (), comm_group=Slot.of(group))
     assert isinstance(spec, CollectiveKernelSpec) and spec.collective == "broadcast"
     op = _op("engram_broadcast", spec,
              symbol="HcclBroadcast", launch="hccl", inputs=(payload,), outputs=(payload,), group=Slot.of(group))

@@ -32,6 +32,7 @@ from .bindings import (
     RateUnitScope,
     ResourceKey,
     cached_canonical_sha256,
+    is_format_token,
 )
 from .leaf_linkage import (
     CaptureAndCalibrationLineage,
@@ -109,6 +110,7 @@ ExtendedPipeName = Literal[
     "ub_write_bytes",
     "pipe_s_issue",
     "simt_ops",
+    "sdma",
     "h2d_dma",
     "d2h_dma",
     "offload_ssd",
@@ -172,7 +174,7 @@ _AIV_EXTENDED_PIPES = frozenset({
     "ub_copy", "pipe_v_lanes", "pipe_v_issue", "ub_read_bytes", "ub_write_bytes",
     "pipe_s_issue", "simt_ops",
 })
-_FABRIC_CORE_PIPES = frozenset({"hccl", "hccl_tx", "hccl_rx", "switch_plane", "h2d_dma", "d2h_dma", "offload_ssd"})
+_FABRIC_CORE_PIPES = frozenset({"hccl", "hccl_tx", "hccl_rx", "switch_plane", "sdma", "h2d_dma", "d2h_dma", "offload_ssd"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -451,6 +453,13 @@ class DirectionalHbmAccess:
     operand_port: Slot[PortName] = EMPTY_SLOT
     access_identity: Slot[L2AccessIdentity] = EMPTY_SLOT
 
+    def __post_init__(self) -> None:
+        # Validate each operand before aggregation. A negative scale tail
+        # would otherwise cancel traffic from an unrelated weight tensor.
+        if (not isfinite(self.dram_service_bytes) or self.dram_service_bytes < 0
+                or min(self.logical_bytes, self.aligned_bytes, self.hit_bytes, self.miss_bytes) < 0):
+            raise ModelingError(f"invalid_directional_hbm_traffic:{self.operand_port.entries}")
+
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
             "access_identity": encode(self.access_identity),
@@ -615,11 +624,17 @@ class TileWaveSpec:
             raise ValueError(f"tile_wave_repeats_invalid:{self.wave_repeats}")
 
 
+    def service_runs(self) -> Iterator[tuple[LeafStageSpec, int, int]]:
+        """Expose sequential repetitions separately from independent owner templates."""
+        for phase in (*self.phases, *self.drain_phase.entries):
+            repeats = self.wave_repeats * phase.repeat_count
+            for stage in phase.stages:
+                yield stage, repeats, len(self.owner_cores)
+
     def stage_runs(self) -> Iterator[tuple[LeafStageSpec, int]]:
-        for phase in self.phases:
-            yield from ((stage, self.wave_repeats * phase.repeat_count) for stage in phase.stages)
-        for phase in self.drain_phase.entries:
-            yield from ((stage, phase.repeat_count) for stage in phase.stages)
+        """Count each actual execution, including the drain of every template."""
+        for stage, repeats, owners in self.service_runs():
+            yield stage, repeats * owners
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -787,7 +802,7 @@ class ShippingTilingSpec:
         dimensions = (self.tile_m, self.tile_n, self.tile_k, self.split_k, self.active_cores, self.swizzle_m)
         if any(type(value) is not int or value <= 0 for value in dimensions):
             raise ModelingError("invalid_shipping_tiling_dimensions")
-        if any(type(layout) is not str or not layout for layout in (self.layout_a, self.layout_b)):
+        if any(not is_format_token(layout) for layout in (self.layout_a, self.layout_b)):
             raise ModelingError("invalid_shipping_tiling_layout")
         if type(self.evidence_ref) is not str:
             raise ModelingError("invalid_shipping_tiling_evidence_ref")
@@ -876,15 +891,20 @@ class LeafExecutionProgram:
         ):
             raise ValueError("c11_wave_accel_requires_tile_waves")
 
+    def service_runs(self) -> Iterator[tuple[LeafStageSpec, int, int]]:
+        """Return a stage, its sequential repetitions and its independent owner count."""
+        yield from ((stage, 1, 1) for stage in self.stages)
+        for wave in self.tile_waves:
+            yield from wave.service_runs()
+        for branch in self.branches:
+            yield from ((stage, 1, 1) for stage in branch.stages)
+            for wave in branch.tile_waves:
+                yield from wave.service_runs()
+
     def stage_runs(self) -> Iterator[tuple[LeafStageSpec, int]]:
         """Stream exact stage multiplicities without expanding periodic waves."""
-        yield from ((stage, 1) for stage in self.stages)
-        for wave in self.tile_waves:
-            yield from wave.stage_runs()
-        for branch in self.branches:
-            yield from ((stage, 1) for stage in branch.stages)
-            for wave in branch.tile_waves:
-                yield from wave.stage_runs()
+        for stage, repeats, owners in self.service_runs():
+            yield stage, repeats * owners
 
     def bind_vector_service(self, peaks_tflops: dict[str, float]) -> LeafExecutionProgram:
         """Convert tagged stage work to equivalent operations on the shared vector row."""

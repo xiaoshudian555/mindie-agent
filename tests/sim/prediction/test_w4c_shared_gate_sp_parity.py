@@ -35,26 +35,26 @@ def _ops(options: dict[str, object], sequences: int):
     compiled.physical_plan.validate_executable_abis()
     receipt = compiled.physical_plan.verify_work_conservation().value
     assert receipt.is_clean, receipt.violations
-    return {op.op_id: op for entry in compiled.executable for op in entry.ops}
+    return {op.op_id: op for _, nodes in compiled.logical_nodes for op in nodes}
 
 
 def test_shared_gate_runs_on_gathered_rows_before_sp_reduce_scatter() -> None:
     ops = _ops({"tp": 2, "ep": 2, "enable_flashcomm1": True, "sp": True}, sequences=16)
     gate, sigmoid = ops["s0.l0.shared_gate"], ops["s0.l0.shared_gate_sigmoid"]
     applied, scatter = ops["s0.l0.shared_gate_apply"], ops["s0.l0.shared.sp_scatter"]
-    assert gate.deps == ("s0.l0.shared.sp_gather",)
-    assert sigmoid.local_shape == (16, 1)
-    assert applied.local_shape == (16, 2048)
-    assert applied.deps == ("s0.l0.shared.down", sigmoid.op_id)
-    assert scatter.deps == (applied.op_id,)
-    assert ops["s0.l0.join"].deps[-1] == scatter.op_id
+    assert gate.data_deps == ("s0.l0.shared.sp_gather",)
+    assert sigmoid.logical_outputs[0].shape == (16, 1)
+    assert applied.logical_outputs[0].shape == (16, 2048)
+    assert applied.data_deps == ("s0.l0.shared.down", sigmoid.op_id)
+    assert scatter.data_deps == (applied.op_id,)
+    assert ops["s0.l0.join"].data_deps[-1] == scatter.op_id
 
 
 def test_shared_gate_without_sequence_parallel_keeps_local_rows() -> None:
     ops = _ops({"tp": 1, "dp": 1, "ep": 1, "quant": "bf16"}, sequences=4)
-    assert ops["s0.l0.shared_gate"].local_shape[0] == 4
-    assert ops["s0.l0.shared_gate_sigmoid"].local_shape == (4, 1)
-    assert ops["s0.l0.shared_gate_apply"].deps[0] == "s0.l0.shared.down"
+    assert ops["s0.l0.shared_gate"].logical_attrs.matrix_geometry.value.m == 4
+    assert ops["s0.l0.shared_gate_sigmoid"].logical_outputs[0].shape == (4, 1)
+    assert ops["s0.l0.shared_gate_apply"].data_deps[0] == "s0.l0.shared.down"
     assert "s0.l0.shared.sp_scatter" not in ops
 
 

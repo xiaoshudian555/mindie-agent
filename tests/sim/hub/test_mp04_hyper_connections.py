@@ -16,7 +16,7 @@ from importlib import import_module
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
 from mindie_agent.sim import api
 from mindie_agent.sim.hub.abi_resolver import load_cann_abi_snapshot
 from mindie_agent.sim.hub.evaluator import leaf_occurrence
@@ -187,14 +187,14 @@ def test_a3_text_gated_admitted_and_fuses_hc_with_split_fallback():
         assert "_hc_gate_mix_kernel" not in launches
 
 
-@pytest.mark.parametrize("stack_version", ["nightly-main@a28bbccfd", "qwen4-35b-a3b@cd01a021"])
-def test_p253_mso_superkernel_markers_preserve_hc_text_gated_fusion(stack_version):
+@pytest.mark.parametrize("pin", [StackReleasePin.ASCEND_NIGHTLY, StackReleasePin.ASCEND_QWEN4_PREVIEW])
+def test_p253_mso_superkernel_markers_preserve_hc_text_gated_fusion(pin: StackReleasePin) -> None:
     case = api.compose_case("qwen3.8-flash-next", _A5, options={
         "admission_mode": _PROBE, "layers": 4, "quant": "w4a8_mxfp",
         "dp": 4, "tp": 2, "ep": 8, "pp": 1,
         "prompt_tokens": 512, "output_tokens": 8, "concurrency": 16,
         "graph_capture_mode": "decode_only_graph_capture",
-        "stack_version": stack_version,
+        "stack_version": pin.value,
         "multistream_overlap_shared_expert": True,
         "enable_flashcomm1": True, "sp": True, "enable_fused_mc2": 0,
         "enable_shared_expert_dp": True,
@@ -210,9 +210,8 @@ def test_p253_mso_superkernel_markers_preserve_hc_text_gated_fusion(stack_versio
         assert symbols.TextGatedResidual in launches
         assert "_hc_combine_final_kernel" in launches
         assert "_hc_gate_mix_kernel" not in launches
-        assert "sk_scope_kernel_begin_dav_3510" in aclnn_syms
-        assert "sk_placeholder_kernel_dav_3510" in aclnn_syms
-        assert "sk_scope_kernel_end_dav_3510" in aclnn_syms
+        markers = {"sk_scope_kernel_begin_dav_3510", "sk_placeholder_kernel_dav_3510", "sk_scope_kernel_end_dav_3510"}
+        assert aclnn_syms & markers == (markers if pin == StackReleasePin.ASCEND_NIGHTLY else set())
 
 
 @pytest.mark.parametrize("hardware", [_A3, _A5])
@@ -263,7 +262,6 @@ def test_hc_query_ports_deleted_and_logical_ssa_rewrites_conserve_contracts() ->
     from mindie_agent.sim.ir.bindings import DTypeCode
     from mindie_agent.sim.ir.graph_rewriter import build_def_use_index
     from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
-    from mindie_agent.sim.prediction.fusion_regions import bridge_ops_to_logical
 
     assert not hasattr(graph_rewrite, "hc_query_ports")
 
@@ -274,7 +272,7 @@ def test_hc_query_ports_deleted_and_logical_ssa_rewrites_conserve_contracts() ->
     spine = CanonicalOriginSpine(case)
     invocation = spine.resolve_invocation(StepRequest("decode", 1, 128, (1, 1), scope="body", admission_mode=_PROBE))
     plan = spine.compile_physical_plan(invocation.program, invocation)
-    nodes = bridge_ops_to_logical(invocation.graphs[0])
+    nodes = invocation.logical_graph.nodes_by_rank[0][1]
     rewritten = graph_rewrite.rewrite_hyper_connections_logical(
         nodes, {0: 4}, text_gated=False, combine_norm=False,
     )
@@ -307,7 +305,7 @@ def test_hc_query_ports_deleted_and_logical_ssa_rewrites_conserve_contracts() ->
     )
     isolated = graph_rewrite.apply_release_track_isolation_logical(
         (src_node, ar_node), soc_arch="A3", feature_plan=plan.feature_plan.value,
-        stack_revision=next(iter(graph_rewrite._P253_STACK_REVISIONS)),
+        stack_revision=StackReleasePin.ASCEND_NIGHTLY.value,
     )
     iso_by_id = {n.op_id: n for n in isolated}
     assert "s0.l0.tp_ar.nightly_tensor_move" in iso_by_id

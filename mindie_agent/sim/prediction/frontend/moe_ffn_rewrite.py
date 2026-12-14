@@ -57,7 +57,6 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from mindie_agent.sim.prediction.values.typed import LoweringValue
-    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.stack import StackPairs
 
     class _LocalExpertRows(Protocol):
@@ -83,9 +82,6 @@ _SITU_ACT_RANK = 2
 _GMM_SHAPE_RANK = 3
 _FUSED_ACT_QUANT_KERNELS = frozenset({"npu_swiglu_mx_quant", _SWIGLU_QUANT, _DEQUANT_SITU})
 _ACT_QUANT_BOUNDARY_IMPL = Slot.of("activation_quant")
-# TEMP_B2_TO_B4_BRIDGE: re-exported solely for unmigrated prediction/sharding/ffn_rules.py imports.
-_GMM_GATE_UP_RECIPES = frozenset({"grouped_gate_up", "grouped_expert_gemm", "balanced_grouped_gate_up"})
-_FUSED_ACT_QUANT_RECIPES = frozenset({"swiglu_quantize", "situ_quantize"})
 
 
 def _is_grouped_gate_up_node(node: LogicalOpNode) -> bool:
@@ -218,11 +214,37 @@ def grouped_swiglu_candidate_logical(
                    round(math.prod(tuple(v["logical_shape"])) * dtype_bytes(str(v["dtype"]))))
         for v in outputs
     )
+    fused_ports = _fused_output_ports(gate.ports, tail.ports, output_layout=out_layout, tensor_outputs=fused_outputs)
+    fused_quant = replace(gate.quant, output_format=tail.quant.output_format, output_dtype=tail.quant.output_dtype)
+    if (fused_quant.linear_method == Slot.of("mx_fp8")
+            and (fused_quant.weight_layout.text_or("") == "fp8_block1x32_fp8_e8m0"
+                 or (fused_quant.weight_format == Slot.of(DTypeCode.FP8_E4M3)
+                     and fused_quant.weight_scale_format == Slot.of(DTypeCode.FP8_E8M0)))):
+        fused_ports = replace(fused_ports, layout_b=Slot.of("NZ"))
+        fused_quant = replace(fused_quant, weight_layout=Slot.of("FRACTAL_NZ"))
+    elif (fused_quant.linear_method == Slot.of("w8a8")
+          and fused_quant.weight_format == Slot.of(DTypeCode.INT8)
+          and not fused_quant.weight_block.present
+          and fused_quant.matrix_epilogue.present
+          and (wsb := fused_quant.weight_scale_bytes.value_or(0.0)) > 0.0):
+        scale_bytes = int(dtype_bytes("fp32"))
+        col_bytes = fused_quant.matrix_epilogue.value.column_scale_bytes
+        scale_delta = col_bytes * (scale_bytes / wsb - 1.0)
+        packed = fused_quant.packed_weight_bytes
+        fused_ports = replace(fused_ports, layout_b=Slot.of("NZ"))
+        fused_quant = replace(
+            fused_quant,
+            weight_layout=Slot.of("FRACTAL_NZ"),
+            weight_scale_format=Slot.of(DTypeCode.FP32),
+            weight_scale_bytes=Slot.of(float(scale_bytes)),
+            matrix_epilogue=Slot.of(replace(fused_quant.matrix_epilogue.value, column_scale_bytes=col_bytes + scale_delta)),
+            packed_weight_bytes=Slot.of(math.ceil(packed.value + scale_delta)) if packed.present else packed,
+        )
     return replace(
         gate, op_id=tail.op_id, logical_outputs=out_specs,
         semantics=clipped_activation if clipped_activation.present else gate.semantics,
-        ports=_fused_output_ports(gate.ports, tail.ports, output_layout=out_layout, tensor_outputs=fused_outputs),
-        quant=replace(gate.quant, output_format=tail.quant.output_format, output_dtype=tail.quant.output_dtype),
+        ports=fused_ports,
+        quant=fused_quant,
         execution=replace(execution, matrix=Slot.of(replace(
             matrix, variant=Slot.of("grouped_swiglu_quant"),
             mx_quant=Slot.of(replace(
@@ -331,7 +353,7 @@ def activation_quant_fusion_logical(nodes: Sequence[LogicalOpNode], source_dtype
         fusion = replace(quant.execution.fusion, member_recipes=(act.semantic_kind, "quantize"), transform_boundary=Slot.of(boundary))
         cap_rows = max(_capacity_rows_logical(act), _capacity_rows_logical(gate_node) if gate_node else 0, _capacity_rows_logical(quant))
         q_sh = fr.node_primary_shape(quant)
-        merged_ctrl = tuple(dict.fromkeys((*act.ports.control_edges.value_or(()), *quant.ports.control_edges.value_or(()))))
+        merged_ctrl = tuple(dict.fromkeys((*act.ports.control_edges.value_or(()), *quant.ports.control_edges.value_or(())), False))
         q_ports = replace(
             quant.ports, primary_output=Slot.of(PortName("payload")),
             control_edges=Slot.of(merged_ctrl) if merged_ctrl else quant.ports.control_edges,
@@ -388,8 +410,8 @@ def _contract_grouped_situ_msd_logical(nodes: Sequence[LogicalOpNode]) -> tuple[
             continue
         gate_sh = fr.node_matrix_shape(gate)
         is_w4a8 = (
-            (gate.quant.dtype_a == Slot.of(DTypeCode.INT8) or gate.quant.activation_format == Slot.of("int8"))
-            and (gate.quant.dtype_b == Slot.of(DTypeCode.INT4) or gate.quant.weight_format == Slot.of("int4"))
+            (gate.quant.dtype_a == Slot.of(DTypeCode.INT8) or gate.quant.activation_format == Slot.of(DTypeCode.INT8))
+            and (gate.quant.dtype_b == Slot.of(DTypeCode.INT4) or gate.quant.weight_format == Slot.of(DTypeCode.INT4))
         )
         if (gate.source_boundary or fr.node_has_collective(gate) or not _is_grouped_gate_up_node(gate)
                 or not is_w4a8 or len(gate_sh) != _GMM_SHAPE_RANK
@@ -485,7 +507,7 @@ def moe_tail_residual_fusion_logical(nodes: Sequence[LogicalOpNode], source_dtyp
                 or math.prod(fr.node_primary_shape(comb)) != math.prod(fr.node_primary_shape(res))):
             continue
         fused = replace(
-            res, data_deps=tuple(dict.fromkeys((*comb.data_deps, res.data_deps[1]))),
+            res, data_deps=tuple(dict.fromkeys((*comb.data_deps, res.data_deps[1]), False)),
             execution=replace(res.execution, fusion=replace(res.execution.fusion, transform_boundary=Slot.of(
                 FusionBoundaryDeclaration(implementation=Slot.of("moe_tail_residual"), replaced_occurrences=(comb.op_id, res.op_id)),
             ))),
@@ -499,7 +521,7 @@ def moe_tail_residual_fusion_logical(nodes: Sequence[LogicalOpNode], source_dtyp
         if comb.op_id not in cur or res.op_id not in cur:
             continue
         cur_comb, cur_res = cur[comb.op_id], cur[res.op_id]
-        deps = tuple(dict.fromkeys((*cur_comb.data_deps, cur_res.data_deps[1])))
+        deps = tuple(dict.fromkeys((*cur_comb.data_deps, cur_res.data_deps[1]), False))
         in_specs, in_prods = list(cur_comb.logical_inputs), list(cur_comb.input_producers)
         res_other = cur_res.data_deps[1]
         if (prod := cur.get(res_other)) is not None and prod.logical_outputs and not any(p == res_other for _, p, _ in in_prods):
@@ -512,155 +534,3 @@ def moe_tail_residual_fusion_logical(nodes: Sequence[LogicalOpNode], source_dtyp
             preserve_shape=False, preserve_dtype=False, execution_aliases={comb.op_id: res.op_id},
         )
     return session.result()
-
-
-# ---------------------------------------------------------------------------
-# TEMP_B2_TO_B4_BRIDGE: Thin OpSpec public wrappers (deleted in Wave B3/B4)
-# ---------------------------------------------------------------------------
-
-def routed_expert_work(
-    op: OpSpec, *, n: int, k: int, weights: float, weight_kind: str, local_rows: float,
-    active_experts: float, local_experts: int, local_ep_rank: int,
-    routing_realization: _LocalExpertRows | None, routing_metadata: StackPairs,
-    balanced: bool, routing_valid_tokens: int, matrix_capacity_rows: int | None = None,
-    assignment_ledger: Slot[ExpertAssignmentLedger] = EMPTY_SLOT,
-) -> OpSpec:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec to ``routed_expert_work_logical``."""
-    upd = routed_expert_work_logical(
-        fr.bridge_op_to_logical(op), n=n, k=k, weights=weights, weight_kind=weight_kind, local_rows=local_rows,
-        active_experts=active_experts, local_experts=local_experts, local_ep_rank=local_ep_rank,
-        routing_realization=routing_realization, routing_metadata=routing_metadata,
-        routing_valid_tokens=routing_valid_tokens, matrix_capacity_rows=matrix_capacity_rows, assignment_ledger=assignment_ledger,
-    )
-    frac = local_rows / op.local_shape[0]
-    read, write = (op.mte2_bytes - weights) * frac + weights, op.mte3_bytes * frac
-    wd = op.quant.dequant_ops_per_weight.value_or(0.0) * op.quant.dequant_weight_elements.value_or(0.0)
-    return replace(
-        op, flops=2 * local_rows * n * k, hbm_bytes=read + write,
-        vector_ops=max(0.0, float(op.vector_ops) - wd) * frac + wd, mte2_bytes=read, mte3_bytes=write,
-        recipe=("balanced_" + op.recipe) if balanced else op.recipe,
-        quant=upd.quant, sharding=upd.sharding, execution=upd.execution,
-    )
-
-
-def grouped_swiglu_candidate(
-    gate: OpSpec, tail: OpSpec, members: Sequence[OpSpec], outputs: tuple[LoweringValue, ...],
-    matrix: MatrixExecutionDeclaration, epilogue: MxQuantEpilogueParams, scale_plane: ScalePlaneKind,
-    *, clipped_activation: Slot[OpAlgebraicSemantics],
-) -> OpSpec:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec to ``grouped_swiglu_candidate_logical``."""
-    upd = grouped_swiglu_candidate_logical(
-        fr.bridge_op_to_logical(gate), fr.bridge_op_to_logical(tail), tuple(fr.bridge_op_to_logical(m) for m in members),
-        outputs, matrix, epilogue, scale_plane, clipped_activation=clipped_activation,
-    )
-    payload, _ = outputs
-    prec = replace(gate.precision_abi.value, output_dtype=payload["dtype"])
-    quant, read = upd.quant, gate.mte2_bytes
-    if prec.linear_method == "mx_fp8" and prec.weight_layout == "fp8_block1x32_fp8_e8m0":
-        prec = replace(prec, weight_layout="FRACTAL_NZ")
-    elif (prec.linear_method == "w8a8" and prec.weight_layout == "int8_per_channel"
-          and prec.weight_quant.storage_scale_format.text_or("") == "fp32"
-          and quant.matrix_epilogue.present and prec.weight_scale_bytes):
-        sb = int(dtype_bytes("fp32"))
-        cb = quant.matrix_epilogue.value.column_scale_bytes
-        delta = cb * (sb / prec.weight_scale_bytes - 1)
-        prec = replace(prec, weight_layout="FRACTAL_NZ", weight_scale_dtype="fp32", weight_scale_bytes=sb)
-        packed = quant.packed_weight_bytes
-        quant = replace(
-            quant, weight_scale_format=Slot.of("fp32"), weight_scale_bytes=Slot.of(float(sb)),
-            matrix_epilogue=Slot.of(replace(quant.matrix_epilogue.value, column_scale_bytes=cb + delta)),
-            packed_weight_bytes=Slot.of(math.ceil(packed.value + delta)) if packed.present else packed,
-        )
-        read += delta
-    return replace(
-        gate, op_id=tail.op_id, recipe=GROUPED_SWIGLU_RECIPE, returns=tail.returns,
-        semantics=upd.semantics, ports=upd.ports, precision_abi=Slot.of(prec),
-        quant=replace(quant, precision_abi_signature=Slot.of(prec.abi_signature)), execution=upd.execution,
-        vector_ops=sum(op.vector_ops for op in members), hbm_bytes=read + tail.mte3_bytes, mte2_bytes=read, mte3_bytes=tail.mte3_bytes,
-    )
-
-
-def _resolve_activation_quant_abi(act: OpSpec, quant: OpSpec, source_dtype: str, *, gate: Slot[OpSpec] = EMPTY_SLOT) -> str:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec to ``_resolve_activation_quant_abi_logical``."""
-    return _resolve_activation_quant_abi_logical(
-        fr.bridge_op_to_logical(act), fr.bridge_op_to_logical(quant), source_dtype,
-        gate=Slot.of(fr.bridge_op_to_logical(gate.value)) if gate.present else EMPTY_SLOT,
-    )
-
-
-def _project_moe_ffn_bridge(
-    rewritten: Sequence[LogicalOpNode], orig_ops: Sequence[OpSpec], orig_nodes: Sequence[LogicalOpNode],
-) -> list[OpSpec]:
-    orig_by_id = {op.op_id: op for op in orig_ops}
-    out: list[OpSpec] = []
-    for op, node in zip(fr.bridge_logical_to_ops(rewritten, orig_ops, orig_nodes), rewritten, strict=True):
-        orig_op = orig_by_id.get(op.op_id)
-        tb = node.execution.fusion.transform_boundary
-        if tb.present and tb.value.implementation == _ACT_QUANT_BOUNDARY_IMPL and (orig_op is None or orig_op.execution.fusion.transform_boundary != tb):
-            act_o, q_o = orig_by_id[tb.value.replaced_occurrences[0]], orig_by_id[tb.value.replaced_occurrences[1]]
-            rd, wr = float(act_o.mte2_bytes), float(q_o.mte3_bytes)
-            op = replace(op, recipe=f"{act_o.family}_quantize", vector_ops=float(act_o.vector_ops) + float(q_o.vector_ops), mte2_bytes=rd, mte3_bytes=wr, hbm_bytes=rd + wr)
-        elif node.execution.matrix.present and node.execution.matrix.value.variant == Slot.of("grouped_swiglu_quant") and (orig_op is None or not (orig_op.execution.matrix.present and orig_op.execution.matrix.value.variant == Slot.of("grouped_swiglu_quant"))):
-            g_id, a_id = node.execution.fusion.fused_members[0], node.execution.fusion.fused_members[1]
-            g_o, a_o = orig_by_id[g_id], orig_by_id[a_id]
-            prec = replace(g_o.precision_abi.value, output_dtype="int8", weight_layout="FRACTAL_NZ")
-            op = replace(
-                g_o, op_id=a_o.op_id, recipe=GROUPED_SWIGLU_RECIPE, returns=a_o.returns, deps=op.deps,
-                semantics=op.semantics, ports=op.ports, precision_abi=Slot.of(prec),
-                quant=replace(op.quant, precision_abi_signature=Slot.of(prec.abi_signature)), execution=op.execution,
-                vector_ops=g_o.vector_ops + a_o.vector_ops, hbm_bytes=g_o.mte2_bytes + a_o.mte3_bytes, mte2_bytes=g_o.mte2_bytes, mte3_bytes=a_o.mte3_bytes,
-            )
-        elif tb.present and tb.value.implementation == Slot.of("moe_tail_residual") and (orig_op is None or orig_op.execution.fusion.transform_boundary != tb):
-            c_o, r_o = orig_by_id[tb.value.replaced_occurrences[0]], orig_by_id[tb.value.replaced_occurrences[1]]
-            rd, wr = max(0.0, float(c_o.mte2_bytes) + float(r_o.mte2_bytes) - float(c_o.mte3_bytes)), float(r_o.mte3_bytes)
-            op = replace(op, vector_ops=float(c_o.vector_ops) + float(r_o.vector_ops), mte2_bytes=rd, mte3_bytes=wr, hbm_bytes=rd + wr)
-        out.append(op)
-    by_id = {op.op_id: op for op in out}
-    final: list[OpSpec] = []
-    for op, node in zip(out, rewritten, strict=True):
-        if node.execution.fusion.activation_fusion_mode == Slot.of("declared_onchip_handoff"):
-            orig_op = orig_by_id.get(op.op_id)
-            if orig_op is None or orig_op.execution.fusion.activation_fusion_mode != Slot.of("declared_onchip_handoff"):
-                if op.family == "quantize" and op.deps and op.deps[0] in by_id:
-                    gate = by_id[op.deps[0]]
-                    ib = _onchip_intermediate_bytes(gate, op)
-                    er = min(float(op.mte2_bytes), ib)
-                    op = replace(op, mte2_bytes=max(0.0, float(op.mte2_bytes) - er), hbm_bytes=max(0.0, float(op.hbm_bytes) - er))
-                elif op.family == "grouped_gemm":
-                    tail = next((c for c in out if c.family == "quantize" and c.deps == (op.op_id,)), None)
-                    if tail is not None:
-                        ib = _onchip_intermediate_bytes(op, tail)
-                        ew = min(float(op.mte3_bytes), ib)
-                        op = replace(op, mte3_bytes=max(0.0, float(op.mte3_bytes) - ew), hbm_bytes=max(0.0, float(op.hbm_bytes) - ew))
-        final.append(op)
-    return final
-
-
-def _onchip_intermediate_bytes(gate: OpSpec, tail: OpSpec) -> float:
-    act_dt = gate.quant.output_format.text_or("") or (tail.dtype or gate.dtype)
-    if len(gate.local_shape) >= _SITU_ACT_RANK:
-        gr = int(gate.local_shape[-3]) if len(gate.local_shape) >= _GMM_SHAPE_RANK else int(gate.local_shape[0])
-        gc = int(gate.local_shape[-2]) if len(gate.local_shape) >= _GMM_SHAPE_RANK else int(gate.local_shape[1])
-        return float(gr * gc * dtype_bytes(act_dt))
-    return min(float(gate.mte3_bytes), float(tail.mte2_bytes))
-
-
-def activation_quant_fusion(ops: Sequence[OpSpec], source_dtype: str) -> list[OpSpec]:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec stream to ``activation_quant_fusion_logical``."""
-    orig = fr.bridge_ops_to_logical(ops)
-    rw = activation_quant_fusion_logical(orig, source_dtype)
-    return list(ops) if rw == orig else _project_moe_ffn_bridge(rw, ops, orig)
-
-
-def gmm_swiglu_quant_fusion(ops: Sequence[OpSpec], source_dtype: str) -> list[OpSpec]:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec stream to ``gmm_swiglu_quant_fusion_logical``."""
-    orig = fr.bridge_ops_to_logical(ops)
-    rw = gmm_swiglu_quant_fusion_logical(orig, source_dtype)
-    return list(ops) if rw == orig else _project_moe_ffn_bridge(rw, ops, orig)
-
-
-def moe_tail_residual_fusion(ops: Sequence[OpSpec], source_dtype: str) -> list[OpSpec]:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec stream to ``moe_tail_residual_fusion_logical``."""
-    orig = fr.bridge_ops_to_logical(ops)
-    rw = moe_tail_residual_fusion_logical(orig, source_dtype)
-    return list(ops) if rw == orig else _project_moe_ffn_bridge(rw, ops, orig)

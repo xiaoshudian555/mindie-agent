@@ -286,8 +286,14 @@ def test_fourth_arch_cxl_provider_closure(extended_case, tmp_path, capsys, monke
             assert evaluation.physical_plan.physical_plan_sha256 == plan.physical_plan_sha256
         return evaluation.evaluated_origin
 
-    # Evaluate both sides of the SLA threshold at the same context.
-    for sla_ms, feasible, finalist_top_k in ((2.205, False, None), (2.215, True, 1)):
+    # Bracket one serialized CXL transfer using the ordinary plan's own
+    # critical span. Both runs must encounter the same provider and scope.
+    nominal_ms = reference.summary.step_span_ns / 1e6
+    extra_ms = (receipt.summary.step_span_ns - reference.summary.step_span_ns) / 1e6
+    assert 0 < extra_ms <= _DMA_MS
+    for sla_ms, feasible, finalist_top_k in (
+        (nominal_ms + extra_ms / 2, False, None), (nominal_ms + 2 * _DMA_MS, True, 1),
+    ):
         screen, full = sweep_topologies_iter(
             case, candidates=({"tp": 1},), num_devices=1, sla_ms=sla_ms,
             context=32, output_budget=0, max_sequences_per_dp=1, two_stage=True,

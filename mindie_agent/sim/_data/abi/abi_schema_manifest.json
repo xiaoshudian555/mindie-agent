@@ -33,9 +33,9 @@
   ],
   "arch_manifest_pattern": "cann_abi_matrix_{arch}.json",
   "sealed_sha256": {
-    "A2": "8832fdef17624ccafeb6973bb5c2ded465c0223b4593b183fa1e87d521446e3f",
-    "A3": "dc00aff3fc34a60c69c6fa20dbd0d8ec319223b40ece03012e94ea149237621b",
-    "A5": "b1fc1f2e9f53b7e5e7a41a79f3f4cd6c07390786914928deadef9eea28c43372"
+    "A2": "77150bd7c271c73371c511085d4b9c658b88a3a642bfe5e156b15e0f0e99cab4",
+    "A3": "1b18e4f08c9229313bd41659ca155d6593209dcafce6ebfa6dbc79a064d64768",
+    "A5": "6d50a5595bbb40c8aef181586552ca72a25e9b24fd085424651fc29ccb4bb164"
   },
   "cann_timeline": {
     "8.0": 800,
@@ -374,6 +374,13 @@
         "id": "gdn_decode",
         "impl": "ascend_gdn_decode",
         "symbol": "aclnnRecurrentGatedDeltaRule"
+      },
+      {
+        "id": "gdn_decode_fla_v2",
+        "impl": "ascend_gdn_decode",
+        "symbol": "aclnnRecurrentGatedDeltaRuleV2",
+        "launch": "fla_npu",
+        "source": "flashserve/flash-linear-attention-npu@7b0b1b7/torch_custom/fla_npu/csrc/src/stable_recurrent_gated_delta_rule.cpp:82"
       },
       {
         "id": "gdn_grouped_commit",
@@ -935,6 +942,20 @@
         "symbol": "aclnnDequantSwigluQuant"
       },
       {
+        "id": "sharedkv_metadata",
+        "impl": "sharedkv_metadata",
+        "symbol": "aclnnSparseAttnSharedkvMetadata",
+        "launch": "ascend_custom_ops",
+        "source": "vllm-ascend@a28bbccfd/csrc/torch_binding.cpp:1499"
+      },
+      {
+        "id": "sharedkv_scfa",
+        "impl": "sharedkv_scfa",
+        "symbol": "aclnnSparseAttnSharedkv",
+        "launch": "ascend_custom_ops",
+        "source": "vllm-ascend@a28bbccfd/csrc/torch_binding.cpp:1437"
+      },
+      {
         "id": "sparse_float_attention",
         "impl": "SparseFlashAttentionVllm",
         "symbol": "aclnnSparseFlashAttentionVllm",
@@ -1010,6 +1031,12 @@
         "launch": "torch_npu"
       },
       {
+        "id": "transpose_quant_batchmatmul",
+        "impl": "torch_npu.npu_transpose_quant_batchmatmul",
+        "symbol": "aclnnTransposeQuantBatchMatMul",
+        "source": "vllm_ascend/attention/dsa_v1.py:2272-2287"
+      },
+      {
         "id": "transpose_batchmatmul",
         "impl": "torch_npu.npu_transpose_batchmatmul",
         "symbol": "torch_npu.npu_transpose_batchmatmul",
@@ -1028,7 +1055,7 @@
       },
       {
         "id": "weight_only_int4",
-        "impl": "aclnnMatmul",
+        "impl": "aclnnWeightQuantBatchMatmulV2",
         "symbol": "aclnnWeightQuantBatchMatmulV2"
       },
       {
@@ -1711,6 +1738,7 @@
       "gdn_a3",
       "gdn_a5",
       "gdn_decode",
+      "gdn_decode_fla_v2",
       "gdn_output",
       "kda",
       "kimi_kda",
@@ -1726,6 +1754,8 @@
       "grouped_swiglu_a5",
       "grouped_situ_msd_a3",
       "shared_swiglu",
+      "sharedkv_metadata",
+      "sharedkv_scfa",
       "swiglu_group_quant",
       "grouped_cat",
       "add_norm_quant",
@@ -1912,6 +1942,7 @@
       "mla_preprocess",
       "ascend_quant_v3",
       "interleave_rope",
+      "transpose_quant_batchmatmul",
       "transpose_batchmatmul",
       "rec_chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
       "rec_chunk_scaled_dot_kkt_fwd_kernel",
@@ -2000,6 +2031,7 @@
       "aclnnMoeTokenUnpermute",
       "aclnnQuantMatmulV4",
       "aclnnRecurrentGatedDeltaRule",
+      "aclnnRecurrentGatedDeltaRuleV2",
       "aclnnScatterPaKvCache",
       "aclnnSwiGlu",
       "aclnnTextGatedResidual",
@@ -2834,6 +2866,18 @@
       ],
       "early_native_kinds": [
         {
+          "key": "aclnnSparseAttnSharedkvMetadata",
+          "val": "sharedkv_metadata"
+        },
+        {
+          "key": "aclnnSparseAttnSharedkv",
+          "val": "sharedkv_scfa"
+        },
+        {
+          "key": "aclnnRecurrentGatedDeltaRuleV2",
+          "val": "gdn_decode_fla_v2"
+        },
+        {
           "key": "aclnnKvRmsNormRopeCacheV2",
           "val": "kv_rms_rope_cache"
         },
@@ -3024,538 +3068,6 @@
         {
           "key": "_pool_kernel",
           "val": "pool_kernel"
-        }
-      ],
-      "temp_legacy_recipes": [
-        {
-          "key": "residual_add",
-          "val": "static_add"
-        },
-        {
-          "key": "expert_add",
-          "val": "static_add"
-        },
-        {
-          "key": "markov_bias",
-          "val": "static_add"
-        },
-        {
-          "key": "router_correction_bias",
-          "val": "static_add"
-        },
-        {
-          "key": "router_bias",
-          "val": "static_add"
-        },
-        {
-          "key": "catalog_engram_residual_add",
-          "val": "static_add"
-        },
-        {
-          "key": "catalog_vision_residual",
-          "val": "static_add"
-        },
-        {
-          "key": "shared_gate_apply",
-          "val": "static_mul"
-        },
-        {
-          "key": "router_routed_scale",
-          "val": "static_mul"
-        },
-        {
-          "key": "situ_gate_mul",
-          "val": "static_mul"
-        },
-        {
-          "key": "situ_prod_mul",
-          "val": "static_mul"
-        },
-        {
-          "key": "situ_gate_scale",
-          "val": "static_mul"
-        },
-        {
-          "key": "situ_up_scale",
-          "val": "static_mul"
-        },
-        {
-          "key": "index_key_basis_scale",
-          "val": "static_mul"
-        },
-        {
-          "key": "index_query_basis_scale",
-          "val": "static_mul"
-        },
-        {
-          "key": "index_weights_scale",
-          "val": "static_mul"
-        },
-        {
-          "key": "situ_gate_div",
-          "val": "divs"
-        },
-        {
-          "key": "situ_up_div",
-          "val": "divs"
-        },
-        {
-          "key": "situ_gate_tanh",
-          "val": "tanh"
-        },
-        {
-          "key": "situ_up_tanh",
-          "val": "tanh"
-        },
-        {
-          "key": "situ_gate_sigmoid",
-          "val": "static_sigmoid"
-        },
-        {
-          "key": "clipped_swiglu_sigmoid",
-          "val": "static_sigmoid"
-        },
-        {
-          "key": "linear_beta_sigmoid",
-          "val": "static_sigmoid"
-        },
-        {
-          "key": "router_sigmoid_scores",
-          "val": "static_sigmoid"
-        },
-        {
-          "key": "clipped_swiglu_clamp",
-          "val": "clamp"
-        },
-        {
-          "key": "router_group_mask",
-          "val": "static_masked_fill"
-        },
-        {
-          "key": "vocab_embedding_mask",
-          "val": "static_masked_fill"
-        },
-        {
-          "key": "router_group_topk",
-          "val": "static_topk"
-        },
-        {
-          "key": "router_group_score_top2",
-          "val": "static_topk"
-        },
-        {
-          "key": "router_expert_topk",
-          "val": "static_topk"
-        },
-        {
-          "key": "index_topk",
-          "val": "static_topk"
-        },
-        {
-          "key": "router_weight_gather",
-          "val": "candidate_gather"
-        },
-        {
-          "key": "gather_recurrent_state",
-          "val": "static_gather"
-        },
-        {
-          "key": "catalog_engram_device_gather",
-          "val": "static_gather"
-        },
-        {
-          "key": "select_hidden",
-          "val": "static_tensor_select"
-        },
-        {
-          "key": "cann_keypool_state_gather",
-          "val": "static_tensor_select"
-        },
-        {
-          "key": "catalog_vision_pos_embed",
-          "val": "static_tensor_select"
-        },
-        {
-          "key": "scatter_recurrent_state",
-          "val": "static_state_scatter"
-        },
-        {
-          "key": "draft_d2t_scatter",
-          "val": "static_state_scatter"
-        },
-        {
-          "key": "kda_spec_output_scatter",
-          "val": "static_inplace_index_copy"
-        },
-        {
-          "key": "gate_alpha_softplus",
-          "val": "static_softplus"
-        },
-        {
-          "key": "delta_gates",
-          "val": "delta_gates"
-        },
-        {
-          "key": "linear_output_norm_gate",
-          "val": "gdn_norm_gate"
-        },
-        {
-          "key": "qk_l2norm",
-          "val": "l2norm"
-        },
-        {
-          "key": "decode_q_l2norm",
-          "val": "l2norm"
-        },
-        {
-          "key": "decode_k_l2norm",
-          "val": "l2norm"
-        },
-        {
-          "key": "rotary",
-          "val": "static_rotary"
-        },
-        {
-          "key": "candidate_blocks",
-          "val": "candidate_blocks"
-        },
-        {
-          "key": "index_pack",
-          "val": "keypool_pack"
-        },
-        {
-          "key": "pack_indices",
-          "val": "keypool_pack"
-        },
-        {
-          "key": "index_cache_fold",
-          "val": "index_cache_fold"
-        },
-        {
-          "key": "cann_pool_key_indexer",
-          "val": "pool_key_indexer"
-        },
-        {
-          "key": "cann_keypool_nonempty_inputs",
-          "val": "nonempty_keypool_inputs"
-        },
-        {
-          "key": "compress_pool",
-          "val": "pool_kernel"
-        },
-        {
-          "key": "index_compress_pool",
-          "val": "pool_kernel"
-        },
-        {
-          "key": "compress_ring_cache_update",
-          "val": "paged_cache_scatter"
-        },
-        {
-          "key": "kv_store",
-          "val": "paged_cache_scatter"
-        },
-        {
-          "key": "index_store",
-          "val": "paged_cache_scatter"
-        },
-        {
-          "key": "indexer_quant_cache",
-          "val": "paged_cache_scatter"
-        },
-        {
-          "key": "cann_indexer_quant_cache_c8",
-          "val": "indexer_quant_cache_c8"
-        },
-        {
-          "key": "sparse_lightning_indexer",
-          "val": "sparse_lightning_indexer"
-        },
-        {
-          "key": "quant_lightning_indexer",
-          "val": "quant_lightning_v2"
-        },
-        {
-          "key": "quant_lightning_indexer_v2",
-          "val": "dcp_fp32_indexer"
-        },
-        {
-          "key": "index_scores",
-          "val": "index_scores"
-        },
-        {
-          "key": "index_lightning",
-          "val": "index_lightning"
-        },
-        {
-          "key": "index_query_quantize",
-          "val": "static_quantize"
-        },
-        {
-          "key": "attention_gate",
-          "val": "attention_gate"
-        },
-        {
-          "key": "gated_output",
-          "val": "attention_gate"
-        },
-        {
-          "key": "hc_inv_rms",
-          "val": "hc_inv_rms"
-        },
-        {
-          "key": "hc_inverse_rms",
-          "val": "hc_inv_rms"
-        },
-        {
-          "key": "hc_affine",
-          "val": "hc_affine"
-        },
-        {
-          "key": "hc_normalize_scale_bias_gate",
-          "val": "hc_affine"
-        },
-        {
-          "key": "hc_sinkhorn",
-          "val": "hc_sinkhorn"
-        },
-        {
-          "key": "hc_combine",
-          "val": "hc_combine"
-        },
-        {
-          "key": "hc_gate_mix",
-          "val": "hc_gate_mix"
-        },
-        {
-          "key": "hc_mix",
-          "val": "hc_combine"
-        },
-        {
-          "key": "hc_pre_mix",
-          "val": "hc_combine"
-        },
-        {
-          "key": "hc_pre",
-          "val": "static_hc_pre"
-        },
-        {
-          "key": "hc_post",
-          "val": "static_hc_post"
-        },
-        {
-          "key": "hc_post_mix",
-          "val": "static_hc_post"
-        },
-        {
-          "key": "hc_head_mix",
-          "val": "hc_combine_final"
-        },
-        {
-          "key": "hc_final_collapse_mix",
-          "val": "hc_combine_final"
-        },
-        {
-          "key": "hc_final_collapse_sigmoid",
-          "val": "static_sigmoid"
-        },
-        {
-          "key": "hc_final_collapse_mean",
-          "val": "static_mean"
-        },
-        {
-          "key": "route_pack",
-          "val": "static_routing"
-        },
-        {
-          "key": "route_unpack",
-          "val": "moe_unpermute"
-        },
-        {
-          "key": "moe_init_routing_v3",
-          "val": "static_routing"
-        },
-        {
-          "key": "moe_receive_reorder",
-          "val": "moe_permute"
-        },
-        {
-          "key": "moe_combine_unorder",
-          "val": "static_gather"
-        },
-        {
-          "key": "qkv_concatenate",
-          "val": "cat"
-        },
-        {
-          "key": "draft_eh_norm",
-          "val": "fused_eh_norm"
-        },
-        {
-          "key": "ngram_gpu_scan",
-          "val": "ngram_scan"
-        },
-        {
-          "key": "ngram_gpu_propose",
-          "val": "ngram_propose"
-        },
-        {
-          "key": "acceptance",
-          "val": "acceptance"
-        },
-        {
-          "key": "conv1d",
-          "val": "causal_conv_fn"
-        },
-        {
-          "key": "clipped_swiglu",
-          "val": "clipped_swiglu"
-        },
-        {
-          "key": "swiglu_quantize",
-          "val": "swiglu_quantize"
-        },
-        {
-          "key": "attn_res_fwd",
-          "val": "attn_res_fwd"
-        },
-        {
-          "key": "attention_metadata",
-          "val": "gbsa_metadata"
-        },
-        {
-          "key": "gbsa_metadata",
-          "val": "gbsa_metadata"
-        },
-        {
-          "key": "generic_block_sparse_attention_metadata",
-          "val": "gbsa_metadata"
-        },
-        {
-          "key": "gdn_prepare",
-          "val": "gdn_prepare"
-        },
-        {
-          "key": "gdn_state",
-          "val": "gdn_state"
-        },
-        {
-          "key": "gdn_output",
-          "val": "gdn_chunk_output"
-        },
-        {
-          "key": "engram_broadcast",
-          "val": "engram_broadcast"
-        },
-        {
-          "key": "engram_ids",
-          "val": "engram_index"
-        },
-        {
-          "key": "engram_query",
-          "val": "engram_hash"
-        },
-        {
-          "key": "tp_allreduce",
-          "val": "static_allreduce"
-        },
-        {
-          "key": "engram_req_index",
-          "val": "engram_index"
-        },
-        {
-          "key": "engram_request_index",
-          "val": "engram_index"
-        },
-        {
-          "key": "catalog_engram_query",
-          "val": "engram_hash"
-        },
-        {
-          "key": "catalog_engram_tp_broadcast",
-          "val": "engram_broadcast"
-        },
-        {
-          "key": "catalog_engram_node_exchange",
-          "val": "all_gather"
-        },
-        {
-          "key": "catalog_vision_attention",
-          "val": "fia"
-        },
-        {
-          "key": "engram_cpu_decode_pinned_staging_h2d",
-          "val": "engram_uva_lookup"
-        },
-        {
-          "key": "engram_host_uva_lookup",
-          "val": "engram_uva_lookup"
-        },
-        {
-          "key": "engram_host_uva_gather_dequant",
-          "val": "engram_uva_lookup"
-        },
-        {
-          "key": "ple_host_uva_lookup",
-          "val": "ple_lookup"
-        },
-        {
-          "key": "ple_allreduce",
-          "val": "static_allreduce"
-        },
-        {
-          "key": "causal_conv1d_arch35_fn",
-          "val": "causal_conv_arch35"
-        },
-        {
-          "key": "ascend_causal_conv1d_update",
-          "val": "causal_conv_update"
-        },
-        {
-          "key": "ascend_gdn_decode_gating",
-          "val": "fused_gdn_gating"
-        },
-        {
-          "key": "fused_gdn_gating_fp32_call",
-          "val": "fused_gdn_gating"
-        },
-        {
-          "key": "ascend_recurrent_gdn_fp32_state",
-          "val": "gdn_decode"
-        },
-        {
-          "key": "decode_recurrent_scan",
-          "val": "gdn_decode"
-        },
-        {
-          "key": "draft_context_mla_prolog_v3",
-          "val": "static_mla_prolog"
-        },
-        {
-          "key": "output_inverse_rotary",
-          "val": "static_inplace_partial_rotary_mul"
-        },
-        {
-          "key": "dcp_output_alltoall",
-          "val": "all_to_all"
-        },
-        {
-          "key": "triton_indexer_quant_cache_int8",
-          "val": "triton_indexer_quant_cache_int8"
-        }
-      ],
-      "temp_legacy_recurrent_aliases": [
-        {
-          "key": "chunk_fwd_h",
-          "val": "recurrent_scan"
-        },
-        {
-          "key": "pcp_gdn_fwd_h_rerun",
-          "val": "recurrent_scan"
-        },
-        {
-          "key": "ascend_kda_fwd_h",
-          "val": "recurrent_scan"
         }
       ],
       "recurrent_stages": [
@@ -4588,25 +4100,12 @@
                     "v": "OffloadEntryGatherKernel"
                   }
                 ]
-              },
-              {
-                "all": [
-                  {
-                    "f": "kind",
-                    "v": "kv_offload_h2d"
-                  },
-                  {
-                    "f": "temp_legacy_tag",
-                    "v": "memfabric_entry_gather"
-                  }
-                ]
               }
             ]
           },
           "emit": [
             "offload_gather"
-          ],
-          "temp_legacy_bridge": true
+          ]
         },
         {
           "when": {
@@ -4725,24 +4224,15 @@
                 "v": "tensor_materialization"
               },
               {
-                "any": [
-                  {
-                    "f": "native_kind",
-                    "v": "PadV3"
-                  },
-                  {
-                    "f": "temp_legacy_tag",
-                    "v": "tensor_pad"
-                  }
-                ]
+                "f": "native_kind",
+                "v": "PadV3"
               }
             ]
           },
           "emit": [
             "static_pad",
             "static_tensor_copy"
-          ],
-          "temp_legacy_bridge": true
+          ]
         },
         {
           "when": {
@@ -4752,16 +4242,8 @@
                 "v": "tensor_materialization"
               },
               {
-                "any": [
-                  {
-                    "f": "native_kind",
-                    "v": "ConcatD"
-                  },
-                  {
-                    "f": "temp_legacy_tag",
-                    "v": "tensor_concat"
-                  }
-                ]
+                "f": "native_kind",
+                "v": "ConcatD"
               }
             ]
           },
@@ -4769,8 +4251,7 @@
             "cat",
             "static_pad",
             "static_tensor_copy"
-          ],
-          "temp_legacy_bridge": true
+          ]
         },
         {
           "when": {
@@ -5108,10 +4589,6 @@
                   {
                     "f": "cache_kind",
                     "v": "gqa"
-                  },
-                  {
-                    "f": "temp_legacy_tag",
-                    "v": "kv_store"
                   }
                 ]
               }
@@ -5119,8 +4596,7 @@
           },
           "emit": [
             "torch_cache_scatter"
-          ],
-          "temp_legacy_bridge": true
+          ]
         },
         {
           "when": {
@@ -5136,18 +4612,13 @@
               {
                 "f": "kind",
                 "v": "ScatterPaCache"
-              },
-              {
-                "f": "temp_legacy_tag",
-                "v": "scatter_pa_kv_cache"
               }
             ]
           },
           "emit": [
             "scatter_pa_cache",
             "paged_cache_scatter"
-          ],
-          "temp_legacy_bridge": true
+          ]
         },
         {
           "when": {
@@ -5960,16 +5431,8 @@
                 "v": 0
               },
               {
-                "any": [
-                  {
-                    "f": "temp_legacy_tag",
-                    "v": "dynamic_quantize"
-                  },
-                  {
-                    "f": "q_abi_id",
-                    "v": "aclnnDynamicBlockQuantV2"
-                  }
-                ]
+                "f": "q_abi_id",
+                "v": "aclnnDynamicBlockQuantV2"
               },
               {
                 "any": [
@@ -6006,8 +5469,7 @@
           },
           "emit": [
             "block_quant"
-          ],
-          "temp_legacy_bridge": true
+          ]
         },
         {
           "when": {
@@ -6049,6 +5511,15 @@
           },
           "emit": [
             "clipped_swiglu"
+          ]
+        },
+        {
+          "when": {
+            "f": "q_abi_id",
+            "v": "aclnnTransposeQuantBatchMatMul"
+          },
+          "emit": [
+            "transpose_quant_batchmatmul"
           ]
         },
         {
@@ -6639,346 +6110,6 @@
           ]
         }
       ],
-      "temp_legacy": [
-        {
-          "when": {
-            "f": "temp_legacy_tag",
-            "op": "startswith",
-            "v": "pcp_gdn_"
-          },
-          "lookup": {
-            "fact": "temp_legacy_tag",
-            "table": "declared_triton"
-          },
-          "temp_legacy_bridge": true
-        },
-        {
-          "when": {
-            "all": [
-              {
-                "f": "temp_legacy_tag",
-                "v": "route_normalize"
-              },
-              {
-                "f": "kind",
-                "op": "in",
-                "v": [
-                  "elementwise",
-                  "aclnnDiv"
-                ]
-              },
-              {
-                "f": "has_query",
-                "v": true
-              }
-            ]
-          },
-          "emit": [
-            "route_normalize"
-          ],
-          "temp_legacy_bridge": true
-        },
-        {
-          "when": {
-            "f": "temp_legacy_tag",
-            "v": "qsa_index_cache_write"
-          },
-          "emit": [
-            "qsa_store_rows"
-          ],
-          "temp_legacy_bridge": true
-        },
-        {
-          "when": {
-            "f": "temp_legacy_tag",
-            "v": "region_summary_cache_update"
-          },
-          "lookup": {
-            "fact": "region_summary_phase",
-            "table": "region_summary"
-          },
-          "temp_legacy_bridge": true
-        },
-        {
-          "when": {
-            "f": "temp_legacy_tag",
-            "op": "in",
-            "v": [
-              "ascend_paged_mla_decode_arch22",
-              "ascend_paged_mla_decode_arch35"
-            ]
-          },
-          "emit": [
-            "paged_mla_fia"
-          ],
-          "temp_legacy_bridge": true
-        },
-        {
-          "when": {
-            "all": [
-              {
-                "f": "kind",
-                "v": "elementwise"
-              },
-              {
-                "f": "temp_legacy_tag",
-                "v": "rotary"
-              },
-              {
-                "f": "arch",
-                "v": "A3"
-              },
-              {
-                "f": "q_kv_cache_dtype",
-                "v": "int8"
-              }
-            ]
-          },
-          "emit": [
-            "interleave_rope"
-          ],
-          "temp_legacy_bridge": true
-        },
-        {
-          "when": {
-            "all": [
-              {
-                "f": "kind",
-                "v": "elementwise"
-              },
-              {
-                "any": [
-                  {
-                    "f": "temp_legacy_tag",
-                    "op": "endswith",
-                    "v": "_gamma_shift"
-                  },
-                  {
-                    "f": "op_id",
-                    "op": "endswith",
-                    "v": ".gamma_shift"
-                  }
-                ]
-              }
-            ]
-          },
-          "emit": [
-            "static_scalar_add"
-          ],
-          "temp_legacy_bridge": true
-        },
-        {
-          "when": {
-            "f": "temp_legacy_tag",
-            "v": "short_convolution"
-          },
-          "emit": [
-            "causal_conv_update",
-            "causal_conv_fn"
-          ],
-          "temp_legacy_bridge": true
-        },
-        {
-          "when": {
-            "all": [
-              {
-                "f": "temp_legacy_tag",
-                "v": "linear_output_norm_gate"
-              },
-              {
-                "any": [
-                  {
-                    "f": "recurrent_kind",
-                    "v": "kda"
-                  },
-                  {
-                    "f": "native_kind",
-                    "v": "layer_norm_gated_fwd_kernel"
-                  }
-                ]
-              }
-            ]
-          },
-          "emit": [
-            "kda_norm_gate"
-          ],
-          "temp_legacy_bridge": true
-        },
-        {
-          "when": {
-            "all": [
-              {
-                "f": "temp_legacy_tag",
-                "v": "bf16_lightning_indexer_v2"
-              },
-              {
-                "f": "kind",
-                "v": "indexer"
-              }
-            ]
-          },
-          "emit": [
-            "index_lightning_v2",
-            "index_lightning"
-          ],
-          "temp_legacy_bridge": true
-        },
-        {
-          "when": {
-            "all": [
-              {
-                "f": "temp_legacy_tag",
-                "v": "index_scores"
-              },
-              {
-                "f": "kind",
-                "v": "indexer"
-              },
-              {
-                "f": "op_id",
-                "op": "endswith",
-                "v": ".index_lightning"
-              }
-            ]
-          },
-          "emit": [
-            "index_lightning"
-          ],
-          "temp_legacy_bridge": true
-        },
-        {
-          "when": {
-            "all": [
-              {
-                "f": "temp_legacy_recurrent_tag",
-                "op": "in",
-                "v": [
-                  "ascend_recurrent_kda_arch22",
-                  "ascend_recurrent_kda_arch35",
-                  "kda_recurrent_raw_beta"
-                ]
-              },
-              {
-                "f": "temp_legacy_tag",
-                "op": "endswith",
-                "v": "arch35"
-              }
-            ]
-          },
-          "emit": [
-            "kimi_kda",
-            "kda_scan"
-          ],
-          "temp_legacy_bridge": true
-        },
-        {
-          "when": {
-            "f": "temp_legacy_recurrent_tag",
-            "op": "in",
-            "v": [
-              "ascend_recurrent_kda_arch22",
-              "ascend_recurrent_kda_arch35",
-              "kda_recurrent_raw_beta"
-            ]
-          },
-          "emit": [
-            "kda",
-            "kda_scan"
-          ],
-          "temp_legacy_bridge": true
-        },
-        {
-          "delegate": "legacy_recurrent_stage",
-          "temp_legacy_bridge": true
-        },
-        {
-          "when": {
-            "all": [
-              {
-                "f": "temp_legacy_tag",
-                "v": "moe_receive_reorder"
-              },
-              {
-                "f": "q_abi_id",
-                "v": "aclnnInplaceCopy"
-              }
-            ]
-          },
-          "emit": [
-            "static_tensor_copy"
-          ],
-          "temp_legacy_bridge": true
-        },
-        {
-          "when": {
-            "all": [
-              {
-                "f": "arch",
-                "v": "A5"
-              },
-              {
-                "f": "temp_legacy_tag",
-                "v": "swiglu_quantize"
-              },
-              {
-                "f": "q_out0_dtype",
-                "op": "in",
-                "v": [
-                  "fp8_e4m3",
-                  "fp8_e4m3fn",
-                  "mx_fp8",
-                  "mxfp8"
-                ]
-              }
-            ]
-          },
-          "emit": [
-            "swiglu_group_quant"
-          ],
-          "temp_legacy_bridge": true
-        },
-        {
-          "when": {
-            "f": "temp_legacy_tag",
-            "op": "in",
-            "v": [
-              "situ",
-              "grouped_situ"
-            ]
-          },
-          "emit": [
-            "dequant_situ_quant",
-            "static_swiglu"
-          ],
-          "temp_legacy_bridge": true
-        },
-        {
-          "lookup": {
-            "fact": "temp_legacy_tag",
-            "table": "observed"
-          },
-          "temp_legacy_bridge": true
-        },
-        {
-          "lookup": {
-            "fact": "temp_legacy_tag",
-            "table": "temp_legacy_recipes"
-          },
-          "guard_not": {
-            "all": [
-              {
-                "f": "kind",
-                "v": "add_rmsnorm"
-              },
-              {
-                "f": "_matched_id",
-                "v": "static_rmsnorm"
-              }
-            ]
-          },
-          "temp_legacy_bridge": true
-        }
-      ],
       "families": [
         {
           "delegate": "kind_recurrent_stage"
@@ -7032,10 +6163,6 @@
                     "v": true
                   },
                   {
-                    "f": "temp_legacy_tag",
-                    "v": "latent_attention0"
-                  },
-                  {
                     "f": "q_mla_variant",
                     "v": "latent_mla"
                   }
@@ -7063,8 +6190,7 @@
               }
             ]
           },
-          "reject": "{fa_quant_mode}:requires_a2_or_a3",
-          "temp_legacy_bridge": true
+          "reject": "{fa_quant_mode}:requires_a2_or_a3"
         },
         {
           "when": {
@@ -7082,10 +6208,6 @@
                   {
                     "f": "is_mla",
                     "v": true
-                  },
-                  {
-                    "f": "temp_legacy_tag",
-                    "v": "latent_attention0"
                   },
                   {
                     "f": "q_mla_variant",
@@ -7125,10 +6247,6 @@
                     "v": true
                   },
                   {
-                    "f": "temp_legacy_tag",
-                    "v": "latent_attention0"
-                  },
-                  {
                     "f": "q_mla_variant",
                     "v": "latent_mla"
                   }
@@ -7166,10 +6284,6 @@
                     "v": true
                   },
                   {
-                    "f": "temp_legacy_tag",
-                    "v": "latent_attention0"
-                  },
-                  {
                     "f": "q_mla_variant",
                     "v": "latent_mla"
                   }
@@ -7201,10 +6315,6 @@
                   {
                     "f": "is_mla",
                     "v": true
-                  },
-                  {
-                    "f": "temp_legacy_tag",
-                    "v": "latent_attention0"
                   },
                   {
                     "f": "q_mla_variant",
@@ -8939,6 +8049,15 @@
       },
       {
         "when": {
+          "f": "q_abi_id",
+          "v": "aclnnTransposeQuantBatchMatMul"
+        },
+        "emit": [
+          "transpose_quant_batchmatmul"
+        ]
+      },
+      {
+        "when": {
           "all": [
             {
               "any": [
@@ -9370,23 +8489,14 @@
               "v": "topk"
             },
             {
-              "any": [
-                {
-                  "f": "native_kind",
-                  "v": "aclnnMoeGatingTopK"
-                },
-                {
-                  "f": "temp_legacy_tag",
-                  "v": "moe_gating_topk"
-                }
-              ]
+              "f": "native_kind",
+              "v": "aclnnMoeGatingTopK"
             }
           ]
         },
         "emit": [
           "static_moe_gating_topk"
-        ],
-        "temp_legacy_bridge": true
+        ]
       },
       {
         "when": {
@@ -9516,6 +8626,23 @@
         ]
       },
       {
+        "when": {
+          "all": [
+            {
+              "f": "kind_raw_alias",
+              "v": "elementwise"
+            },
+            {
+              "f": "vocab_mask",
+              "v": true
+            }
+          ]
+        },
+        "emit": [
+          "static_masked_fill"
+        ]
+      },
+      {
         "lookup": {
           "fact": "kind_raw_alias",
           "table": "ideal_primitives"
@@ -9531,13 +8658,6 @@
           "fact": "native_kind",
           "table": "native_kinds"
         }
-      },
-      {
-        "lookup": {
-          "fact": "temp_legacy_tag",
-          "table": "ideal_primitives"
-        },
-        "temp_legacy_bridge": true
       }
     ],
     "kernel_expansion_rules": [
@@ -9592,14 +8712,6 @@
                     "right_padding",
                     "right_padding_then_shard_view"
                   ]
-                },
-                {
-                  "f": "temp_legacy_tag",
-                  "op": "in",
-                  "v": [
-                    "sequence_parallel_right_pad",
-                    "sequence_parallel_reduce_scatter_pad"
-                  ]
                 }
               ]
             },
@@ -9611,8 +8723,7 @@
         },
         "expansion": [
           "PadV3"
-        ],
-        "temp_legacy_bridge": true
+        ]
       },
       {
         "when": {
@@ -9639,14 +8750,6 @@
                     "physical_padding",
                     "right_padding",
                     "right_padding_then_shard_view"
-                  ]
-                },
-                {
-                  "f": "temp_legacy_tag",
-                  "op": "in",
-                  "v": [
-                    "sequence_parallel_right_pad",
-                    "sequence_parallel_reduce_scatter_pad"
                   ]
                 }
               ]
@@ -9667,8 +8770,7 @@
           "MemSet",
           "PadV3",
           "Cast"
-        ],
-        "temp_legacy_bridge": true
+        ]
       },
       {
         "when": {
@@ -9696,14 +8798,6 @@
                     "right_padding",
                     "right_padding_then_shard_view"
                   ]
-                },
-                {
-                  "f": "temp_legacy_tag",
-                  "op": "in",
-                  "v": [
-                    "sequence_parallel_right_pad",
-                    "sequence_parallel_reduce_scatter_pad"
-                  ]
                 }
               ]
             },
@@ -9716,8 +8810,7 @@
         "expansion": [
           "MemSet",
           "PadV3"
-        ],
-        "temp_legacy_bridge": true
+        ]
       },
       {
         "when": {
@@ -10332,6 +9425,18 @@
           ]
         },
         {
+          "symbol": "aclnnTransposeQuantBatchMatMul",
+          "in": [
+            "-x1",
+            "-x2",
+            "x1_scale",
+            "x2_scale"
+          ],
+          "out": [
+            "y"
+          ]
+        },
+        {
           "symbol": "aclnnTransposeBatchMatMul",
           "in": [
             "x1",
@@ -10626,6 +9731,27 @@
             "expanded_x",
             "expanded_row_idx",
             "expert_tokens_count"
+          ],
+          "arity_in": [
+            {
+              "n": 3,
+              "in": [
+                "x",
+                "expert_idx",
+                "scale"
+              ]
+            }
+          ],
+          "arity_out": [
+            {
+              "n": 4,
+              "out": [
+                "expanded_x",
+                "expanded_row_idx",
+                "expert_tokens_count",
+                "expanded_scale"
+              ]
+            }
           ]
         },
         {

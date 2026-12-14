@@ -273,7 +273,7 @@ class DefaultAbiCapabilityResolver(AbiCapabilityResolver):
             feature_plan, providers, hw.microarch.value.aic_count if hw.microarch.present else 0,
         )
         selectors = (
-            logical_op.semantic_kind, logical_op.op_id.rsplit(".", 1)[-1], call.native_kind, call.legacy_tag,
+            logical_op.semantic_kind, logical_op.op_id.rsplit(".", 1)[-1], call.native_kind,
             abi_query.value.abi_id if abi_query.present else "",
             binding_for(stack_policy.caller_pins, logical_op).value_or(""),
             (binding_for(features.resolved_abi_pins, logical_op) if features else binding_for(stack_policy.stack_bindings, logical_op)).value_or(""),

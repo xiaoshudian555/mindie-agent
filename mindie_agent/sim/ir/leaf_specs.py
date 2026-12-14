@@ -118,8 +118,11 @@ class GroupedMatrixParams:
     dbo_cohort_rows: tuple[int, ...] = ()
     group_list: tuple[int, ...] = field(default_factory=tuple)
     routing_valid_tokens: int = 0
+    declared_active_banks: int = 0
 
     def __post_init__(self) -> None:
+        if type(self.declared_active_banks) is not int or self.declared_active_banks < 0:
+            raise ModelingError("grouped_matrix_active_bank_count_invalid")
         _require_optional_dtype_code(self.shared_compute_dtype, "grouped_matrix_shared_compute_dtype")
         _require_optional_dtype_code(self.shared_weight_dtype, "grouped_matrix_shared_weight_dtype")
 
@@ -137,6 +140,7 @@ class GroupedMatrixParams:
             "n_tail_cnt": encode(self.n_tail_cnt),
             "routing": encode(self.routing),
             "routing_valid_tokens": encode(self.routing_valid_tokens),
+            "declared_active_banks": encode(self.declared_active_banks),
             "row_scale": encode(self.row_scale),
             "shared_compute_dtype": encode(self.shared_compute_dtype),
             "shared_intermediate": encode(self.shared_intermediate),
@@ -231,8 +235,12 @@ class MatrixKernelSpec:
     activation_scale_pack: str = ""
     weight_scale_format: DTypeCode | Literal[""] = ""
     weight_scale_pack: str = ""
+    # Independent dense BMM matrices. M is the per-matrix row count.
+    batch_groups: int = 1
 
     def __post_init__(self) -> None:
+        if self.batch_groups < 1:
+            raise ValueError("matrix_batch_groups_must_be_positive")
         _require_dtype_code(self.dtype_a, "matrix_dtype_a")
         _require_dtype_code(self.dtype_b, "matrix_dtype_b")
         _require_dtype_code(self.compute_dtype, "matrix_compute_dtype")
@@ -244,6 +252,7 @@ class MatrixKernelSpec:
         return {
             "activation_scale_format": encode(self.activation_scale_format),
             "activation_scale_pack": encode(self.activation_scale_pack),
+            "batch_groups": encode(self.batch_groups),
             "compute_dtype": encode(self.compute_dtype),
             "dtype_a": encode(self.dtype_a),
             "dtype_b": encode(self.dtype_b),
@@ -784,6 +793,7 @@ class SparseIndexerKernelSpec:
     pool_indexer: Slot[PoolIndexerParams] = EMPTY_SLOT
     selection_scan_rows: Slot[int] = EMPTY_SLOT
     quant_v2_reduction: Slot[QuantIndexerV2Reduction] = EMPTY_SLOT
+    quant_v2_vector_reduction: bool = False
     sort_dtype: Slot[DTypeCode] = EMPTY_SLOT
 
     def __post_init__(self) -> None:
@@ -793,6 +803,11 @@ class SparseIndexerKernelSpec:
         _require_dtype_code(self.output_dtype, "sparse_indexer_output_dtype")
         if self.sort_dtype.present:
             _require_dtype_code(self.sort_dtype.value, "sparse_indexer_sort_dtype")
+        if self.quant_v2_vector_reduction and (
+            self.quant_v2_reduction.present or not self.fused_topk or self.query_dtype != DTypeCode.INT8
+            or self.head_weight_dtype != DTypeCode.FP16 or not self.has_head_weights
+        ):
+            raise ValueError("incompatible_quant_indexer_vector_reduction")
 
     def visible_pairs(self) -> int:
         if not self.request_spans:
@@ -847,6 +862,7 @@ class SparseIndexerKernelSpec:
             "query_dtype": encode(self.query_dtype),
             "query_tokens": encode(self.query_tokens),
             "quant_v2_reduction": encode(self.quant_v2_reduction),
+            "quant_v2_vector_reduction": encode(self.quant_v2_vector_reduction),
             "request_spans": encode(self.request_spans),
             "residual_tokens": encode(self.residual_tokens),
             "return_values": encode(self.return_values),
@@ -1142,6 +1158,7 @@ class RecurrentKernelSpec:
     has_initial_state: tuple[bool, ...] = field(default_factory=tuple)
     fused_qk_l2norm_ops: int = 0
     fused_gdn_gate_ops: int = 0
+    gdn_launch_lengths: tuple[int, ...] = ()
     state_transfers: Slot[tuple[RecurrentStateTransfer, ...]] = EMPTY_SLOT
     triton_program: Slot[TritonProgramSpec] = EMPTY_SLOT
 
@@ -1229,6 +1246,7 @@ class RecurrentKernelSpec:
             "causal_conv": encode(self.causal_conv),
             "dtype": encode(self.dtype),
             "fused_gdn_gate_ops": encode(self.fused_gdn_gate_ops),
+            "gdn_launch_lengths": encode(self.gdn_launch_lengths),
             "fused_qk_l2norm_ops": encode(self.fused_qk_l2norm_ops),
             "gdn": encode(self.gdn),
             "has_initial_state": encode(self.has_initial_state),
@@ -1300,22 +1318,39 @@ class MoeRoutingKernelSpec:
         return rows, width, top_k
 
     def gating_arithmetic(self) -> tuple[int, int, int, int]:
-        rows, experts, selected = self.tokens, self.num_experts, self.top_k
+        rows, experts, selected, groups = self.tokens, self.num_experts, self.top_k, self.group_count
+        if (
+            self.norm_type == "softmax"
+            and self.renormalize
+            and self.selection_mode == "score"
+            and groups == 1
+            and not self.has_correction_bias
+        ):
+            alu = 2 * selected + selected * (self.routed_scaling_factor != 1.0)
+            reduce = 2 * max(0, selected - 1)
+            sfu = 2 * selected
+            sort = router_topk_work(rows, experts, selected, "expert_topk")
+            return rows * alu, rows * reduce, rows * sfu, sort
         if self.norm_type == "softmax":
             alu, reduce, sfu = 2 * experts, 2 * (experts - 1), experts
         elif self.norm_type == "sqrtsoftplus":
             alu, reduce, sfu = 0, 0, 3 * experts
         else:
-            alu, reduce, sfu = 3 * experts, 0, experts
+            alu, reduce, sfu = 2 * experts, 0, 2 * experts
         alu += experts * self.has_correction_bias
         sort = 0
         if self.selection_mode == "score":
-            groups = self.group_count
             if groups > 1:
-                alu += groups + experts
-                reduce += 2 * experts - 3 * groups
+                group_width = experts // groups
+                padded_group = ceil(group_width / SORT32_BLOCK_ELEMS) * SORT32_BLOCK_ELEMS
+                merge_passes = sum(1 for _ in sort32_merge_rounds(group_width))
+                in_group_sort = groups * (padded_group + (padded_group // SORT32_MERGE_FAN_IN) * merge_passes)
+                alu += groups
+                sort += rows * in_group_sort
                 sort += router_topk_work(rows, groups, self.group_topk, "expert_topk")
-            sort += router_topk_work(rows, experts, selected, "expert_topk")
+                sort += router_topk_work(rows, self.group_topk * group_width, selected, "expert_topk")
+            else:
+                sort += router_topk_work(rows, experts, selected, "expert_topk")
         if self.renormalize or self.norm_type == "sqrtsoftplus":
             alu += selected + 1
             reduce += selected - 1
@@ -1422,11 +1457,18 @@ class MoeDispatchKernelSpec:
     native_combine_peer_bytes: tuple[tuple[float, ...], ...] = ()
     dispatch_link_bytes: float = 0.0
     combine_link_bytes: float = 0.0
+    mc2_experts: Slot[int] = EMPTY_SLOT
+    mc2_global_bs: Slot[int] = EMPTY_SLOT
+    mc2_scaling_down: bool = False
+    local_expert_rows: Slot[int] = EMPTY_SLOT
 
     def __post_init__(self) -> None:
         _require_dtype_code(self.dtype, "moe_dispatch_dtype")
         _require_dtype_code(self.dispatch_dtype, "moe_dispatch_dispatch_dtype")
         _require_dtype_code(self.combine_dtype, "moe_dispatch_combine_dtype")
+        for count in (self.mc2_experts, self.mc2_global_bs, self.local_expert_rows):
+            if count.present and (type(count.value) is not int or count.value < 0):
+                raise ModelingError("mc2_invalid_rank_geometry")
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -1453,6 +1495,10 @@ class MoeDispatchKernelSpec:
             "mc2_comm_alg": encode(self.mc2_comm_alg),
             "native_peer_bytes": encode(self.native_peer_bytes),
             "native_combine_peer_bytes": encode(self.native_combine_peer_bytes),
+            "mc2_experts": encode(self.mc2_experts),
+            "mc2_global_bs": encode(self.mc2_global_bs),
+            "mc2_scaling_down": encode(self.mc2_scaling_down),
+            "local_expert_rows": encode(self.local_expert_rows),
             "routing": encode(self.routing),
             "stage": encode(self.stage),
             "status_bytes": encode(self.status_bytes),
@@ -1716,7 +1762,11 @@ def rotary_invocation_lanes(
 
 def partial_rotary_work(tokens: int, heads: int, width: int) -> int:
     rows = tokens * heads
-    return rotary_lane_work(6, rows, width, rows, width // 2) + 2 * max(0, rows - tokens) * width
+    # BF16 in/out casts, two products, a pair permutation, an addition and
+    # one sign per pair. InplacePartialRotaryMulABA::ComputeMul reuses one
+    # FP32 cosine/sine row with zero repeat stride. InterleaveModeVFMixed
+    # also reuses the coefficients directly, without a per-head expansion.
+    return rotary_lane_work(6, rows, width, rows, width // 2)
 
 
 def mrope_lane_work(
@@ -1885,7 +1935,8 @@ VectorNormVariant: TypeAlias = Literal[
     "engram_gate_apply", "ple_ngram_ids", "ple_gate", "route_normalize",
     "pointwise_alu", "pointwise_activation", "softmax",
 ]
-_VALID_VECTOR_NORM_VARIANTS: frozenset[str] = frozenset(get_args(VectorNormVariant))
+_VECTOR_NORM_MEMBERS: tuple[VectorNormVariant, ...] = get_args(VectorNormVariant)
+_VALID_VECTOR_NORM_VARIANTS: frozenset[str] = frozenset(_VECTOR_NORM_MEMBERS)
 
 VECTOR_NORM_VARIANTS: Mapping[str, VectorNormVariant] = MappingProxyType({
     "rmsnorm": "rmsnorm", "rmsnorm_quant": "add_rmsnorm_quant",
@@ -1975,9 +2026,16 @@ def mx_quant_terms(
     width = shape[-1]
     if group < 1 or width % group or prod(scale_shape) != prod(shape) // group:
         raise ModelingError("vector_mx_requires_complete_published_groups")
-    if dtype not in {DTypeCode.FP8_E4M3, DTypeCode.FP8_E5M2}:
+    # The target format bounds the maximum unbiased exponent. E2M1
+    # has largest finite magnitude 6, hence the highest exponent is 2.
+    if dtype in {DTypeCode.FP4_E2M1, DTypeCode.MXFP4}:
+        max_exponent = 2
+    elif dtype in {DTypeCode.FP8_E4M3, DTypeCode.MXFP8}:
+        max_exponent = 8
+    elif dtype == DTypeCode.FP8_E5M2:
+        max_exponent = 15
+    else:
         raise ModelingError(f"vector_mx_output_format_unsupported:{dtype}")
-    max_exponent = 8 if dtype == DTypeCode.FP8_E4M3 else 15
     blocks = (*shape[:-1], width // group)
     lanes = (*blocks, group)
     scale_bits = 32 if input_dtype == fp32 else 16
@@ -2286,7 +2344,7 @@ class TritonProgramWork:
     dots: tuple[TritonDot, ...] = ()
     atomic_updates: int = 0
     atomic_contention: int = 1
-    vector_precision: Slot[Literal["fp32"]] = EMPTY_SLOT
+    vector_precision: Slot[Literal[DTypeCode.FP32]] = EMPTY_SLOT
 
     def __post_init__(self) -> None:
         if min(self.vector_ops, self.reduction_ops, self.sfu_ops, self.scalar_ops, self.simt_instructions,
@@ -2662,6 +2720,8 @@ class AttnResParams:
     ub_overhead_bytes: int = 0
     fused_chain: bool = False
     need_backward: bool = False
+    save_materialized: bool = False
+    optimize_prefill: bool = False
 
     def arithmetic(self, tokens: int, hidden: int) -> tuple[int, int, int, int, int]:
         add = 4 * tokens * hidden * self.fuse_add
@@ -2679,6 +2739,8 @@ class AttnResParams:
             "capacity": encode(self.capacity),
             "fuse_add": encode(self.fuse_add),
             "fused_chain": encode(self.fused_chain),
+            "save_materialized": encode(self.save_materialized),
+            "optimize_prefill": encode(self.optimize_prefill),
             "need_backward": encode(self.need_backward),
             "output_norm": encode(self.output_norm),
             "token_stride": encode(self.token_stride),

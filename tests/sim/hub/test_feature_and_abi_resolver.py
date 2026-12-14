@@ -42,7 +42,7 @@ from mindie_agent.sim.ir.hub_contracts import (
     StackBindingPolicy,
 )
 from mindie_agent.sim.ir.linear_sharding import LinearShardingPlan
-from mindie_agent.sim.ir.logical_graph import LogicalOpNode, ParallelTopology
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, ParallelTopology, TensorSpec
 from mindie_agent.sim.ir.op_contracts import (
     OpPortContract,
     OpShardingContract,
@@ -69,7 +69,7 @@ from mindie_agent.sim.schema.export_format import (
     resolve_dual_output_paths,
 )
 from mindie_agent.sim.schema.model import ModelSpec
-from mindie_agent.sim.schema.operators import OpSpec, StateEffect
+from mindie_agent.sim.schema.operators import StateEffect
 from mindie_agent.sim.schema.overrides import Override
 from mindie_agent.sim.schema.report import StepKpiReceipt
 from mindie_agent.sim.schema.stack import CacheStateABI
@@ -87,13 +87,14 @@ pytestmark = pytest.mark.tier0
 @pytest.mark.parametrize("recipe", ("hc_mix", "hc_post_mix"))
 def test_mhc_sequence_parallel_input_remains_a_data_edge(recipe):
     shape = (8, 32)
-    shard = OpSpec(
-        "shard", "barrier", "decode", 0, 0, (), shape, shape, shape, shape, recipe="sp_shard",
+    tensor = TensorSpec("x", shape, DTypeCode.BF16, 8 * 32 * 2)
+    shard_node = LogicalOpNode(
+        "shard", "barrier", 0, "decode", (tensor,), (tensor,), (), (), "barrier",
         sharding=OpShardingContract(sequence_parallel=Slot.of(SequenceParallelDeclaration(True))),
         ports=OpPortContract(materialization=Slot.of("view")),
     )
-    mix = replace(shard, op_id="mix", family="mhc", recipe=recipe, deps=(shard.op_id,))
-    assert _ordered_edges(mix, {shard.op_id: shard}) == ((shard.op_id,), ())
+    mix_node = replace(shard_node, op_id="mix", semantic_kind="mhc", quant_role="mhc", data_deps=(shard_node.op_id,))
+    assert _ordered_edges(mix_node, {shard_node.op_id: shard_node}) == ((shard_node.op_id,), ())
 
 
 def test_deepseek_catalog_candidates_are_sealed_and_unavailable():
@@ -660,19 +661,25 @@ def test_hub_abi_package_loc_cap_layer3_acyclicity_and_facade_parity():
 
     assert not (hub_dir / "abi" / "query_ports.py").exists(), "legacy query_ports.py must stay removed"
     for mod_path in sorted((hub_dir / "abi").glob("*.py")):
-        tree = ast.parse(mod_path.read_text(encoding="utf-8"))
+        text = mod_path.read_text(encoding="utf-8")
+        tree = ast.parse(text)
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:
                 priv = [a.name for a in node.names if a.name.startswith("_") and not a.name.startswith("__")]
                 assert not priv, f"{mod_path.name} has forbidden sibling private import(s): {priv}"
         reads = [
             node for node in ast.walk(tree)
-            if isinstance(node, ast.Attribute) and node.attr == "source_recipe"
+            if isinstance(node, ast.Attribute) and node.attr in {"source_recipe", "legacy_tag"}
         ]
-        if mod_path.name == "types.py":
-            assert len(reads) <= 1, f"types.py must keep at most 1 boundary source_recipe read, got {len(reads)}"
-        else:
-            assert not reads, f"{mod_path.name} must have zero source_recipe attribute reads"
+        assert not reads, f"{mod_path.name} must have zero source_recipe/legacy_tag attribute reads: {len(reads)}"
+        assert "source_recipe" not in text, f"{mod_path.name} must have zero source_recipe references"
+        assert "temp_legacy" not in text, f"{mod_path.name} must have zero temp_legacy references"
+        assert "legacy_tag" not in text, f"{mod_path.name} must have zero legacy_tag references"
+    manifest_text = (hub_dir.parent / "_data" / "abi" / "abi_schema_manifest.json").read_text(encoding="utf-8")
+    assert "temp_legacy" not in manifest_text, "abi_schema_manifest.json must have zero temp_legacy references"
+    assert "legacy_tag" not in manifest_text, "abi_schema_manifest.json must have zero legacy_tag references"
+    contracts_text = (hub_dir.parent / "ir" / "op_domain_contracts.py").read_text(encoding="utf-8")
+    assert "source_recipe" not in contracts_text, "op_domain_contracts.py must have zero source_recipe references"
 
 
 def test_declarative_abi_spec_fail_closed_validation(tmp_path: Path):
@@ -688,6 +695,8 @@ def test_declarative_abi_spec_fail_closed_validation(tmp_path: Path):
     spec = load_abi_spec()
     assert len(spec.descriptors) >= 280
     assert set(spec.candidate_rules) >= {"pre_observed", "post_observed", "families", "moe", "grouped_moe", "qfa", "mla", "gdn_prefill"}
+    assert "temp_legacy" not in spec.candidate_rules
+    assert "temp_legacy_recipes" not in spec.tables
 
     bad_emit = copy.deepcopy(base_doc)
     bad_emit["resolver_spec"]["candidate_rules"]["moe"].append({"emit": ["nonexistent_abi_desc_id"]})
@@ -712,7 +721,7 @@ def test_declarative_abi_spec_fail_closed_validation(tmp_path: Path):
 
 
 def test_declarative_group1_group2_pure_structural_dispatch():
-    """Verify all Group 1+2 pure-structural rules resolve with empty source_recipe."""
+    """Verify all Group 1+2 pure-structural rules resolve via typed attributes only."""
     from mindie_agent.sim.hub.abi import AbiCallContext, select_candidates
     from mindie_agent.sim.ir.bindings import PortName, SymbolName
     from mindie_agent.sim.ir.logical_graph import LogicalOpAttributes, TensorSpec

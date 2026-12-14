@@ -25,6 +25,7 @@ from mindie_agent.sim.catalog.expert_slots import (
     a5_w8a8_dynamic_level3,
     flashcomm1_pipeline_supported,
     megamoe_routed_geometry_supported,
+    resolve_moe_route_policy,
 )
 from mindie_agent.sim.catalog.ops import effective_linear_method
 from mindie_agent.sim.catalog.paired_sfa import validate_dspark_cache
@@ -833,6 +834,18 @@ def _build_plan(
         essence.sequence_parallel, enabled=placement.enabled,
         replicated_sp_dense_ffn=placement.replicated_sp_dense_ffn,
     ))
+    effective_mc2: Literal[0, 1, 2, 3] = mode if on(_MC2) else 0
+    if effective_mc2 == 3 and model.present:
+        moe_policy = resolve_moe_route_policy(
+            arch=arch,
+            model=model.value,
+            requested_fused_mc2=Slot.of(3),
+            requested_mso=False,
+            tp=tp,
+            enable_shared_expert_dp=request.enable_shared_expert_dp,
+        )
+        if moe_policy["effective_enable_fused_mc2"] == 2:
+            effective_mc2 = 2
     return ResolvedFeatureMechanisms(
         policy.stack_id, track, policy.phase, policy.role, tuple(states.values()),
         GraphCaptureFeatureConfig(
@@ -848,7 +861,7 @@ def _build_plan(
             **{feature: on(feature) for feature in _PARALLEL_FEATURES},
         ),
         MoeRoutingFeatureConfig(
-            enable_fused_mc2=mode if on(_MC2) else 0, mc2_comm_alg=request.mc2_comm_alg,
+            enable_fused_mc2=effective_mc2, mc2_comm_alg=request.mc2_comm_alg,
             multistream_overlap_shared_expert=on(_MSO), enable_shared_expert_dp=request.enable_shared_expert_dp,
             force_eplb_mode=request.force_eplb_mode if on("force_eplb") else "off",
             eplb_mode=request.eplb_mode if on("eplb") else "off",

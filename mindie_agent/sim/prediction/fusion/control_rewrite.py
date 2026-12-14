@@ -19,8 +19,7 @@
   pure-control predecessors become ``control_deps`` on the fused node. Every
   reference to a contracted member in deps or control edges is rewritten and
   deduplicated in first-occurrence order. A genuine dependency cycle raises
-  ``fusion_boundary_order_invalid``. Only one SSA implementation exists; legacy
-  ``OpSpec`` entrypoints are thin ``# TEMP_B2_TO_B4_BRIDGE`` adapters.
+  ``fusion_boundary_order_invalid``. Only one SSA implementation exists.
 [Timeouts & Locks] Finite tuple/mapping arithmetic; no I/O, clocks or locks.
 [Side-Effect Policy] Pure functions over immutable nodes and port contracts.
 """
@@ -29,7 +28,6 @@ from __future__ import annotations
 import heapq
 from collections.abc import Mapping
 from dataclasses import replace
-from typing import TYPE_CHECKING
 
 from mindie_agent.sim.ir.domain_types import NodeId, PortName
 from mindie_agent.sim.ir.graph_rewriter import build_def_use_index, rewire_port_contract
@@ -41,11 +39,7 @@ from mindie_agent.sim.ir.op_contracts import (
     PortBindingRecord,
 )
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.prediction.values.typed import _opspec_as_logical_node
 from mindie_agent.sim.prediction.values.uses import _node_input_ports
-
-if TYPE_CHECKING:
-    from mindie_agent.sim.schema.operators import OpSpec
 
 _CONTROL_FAMILIES = frozenset({"event", "barrier"})
 
@@ -305,58 +299,3 @@ def _rewrite_consumers_logical(
             return tuple(rewritten), anchor
     ordered, anchor = _stable_topological_placement_logical(rewritten, fused, first_member)
     return tuple(ordered), anchor
-
-
-# ---------------------------------------------------------------------------
-# # TEMP_B2_TO_B4_BRIDGE: thin OpSpec boundary adapters -> pure SSA core
-# ---------------------------------------------------------------------------
-
-
-def external_control_names(member_specs: tuple[OpSpec, ...], members: set[str], by_name: Mapping[str, OpSpec]) -> tuple[str, ...]:
-    return external_control_names_logical(tuple(_opspec_as_logical_node(s) for s in member_specs), members, {k: _opspec_as_logical_node(v) for k, v in by_name.items()})  # TEMP_B2_TO_B4_BRIDGE
-
-
-def external_declared_control_names(member_specs: tuple[OpSpec, ...], members: set[str], by_name: Mapping[str, OpSpec]) -> tuple[str, ...]:
-    return external_declared_control_names_logical(tuple(_opspec_as_logical_node(s) for s in member_specs), members, {k: _opspec_as_logical_node(v) for k, v in by_name.items()})  # TEMP_B2_TO_B4_BRIDGE
-
-
-def region_boundary_ports(ops: tuple[OpSpec, ...], members: set[str], operand_layout: Mapping[str, tuple[tuple[str, str], ...]]) -> tuple[tuple[str, str], ...]:
-    return _region_boundary_ports_logical(tuple(_opspec_as_logical_node(o) for o in ops), members, operand_layout)  # TEMP_B2_TO_B4_BRIDGE
-
-
-def incoming_boundary_controls(member_specs: tuple[OpSpec, ...], members: set[str], boundary: tuple[tuple[str, str], ...], by_name: Mapping[str, OpSpec]) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    return incoming_boundary_controls_logical(tuple(_opspec_as_logical_node(s) for s in member_specs), members, boundary, {k: _opspec_as_logical_node(v) for k, v in by_name.items()})  # TEMP_B2_TO_B4_BRIDGE
-
-
-def apply_incoming_controls(fused: OpSpec, member_specs: tuple[OpSpec, ...], members: set[str], boundary: tuple[tuple[str, str], ...], by_name: Mapping[str, OpSpec]) -> OpSpec:
-    """# TEMP_B2_TO_B4_BRIDGE: forward to ``apply_incoming_controls_logical``."""
-    updated = apply_incoming_controls_logical(
-        _opspec_as_logical_node(fused), tuple(_opspec_as_logical_node(s) for s in member_specs),
-        members, boundary, {k: _opspec_as_logical_node(v) for k, v in by_name.items()},
-    )
-    return replace(fused, deps=updated.data_deps, ports=updated.ports)
-
-
-def references_member(op: OpSpec, members: set[str]) -> bool:
-    return _references_member_logical(_opspec_as_logical_node(op), members)  # TEMP_B2_TO_B4_BRIDGE
-
-
-def ordering_prerequisites(all_ops: tuple[OpSpec, ...]) -> dict[str, set[str]]:
-    return _ordering_prerequisites_logical(tuple(_opspec_as_logical_node(o) for o in all_ops))  # TEMP_B2_TO_B4_BRIDGE
-
-
-def rewrite_consumers(
-    ops: tuple[OpSpec, ...], members: set[str], operand_layout: Mapping[str, tuple[tuple[str, str], ...]],
-    fused: OpSpec, value_port: Mapping[str, str], by_name: Mapping[str, OpSpec],
-) -> tuple[tuple[OpSpec, ...], int]:
-    """# TEMP_B2_TO_B4_BRIDGE: forward to ``_rewrite_consumers_logical``."""
-    orig_by_id = {op.op_id: op for op in ops}
-    rewritten, anchor = _rewrite_consumers_logical(
-        tuple(_opspec_as_logical_node(op) for op in ops), members, operand_layout,
-        _opspec_as_logical_node(fused), value_port, {k: _opspec_as_logical_node(v) for k, v in by_name.items()},
-    )
-    return tuple(
-        orig_by_id[n.op_id] if n.data_deps == orig_by_id[n.op_id].deps and n.ports == orig_by_id[n.op_id].ports
-        else replace(orig_by_id[n.op_id], deps=n.data_deps, ports=n.ports)
-        for n in rewritten
-    ), anchor

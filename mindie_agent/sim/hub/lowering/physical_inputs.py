@@ -8,406 +8,513 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Physical operand materialization, persistent buffer roles, and local producer tracing.
+"""Physical operand materialization, scale-plane binding, and quant resolution.
 
-[Role] Resolve physical input operands, KV cache write destinations, native operand declarations,
-       and executable local producer edges for compiled rank kernels.
-[Invariants] Strictly pure projections over prepared rank values and typed IR contracts.
-[Timeouts & Locks] Synchronous in-memory projections with no locks.
-[Side-Effect Policy] Returns immutable operand tuples and TensorPortContract values.
+[Role] Resolve physical inputs, KV cache targets, producers, scale ports, and LayerQuantBinding.
+[Invariants] Pure LogicalOpNode SSA IR, zero sibling private imports, zero lambdas.
+[Timeouts & Locks] Synchronous in-memory, lock-free.
+[Side-Effect Policy] Pure; returns immutable operand, TensorPortContract, and LayerQuantBinding records.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from math import ceil, prod
 from types import MappingProxyType
-from typing import Final
+from typing import Final, Literal
 
-from mindie_agent.contracts.abi_registry import symbols as cann_symbols
-from mindie_agent.sim.catalog.weight_terms import vocab_parallel_rows
+from mindie_agent.contracts.abi_registry import symbols as _cs
+from mindie_agent.sim.catalog.draft import draft_quant as _dq
+from mindie_agent.sim.catalog.quant import apply_layer_quant_override as _aqo
+from mindie_agent.sim.catalog.weight_terms import vocab_parallel_rows as _vpr
 from mindie_agent.sim.hub.graph_rewrite import (
-    bound_operand as _bound_operand,
+    attn_res_physical_inputs_logical as _ar_in,
 )
 from mindie_agent.sim.hub.graph_rewrite import (
-    hc_physical_inputs,
+    bound_operand as _bo,
 )
-from mindie_agent.sim.ir.bindings import DTypeCode
-from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
-from mindie_agent.sim.ir.logical_graph import LogicalModelGraph
-from mindie_agent.sim.ir.op_domain_contracts import NativeCallDeclaration
+from mindie_agent.sim.hub.graph_rewrite import (
+    hc_physical_inputs_logical as _hc_in,
+)
+from mindie_agent.sim.hub.graph_rewrite import (
+    rotary_physical_inputs_logical as _rot_in,
+)
+from mindie_agent.sim.ir import affine_legalize as _af
+from mindie_agent.sim.ir import bindings as _b
+from mindie_agent.sim.ir import leaf_linkage as _ll
+from mindie_agent.sim.ir import leaf_specs as _ls
+from mindie_agent.sim.ir import op_domain_contracts as _od
+from mindie_agent.sim.ir import physical_plan as _pp
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT as _ES
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.prediction.frontend.quant_indexer_builders import bind_indexer_v2_operands
-from mindie_agent.sim.prediction.frontend.shared_expert_builders import (
-    shared_gate_inputs,
-    shared_swiglu_inputs,
-    swiglu_boundary,
-)
+from mindie_agent.sim.prediction.frontend import quant_indexer_builders as _qib
+from mindie_agent.sim.prediction.frontend import shared_expert_builders as _seb
+from mindie_agent.sim.prediction.operators.mc2.row_layout import mega_layout as _ml
 from mindie_agent.sim.prediction.values.typed import LoweringValue
-from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
-from mindie_agent.sim.schema.operators import OpSpec
-from mindie_agent.sim.schema.workload import RequestView
+from mindie_agent.sim.schema.abi import AbiQueryKey
+from mindie_agent.sim.schema.case import Case
+from mindie_agent.sim.schema.common import ModelingError as _ME
+from mindie_agent.sim.schema.common import dtype_bytes as _db
+from mindie_agent.sim.schema.compute_peak_aliases import canonical_format as _cf
+from mindie_agent.sim.schema.model import LayerPlan
+from mindie_agent.sim.schema.model_types import DraftSpec
 
-from .affine import _RankInputs
-from .geometry import _cache_write_bytes
-from .semantics import _semantic_kind
-from .types import (
-    _AGMM_KINDS,
-    _ATTN_RES_INPUTS,
-    _INDEXER_FAMILIES,
-    _PAIRED_MLA_BUFFER_PREFIX,
-    _SCALE_OUTPUTS,
-    _SCATTER_CACHE_NATIVE_KIND,
-    _WEIGHTED_NORMS,
-    _abi_dtype,
-    _Edges,
-    _is_attn_res,
-    _is_hc_native_op,
-    _is_paired_mla_pool_anchor,
-    _kernels,
-    _native_tensor_port,
-    _RankOpsById,
-    _text,
-    _Values,
-    _ValuesById,
-)
+from . import types as _t
+from .semantics import semantic_kind as _sk
+from .types import RANK_2 as _R2
+from .types import Node, NodesById, QuantBind, Values
+from .types import dt_code as _dc
+from .types import node_dtype as _ndt
+from .types import slot_text as _st
+from .values import RankInputs, operand_box
 
-_PA_NZ_LANE_BYTES_1B: Final[int] = 32
-_PA_NZ_LANE_BYTES_2B: Final[int] = 16
-
-_PERSISTENT_PORT_ROLES: Final[Mapping[str, str]] = MappingProxyType({
+FUSED_MOE_MSD_SCALE_GROUP: Final[int] = 128
+_L1 = 32
+_L2 = 16
+_FB = 128
+_FM = 4
+_MM = 3
+_I8S = 2
+_A22 = frozenset({"A2", "A3"})
+_W4B = frozenset({"bias", "biases", "weight_assist_matrix", "weight_assist"})
+_FDT = frozenset({"bf16", "fp16", "fp32"})
+_MDT = frozenset({"e8m0", "fp8_e8m0", "ue8m0"})
+_EWS = frozenset({"weight_scale", "weight_scales", "scale_b", "x2_scale", "antiquant_scale"})
+_PR = MappingProxyType({
     "weight": "embedding_weight", "gamma": "norm_gamma", "k": "kv_cache", "k_descale": "kv_cache",
     "key_cache": "kv_cache", "value_cache": "kv_cache", "scale_cache": "kv_cache", "cos_sin_table": "rope_coefficients",
 })
+_NO_SC: Final[_ll.ScalePlane] = _ll.ScalePlane("none", "", "", (), 0, 0)
 
 
-def _persistent_port_role(port_name: str, producer: str, rank: int) -> str | None:
-    if producer.startswith(f"r{rank}:{_PAIRED_MLA_BUFFER_PREFIX}") and port_name in {"src", "k_cache", "ckv_cache"}:
+def _ge_in(_n: Node, ins: Values) -> Values:
+    return tuple({**v, "layout_name": "FRACTAL_NZ"} if v["role"] == "weight" else v for v in ins)
+
+
+_BIN: Final[Mapping[str, Callable[[Node, Values], Values]]] = MappingProxyType({
+    "shared_dequant": _seb.shared_swiglu_inputs_logical,
+    "shared_accumulator": _seb.shared_gate_inputs_logical,
+    "grouped_epilogue": _ge_in,
+})
+
+
+def bind_implicit_weight_scale(kernel: _pp.PhysicalKernelOp, source: Node) -> _pp.PhysicalKernelOp:
+    if (wt := next((p for p in kernel.input_ports if p.port_name == "weight"), None)) is None:
+        return kernel
+    bx, fl = operand_box(wt.port_name, wt.logical_shape, source.ports.tensor_inputs)
+    dm = _pp.implicit_weight_scale_demand(kernel, wt, box=bx, full_shape=fl)
+    return replace(kernel, implicit_weight_scale_bytes=dm.value.required_physical_scale_bytes) if dm.present else kernel
+
+
+def persistent_port_role(port_name: str, producer: str, rank: int) -> str | None:
+    if producer.startswith(f"r{rank}:{_t.PAIRED_MLA_BUFFER_PREFIX}") and port_name in {"src", "k_cache", "ckv_cache"}:
         return "kv_cache"
-    return _PERSISTENT_PORT_ROLES.get(port_name)
+    return _PR.get(port_name)
 
 
-def _value_cache_source(
-    op: OpSpec, inputs: _Values, by_id: _RankOpsById, values: _ValuesById,
-    edges: Mapping[str, _Edges],
-) -> LoweringValue:
-    named = next((value for value in inputs if value["output"] in {"value", "v"}), None)
-    if named is not None:
-        return named
-    payloads = tuple(value for value in inputs if value["output"] not in _SCALE_OUTPUTS)
-    if len(payloads) == 2:
-        return payloads[1]
-    # Fused rotary can publish Q and K while V remains a view of the packed QKV.
-    pending = [inputs[0]["producer"]]
-    visited: set[str] = set()
-    while pending:
-        producer = pending.pop()
-        if producer in visited or producer not in by_id:
+def _vcs(n: Node, ins: Values, bid: NodesById, vals: _t.ValuesById, ed: Mapping[str, _t.Edges]) -> LoweringValue:
+    if (nm := next((v for v in ins if v["output"] in {"value", "v"}), None)) is not None:
+        return nm
+    if len(pls := tuple(v for v in ins if v["output"] not in _t.SCALE_OUTPUTS)) == _R2:
+        return pls[1]
+    pd, sn = [ins[0]["producer"]], set[str]()
+    while pd:
+        if (pid := pd.pop()) in sn or pid not in bid:
             continue
-        visited.add(producer)
-        available = values[producer]
-        named = next((value for value in available if value["output"] in {"value", "v"}), None)
-        if named is not None:
-            return named
-        source = by_id[producer]
-        packed_qkv = source.family == "qkv_projection" or (
-            source.family in _AGMM_KINDS and any(
-                origin.family.present and origin.family.value.value == "qkv_projection"
-                for origin in source.execution.fusion.fused_origin_scopes
-            )
-        )
-        if packed_qkv and available:
-            return available[0]
-        pending.extend(reversed(edges[producer][0]))
-    raise ModelingError(f"cache_write_value_producer_required:{op.op_id}")
-
-
-def _cache_write_operands(
-    op: OpSpec, inputs: _Values, graph: LogicalModelGraph,
-    rank: int, requests: tuple[RequestView, ...], by_id: _RankOpsById, prepared: _RankInputs,
-) -> _Values:
-    if not inputs or op.family not in {"cache_store", "kv_cache_write"}:
-        return inputs
-    planes = tuple((plane.port.value, plane.heads, plane.width, plane.dtype.value) for plane in op.ports.kv_ports)
-    rows = op.local_shape[0]
-    kind = op.execution.attention.cache_kind.text_or("")
-    if not planes:
-        write_bytes = _cache_write_bytes(op, by_id=by_id)
-        is_scatter = (
-            _text(op.execution.attention.cache_epilog) == _SCATTER_CACHE_NATIVE_KIND
-            or _text(op.execution.lowering.native_kind) == _SCATTER_CACHE_NATIVE_KIND
-        )
-        if (
-            (kind not in {"mla", "latent", "swa", "index_store", "index_scale_store"} and not is_scatter)
-            or not rows or (not write_bytes and kind not in {"index_store", "index_scale_store"})
+        sn.add(pid)
+        av, src = vals[pid], bid[pid]
+        if (nm := next((v for v in av if v["output"] in {"value", "v"}), None)) is not None:
+            return nm
+        if av and (
+            src.semantic_kind == "qkv_projection"
+            or (src.semantic_kind in _t.AGMM_KINDS and any(_st(o.family) == "qkv_projection" for o in src.execution.fusion.fused_origin_scopes))
         ):
-            return inputs
-        width = (
-            ceil(write_bytes / (rows * dtype_bytes(op.dtype)))
-            if write_bytes else max(1, prod(op.local_shape[1:]))
-        )
-        planes = (("key", 1, width, op.dtype),)
-    cache = graph.checkpoint_quant.cache_state_abi
-    block = cache.kv_block_size_tokens
-    blocks = sum(ceil((view.context + view.logical_q_len) / block) for view in requests if not view.padding)
-    blocks = max(1, blocks, ceil(rows / block))
-    if kind in {"index_store", "index_scale_store"} and cache.kv_pool_num_blocks.value_or(0) > 0:
-        blocks = cache.kv_pool_num_blocks.value
-    view = op.ports.kv_ports
-    sources: _Values = (inputs[0],)
-    if len(planes) == 2:
-        sources += (_value_cache_source(op, inputs, by_id, prepared.values, prepared.edges),)
-    prefix = "draft." if op.phase.startswith("draft") else ""
-    if kind in {"index_store", "index_scale_store"} or (op.family == "kv_cache_write" and not view):
-        prefix += "index.scale." if kind == "index_scale_store" else "index."
-    payloads: list[LoweringValue] = list(inputs) if len(planes) == 1 else []
-    destinations: list[LoweringValue] = []
-    for (role, heads, width, dtype), source in zip(planes, sources, strict=True):
-        if len(planes) == 2:
-            payloads.append({
-                **_bound_operand(role, source["dtype"], (rows, heads, width),
-                                 producer=source["producer"], output=str(source["output"])),
-                "value_id": source["value_id"],
-            })
-        name = f"{role}_cache"
-        layout = op.execution.attention.kv_layout.value_or(cache.kv_layout)
-        state_shape = (blocks, block, heads, width)
-        if layout in {"NZ", "PA_NZ"}:
-            lane = _PA_NZ_LANE_BYTES_1B if dtype_bytes(dtype) == 1 else _PA_NZ_LANE_BYTES_2B
-            storage = (blocks, ceil(heads * width / lane), block, lane)
-            layout = "PA_NZ"
+            return av[0]
+        pd.extend(reversed(ed[pid][0]))
+    raise _ME(f"cache_write_value_producer_required:{n.op_id}")
+
+
+def _cwo(n: Node, ins: Values, g: _t.Graph, rk: int, req: _t.Requests, bid: NodesById, prep: RankInputs) -> Values:
+    if not ins or n.semantic_kind not in {"cache_store", "kv_cache_write"}:
+        return ins
+    at = n.execution.attention
+    plns = tuple((p.port.value, p.heads, p.width, p.dtype.value) for p in n.ports.kv_ports)
+    sh, dt, kd = _t.node_shape(n), _ndt(n), at.cache_kind.text_or("")
+    r = sh[0] if sh else 0
+    if not plns:
+        wb = _t.cache_write_bytes(n, by_id=bid)
+        isc = _t.SCATTER_CACHE_NATIVE_KIND in {_st(at.cache_epilog), _t.native_kind(n)}
+        if (
+            (kd not in {"mla", "latent", "swa", "index_store", "index_scale_store"} and not isc)
+            or not r or (not wb and kd not in {"index_store", "index_scale_store"})
+        ):
+            return ins
+        plns = (("key", 1, ceil(wb / (r * _db(dt))) if wb else max(1, prod(sh[1:])), dt),)
+    ca = g.checkpoint_quant.cache_state_abi
+    blk = ca.kv_block_size_tokens
+    blks = (
+        ca.kv_pool_num_blocks.value if kd in {"index_store", "index_scale_store"} and ca.kv_pool_num_blocks.value_or(0) > 0
+        else max(1, sum(ceil((v.context + v.logical_q_len) / blk) for v in req if not v.padding), ceil(r / blk))
+    )
+    srcs: Values = (ins[0],) if len(plns) != _R2 else (ins[0], _vcs(n, ins, bid, prep.values, prep.edges))
+    px = ("draft." if n.role == "draft" else "") + (
+        ("index.scale." if kd == "index_scale_store" else "index.")
+        if kd in {"index_store", "index_scale_store"} or (n.semantic_kind == "kv_cache_write" and not n.ports.kv_ports) else ""
+    )
+    pls: list[LoweringValue] = list(ins) if len(plns) == 1 else []
+    dst: list[LoweringValue] = []
+    for (rl, hd, w, pdt), s in zip(plns, srcs, strict=True):
+        if len(plns) == _R2:
+            op = _bo(rl, s["dtype"], (r, hd, w), producer=s["producer"], output=str(s["output"]))
+            pls.append({**op, "value_id": s["value_id"]})
+        ly, ssh = at.kv_layout.value_or(ca.kv_layout), (blks, blk, hd, w)
+        ln = _L1 if _db(pdt) == 1 else _L2
+        st, ly = ((blks, ceil(hd * w / ln), blk, ln), "PA_NZ") if ly in {"NZ", "PA_NZ"} else (ssh, ly)
+        dst.append(_bo(f"{rl}_cache", pdt, ssh, producer=f"r{rk}:{px}l{n.layer_idx}.{rl}_cache", layout=ly, storage_shape=st))
+    return (*pls, *dst, _bo("slot_mapping", _st(n.quant.slot_dtype, "int64" if len(plns) == 1 else "int32"), (r,)))
+
+
+def _ngs(n: Node) -> bool:
+    return n.semantic_kind == "elementwise" and not n.data_deps and n.quant.weight_offset.value_or(0.0) != 0.0
+
+
+def _dni(n: Node, dl: _od.NativeCallDeclaration, ins: Values, bid: NodesById, vals: _t.ValuesById, *, rk: int) -> Values:
+    pos = len(ins) == len(dl.inputs) and not any(p.producer.present for p in dl.inputs)
+    fdt, out = _ndt(n), list[LoweringValue]()
+    for i, geo in enumerate(dl.inputs):
+        pt, pid, onm = _t.native_tensor_port(geo, fdt), _st(geo.producer), _st(geo.producer_port)
+        if pid in vals:
+            if (src := next((v for v in vals[pid] if not onm or v["output"] == onm), None)) is None:
+                raise _ME(f"native_operand_producer_port_missing:{n.op_id}:{pid}:{onm}")
+        elif pid:
+            if (src := next((v for v in ins if (p := bid.get(v["producer"])) is not None and pid in _t.node_source_ids(p)), None)) is None:
+                raise _ME(f"native_operand_producer_missing:{n.op_id}:{pid}")
         else:
-            storage = state_shape
-        destinations.append(_bound_operand(
-            name, dtype, state_shape, producer=f"r{rank}:{prefix}l{op.layer}.{name}",
-            layout=layout, storage_shape=storage,
-        ))
-    slot = op.quant.slot_dtype
-    slot_dtype = _text(slot, "int64" if len(planes) == 1 else "int32")
-    slots = _bound_operand("slot_mapping", slot_dtype, (rows,))
-    return (*payloads, *destinations, slots)
+            src = next((v for v in ins if v.get("consumer_field") == pt.role or v["output"] == pt.role), ins[i] if pos else None)
+        dt, sh = pt.dtype, pt.shape
+        if src is not None:
+            pid, onm = src["producer"], str(src["output"])
+            if _t.abi_dtype(src["dtype"]) != dt and geo.producer_port.present:
+                ssh = tuple(src["storage_shape"])
+                if prod(ssh) * _db(src["dtype"]) != prod(sh) * _db(dt):
+                    raise _ME(f"native_operand_view_size_mismatch:{n.op_id}:{pt.role}")
+                dt, sh = src["dtype"], ssh
+        elif not pid and n.semantic_kind == "indexer_quant_cache" and pt.role in {"key_cache", "scale_cache"}:
+            px = ("draft." if n.role == "draft" else "") + ("index.scale." if pt.role == "scale_cache" else "index.")
+            pid, onm = f"r{rk}:{px}l{n.layer_idx}.{pt.role}", pt.role
+        out.append(_bo(pt.role, dt, sh, layout=pt.layout, producer=pid, output=onm))
+    return tuple(out)
 
 
-def _is_norm_gamma_shift(op: OpSpec) -> bool:
+def _kvr(n: Node, ins: Values, bid: NodesById, rk: int) -> Values:
+    br = {f: v for v in ins if (f := v.get("consumer_field")) is not None}
+    rp, lt, pj = br["k_cache"], br["ckv_cache"], next(v for v in ins if v["producer"].endswith(".kv_a"))
+    r, dt, lw, rw = _t.node_shape(n)[0], _ndt(n), lt["logical_shape"][-1], rp["logical_shape"][-1]
+    plns: Values = tuple(
+        {**pl, "producer": f"r{rk}:{_t.PAIRED_MLA_BUFFER_PREFIX}{an.ports.alias_of.value.value}"}
+        if _t.is_paired_mla_pool_anchor(an := bid[pl["producer"]]) else pl for pl in (rp, lt)
+    )
+    cf = (r, 1, 1, rw)
     return (
-        op.family == "elementwise" and not op.deps
-        and op.quant.weight_offset.value_or(0.0) != 0.0
+        _bo("kv", dt, (r, 1, 1, lw + rw), producer=pj["producer"], output=str(pj["output"])),
+        _bo("gamma", dt, (lw,), producer=f"r{rk}:{pj['producer'].removesuffix('.kv_a')}.kv_norm.gamma"),
+        _bo("cos", dt, cf), _bo("sin", dt, cf), _bo("index", "int64", (r,)), *plns,
     )
 
 
-def _declared_native_inputs(
-    op: OpSpec, declaration: NativeCallDeclaration, inputs: _Values, by_id: _RankOpsById, values: _ValuesById,
-    *, rank: int,
-) -> _Values:
-    positional = len(inputs) == len(declaration.inputs) and not any(port.producer.present for port in declaration.inputs)
-    native_operands: list[LoweringValue] = []
-    for index, geometry in enumerate(declaration.inputs):
-        port = _native_tensor_port(geometry, op.dtype)
-        producer = _text(geometry.producer)
-        output = _text(geometry.producer_port)
-        if producer and producer in values:
-            source = next((value for value in values[producer] if not output or value["output"] == output), None)
-            if source is None:
-                raise ModelingError(f"native_operand_producer_port_missing:{op.op_id}:{producer}:{output}")
-        elif producer:
-            source = next((
-                value for value in inputs if value["producer"] in by_id
-                and producer in by_id[value["producer"]].contraction_source_ids
-            ), None)
-            if source is None:
-                raise ModelingError(f"native_operand_producer_missing:{op.op_id}:{producer}")
-        else:
-            source = next((value for value in inputs if (
-                ("consumer_field" in value and value["consumer_field"] == port.role)
-                or value["output"] == port.role
-            )), inputs[index] if positional else None)
-        dtype, shape = port.dtype, port.shape
-        if source is not None:
-            producer, output = source["producer"], str(source["output"])
-            if _abi_dtype(source["dtype"]) != dtype and geometry.producer_port.present:
-                # Native byte views retain the producer's storage type on the physical edge.
-                storage_shape = tuple(source["storage_shape"])
-                if prod(storage_shape) * dtype_bytes(source["dtype"]) != prod(shape) * dtype_bytes(dtype):
-                    raise ModelingError(f"native_operand_view_size_mismatch:{op.op_id}:{port.role}")
-                dtype, shape = source["dtype"], storage_shape
-        elif not producer and op.family == "indexer_quant_cache" and port.role in {"key_cache", "scale_cache"}:
-            prefix = "draft." if op.phase.startswith("draft") else ""
-            prefix += "index.scale." if port.role == "scale_cache" else "index."
-            producer = f"r{rank}:{prefix}l{op.layer}.{port.role}"
-            output = port.role
-        native_operands.append(_bound_operand(port.role, dtype, shape, layout=port.layout, producer=producer, output=output))
-    return tuple(native_operands)
+def _wni(n: Node, ins: Values, g: _t.Graph, rk: int, bid: NodesById, sh: _t.Shape, dt: str) -> Values:
+    ins = tuple({**v, "consumer_field": "gamma"} if (s := bid.get(v["producer"])) is not None and _ngs(s) else v for v in ins)
+    if not ins and not g.nodes_by_rank:
+        idt = n.quant.input_format.text_or(dt)
+        rls = ("x1", "x2") if n.semantic_kind in {"add_rmsnorm", "add_rmsnorm_quant"} else ("x",)
+        ins = tuple(_bo(rl, idt, sh) for rl in rls)
+    pw, q = n.execution.pointwise, n.quant
+    if pw.norm_has_weight.value_or(True) and not any(_t.lookup_or(v, "consumer_field", v["output"]) in {"gamma", "weight"} for v in ins):
+        cs = (_st(q.norm_parameter_dtype), _st(q.norm_weight_dtype), _st(q.input_dtype), q.input_format.text_or(""), ins[0]["dtype"] if ins else "", dt)
+        gdt, gw = next((d for d in cs if d), dt), pw.reduction_width.value_or(pw.hidden_size.value_or(sh[-1]))
+        ins = (*ins, _bo("gamma", gdt, (gw,), producer=f"r{rk}:{n.op_id}.gamma", output="weight"))
+    return ins
 
 
-def _physical_inputs(
-    op: OpSpec, inputs: _Values, graph: LogicalModelGraph,
-    rank: int, vocab_size: int, hidden_size: int, requests: tuple[RequestView, ...],
-    by_id: _RankOpsById, prepared: _RankInputs, *, embedding_tp: int, ideal: bool,
-) -> _Values:
-    if _is_attn_res(op):
-        geometry = {port.port.value: port for port in op.ports.tensor_inputs}
-        operands: list[LoweringValue] = []
-        for role in _ATTN_RES_INPUTS:
-            port = geometry.get(role)
-            if port is None or not port.shape.present:
-                continue
-            source_id = port.producer.value.value if port.producer.present else ""
-            source_port = port.producer_port.value.value if port.producer_port.present else ""
-            if source_id and source_id != "analysis_input" and source_id not in by_id:
-                resolved = next((
-                    value for value in inputs
-                    if (parent := by_id.get(value["producer"])) is not None
-                    and source_id in parent.contraction_source_ids
-                ), None)
-                if resolved is None:
-                    raise ModelingError(f"attn_res_operand_producer_missing:{op.op_id}:{role}:{source_id}")
-                source_id, source_port = resolved["producer"], str(resolved["output"])
-            if source_id and source_id != "analysis_input" and not source_port:
-                source_op = by_id[source_id]
-                source_port = (
-                    "prefix_out" if role == "prefix_sum" and _is_attn_res(source_op)
-                    else str(prepared.values[source_id][0]["output"])
-                )
-            operands.append(_bound_operand(
-                role, port.dtype.value_or(DTypeCode(op.dtype)).value, port.shape.value,
-                producer=source_id, output=source_port,
-            ))
-        return tuple(operands)
-    if _text(op.execution.lowering.native_kind) == cann_symbols.KvRmsNormRopeCacheV2:
-        inputs_by_role = {field: value for value in inputs if (field := value.get("consumer_field")) is not None}
-        rope, latent = (inputs_by_role[name] for name in ("k_cache", "ckv_cache"))
-        projection = next(value for value in inputs if value["producer"].endswith(".kv_a"))
-        rows = op.local_shape[0]
-        latent_width, rope_width = latent["logical_shape"][-1], rope["logical_shape"][-1]
-        model_input = _bound_operand(
-            "kv", op.dtype, (rows, 1, 1, latent_width + rope_width),
-            producer=projection["producer"], output=str(projection["output"]),
-        )
-        plane_inputs = []
-        for plane in (rope, latent):
-            anchor = by_id[plane["producer"]]
-            plane_inputs.append(
-                {**plane, "producer": f"r{rank}:{_PAIRED_MLA_BUFFER_PREFIX}{anchor.ports.alias_of.value.value}"}
-                if _is_paired_mla_pool_anchor(anchor) else plane
-            )
-        coeff_shape = (rows, 1, 1, rope_width)
-        return (
-            model_input,
-            _bound_operand("gamma", op.dtype, (latent_width,),
-                           producer=f"r{rank}:{projection['producer'].removesuffix('.kv_a')}.kv_norm.gamma"),
-            _bound_operand("cos", op.dtype, coeff_shape),
-            _bound_operand("sin", op.dtype, coeff_shape),
-            _bound_operand("index", "int64", (rows,)),
-            *plane_inputs,
-        )
-    if (indexer := _kernels(op).sparse_indexer).present and indexer.value.quant_v2_reduction.present:
-        return bind_indexer_v2_operands(op, inputs, prepared.values, rank)
-    if _is_hc_native_op(op):
-        return hc_physical_inputs(op, inputs, by_id, rank=rank)
-    if op.family in {"silu", "activation"} and len(inputs) == 1:
-        rebound = hc_physical_inputs(op, inputs, by_id, rank=rank)
-        if rebound is not inputs:
-            return rebound
-    boundary = swiglu_boundary(op).text_or()
-    if boundary == "shared_dequant":
-        return shared_swiglu_inputs(op, inputs)
-    if boundary == "shared_accumulator":
-        return shared_gate_inputs(op, inputs)
-    if boundary == "grouped_epilogue":
-        return tuple({**value, "layout_name": "FRACTAL_NZ"} if value["role"] == "weight" else value for value in inputs)
-    if op.phase == "decode" and _semantic_kind(op) == "attention":
-        inputs = tuple(
-            {**value, "consumer_field": "kv_cache"}
-            if value["output"] == "output" and (producer := by_id.get(value["producer"])) is not None
-            and producer.family == "cache_store" else value
-            for value in inputs
-        )
-    if op.family in _INDEXER_FAMILIES:
-        prefix = "draft." if op.phase.startswith("draft") else ""
-        inputs = tuple(
-            {
-                **value,
-                "producer": f"r{rank}:{prefix}{'index.scale.' if value['output'] == 'scale_cache' else 'index.'}l{op.layer}.{value['output']}",
-            }
-            if value["output"] in {"key_cache", "scale_cache"}
-            and (producer := by_id.get(value["producer"])) is not None
-            and producer.family == "indexer_quant_cache"
-            else value
-            for value in inputs
-        )
-    if op.family == "embedding":
-        width = op.local_shape[-1] if len(op.local_shape) > 1 else hidden_size
-        rows = prod(op.local_shape) // width
-        vocab = vocab_parallel_rows(vocab_size, 1 if op.sharding.replicated.value_or(False) else embedding_tp)
-        buffer_id = (
-            f"r{rank}:embedding_weight" if op.execution.token_work.embedding_role == Slot.of("vocab")
-            else f"r{rank}:{op.op_id}.embedding_weight"
-        )
-        ids = next((value for value in inputs if value["dtype"] in {"int32", "int64"}), None)
-        token_ids = (_bound_operand("token_ids", "int64", (rows,)) if ids is None else {**ids, "consumer_field": "token_ids"})
-        return _bound_operand("weight", op.dtype, (vocab, width), producer=buffer_id), token_ids
-    if op.execution.pointwise.vocab_mask.value_or(False):
-        return (*inputs, _bound_operand("mask", "bool", (op.local_shape[0], 1)))
-    if _is_norm_gamma_shift(op):
-        return (*inputs, _bound_operand(
-            "gamma", op.dtype, op.local_shape, producer=f"r{rank}:{op.op_id.removesuffix('.gamma_shift')}.gamma",
-            output="weight",
-        ))
-    if op.family in _WEIGHTED_NORMS:
-        inputs = tuple(
-            {**value, "consumer_field": "gamma"}
-            if ((source := by_id.get(value["producer"])) is not None and _is_norm_gamma_shift(source))
-            else value for value in inputs
-        )
-        if not inputs and not graph.nodes_by_rank:
-            # Isolated replay times producer events separately from this call.
-            dtype = op.quant.input_format.text_or(op.dtype)
-            roles = ("x1", "x2") if op.family in {"add_rmsnorm", "add_rmsnorm_quant"} else ("x",)
-            inputs = tuple(_bound_operand(role, dtype, op.local_shape) for role in roles)
-    if (
-        op.family in _WEIGHTED_NORMS and op.execution.pointwise.norm_has_weight.value_or(True)
-        and not any(value.get("consumer_field", value["output"]) in {"gamma", "weight"} for value in inputs)
+def _emi(n: Node, ins: Values, rk: int, vsz: int, hsz: int, etp: int, sh: _t.Shape, dt: str) -> Values:
+    w = sh[-1] if len(sh) > 1 else hsz
+    vc = _vpr(vsz, 1 if n.sharding.replicated.value_or(False) else etp)
+    bf = f"r{rk}:embedding_weight" if n.execution.token_work.embedding_role == Slot.of("vocab") else f"r{rk}:{n.op_id}.embedding_weight"
+    ids = next((v for v in ins if v["dtype"] in {"int32", "int64"}), None)
+    tv = _bo("token_ids", "int64", (prod(sh) // w,)) if ids is None else {**ids, "consumer_field": "token_ids"}
+    return _bo("weight", dt, (vc, w), producer=bf), tv
+
+
+def physical_inputs(
+    node: Node, inputs: Values, graph: _t.Graph, rank: int, vocab_size: int, hidden_size: int,
+    requests: _t.Requests, by_id: NodesById, prepared: RankInputs, *, embedding_tp: int, ideal: bool,
+) -> Values:
+    if _t.is_attn_res(node):
+        return _ar_in(node, inputs, by_id, prepared.values)
+    if _t.native_kind(node) == _cs.KvRmsNormRopeCacheV2:
+        return _kvr(node, inputs, by_id, rank)
+    # The INT8 QLI operand tuple is identical across Cube and vector reductions.
+    if (ix := _t.kernels(node).sparse_indexer).present and tuple(vw.port.value for vw in node.ports.source_views) == _qib.INT8_QLI_OPERANDS:
+        return _qib.bind_indexer_v2_operands_logical(node, inputs, prepared.values, rank)
+    if (_t.is_hc_native_op(node) or (node.semantic_kind in {"silu", "activation"} and len(inputs) == 1)) and (
+        (rb := _hc_in(node, inputs, by_id, rank=rank)) is not inputs or _t.is_hc_native_op(node)
     ):
-        width = op.execution.pointwise.reduction_width.value_or(op.execution.pointwise.hidden_size.value_or(op.local_shape[-1]))
-        dtype = _text(op.quant.norm_parameter_dtype) or _text(op.quant.norm_weight_dtype) or op.dtype
-        inputs = (*inputs, _bound_operand("gamma", dtype, (width,), producer=f"r{rank}:{op.op_id}.gamma", output="weight"))
-    native = op.execution.lowering.native_implementation
-    if not ideal and native.present and native.value.abi_id.present and native.value.inputs and native.value.outputs:
-        return _declared_native_inputs(op, native.value, inputs, by_id, prepared.values, rank=rank)
-    return _cache_write_operands(op, inputs, graph, rank, requests, by_id, prepared)
+        return rb
+    if (bfn := _BIN.get(_seb.swiglu_boundary_logical(node).text_or(""))) is not None:
+        return bfn(node, inputs)
+    if node.role == "decode" and _sk(node) in {"attention", "gqa"}:
+        inputs = tuple(
+            {**v, "consumer_field": "kv_cache"}
+            if v["output"] == "output" and (p := by_id.get(v["producer"])) is not None and p.semantic_kind == "cache_store" else v
+            for v in inputs
+        )
+    elif node.semantic_kind in _t.INDEXER_FAMILIES:
+        inputs = tuple(
+            _qib.bind_indexer_cache_logical(v, s, ix, rank=rank, draft=node.role == "draft")
+            if (s := by_id.get(v["producer"])) is not None else v for v in inputs
+        )
+    sh, dt = _t.node_shape(node), _ndt(node)
+    if node.semantic_kind == "embedding":
+        return _emi(node, inputs, rank, vocab_size, hidden_size, embedding_tp, sh, dt)
+    if _ngs(node):
+        return (*inputs, _bo("gamma", dt, sh, producer=f"r{rank}:{node.op_id.removesuffix('.gamma_shift')}.gamma", output="weight"))
+    if node.semantic_kind in _t.WEIGHTED_NORMS:
+        inputs = _wni(node, inputs, graph, rank, by_id, sh, dt)
+    nat = node.execution.lowering.native_implementation
+    if (
+        (not ideal or node.execution.pointwise.vocab_mask.value_or(False))
+        and nat.present and nat.value.abi_id.present and nat.value.inputs and nat.value.outputs
+    ):
+        return _dni(node, nat.value, inputs, by_id, prepared.values, rk=rank)
+    return _cwo(node, inputs, graph, rank, requests, by_id, prepared)
 
 
-def _local_producer(
-    port: TensorPortContract, op: OpSpec, rank: int, by_id: _RankOpsById, prepared: _RankInputs,
-) -> TensorPortContract:
-    producer = port.producer_op_id
-    if not producer or (_persistent_port_role(port.port_name, producer, rank) and producer.startswith(f"r{rank}:")):
+def local_producer(port: _ll.TensorPortContract, node: Node, rank: int, by_id: NodesById, prepared: RankInputs) -> _ll.TensorPortContract:
+    pid = port.producer_op_id
+    if not pid or (persistent_port_role(port.port_name, pid, rank) and pid.startswith(f"r{rank}:")):
         return port
-    if producer == "analysis_input":
-        # Body replay schedules this input externally, without a rank-local launch.
+    if pid != "analysis_input" and pid not in by_id:
+        raise _ME(f"input_port_producer_required:{node.op_id}:{port.port_name}:{pid}")
+    if pid == "analysis_input" or by_id[pid].stage != node.stage or (pid not in prepared.executable_edges and not prepared.edges[pid][0]):
         return replace(port, producer_op_id="")
-    source = by_id.get(producer)
-    if source is None:
-        raise ModelingError(f"input_port_producer_required:{op.op_id}:{port.port_name}:{producer}")
-    if source.stage != op.stage:
-        # Pipeline payloads arrive from a peer rank, outside this rank's kernel graph.
-        return replace(port, producer_op_id="")
-    if producer in prepared.executable_edges:
+    if pid in prepared.executable_edges:
         return port
-
-    # A structural view has no launch. Follow its data edges to the
-    # allocation that the view references, leaving ABI shapes untouched.
-    parents = prepared.edges[producer][0]
-    if not parents:
+    ps = prepared.edges[pid][0]
+    pa = next((d for d in ps if d != "analysis_input" and any(v["output"] == port.producer_port_name for v in prepared.values[d])), ps[0])
+    if pa == "analysis_input":
         return replace(port, producer_op_id="")
-    parent = next(
-        (dep for dep in parents if any(value["output"] == port.producer_port_name for value in prepared.values[dep])),
-        parents[0],
+    rs = next(
+        (str(v["output"]) for v in prepared.values[pa] if v["output"] == port.producer_port_name),
+        str(prepared.values[pa][0]["output"]) if prepared.values[pa] else port.producer_port_name,
     )
-    result = next((value["output"] for value in prepared.values[parent] if value["output"] == port.producer_port_name), None)
-    if result is None and prepared.values[parent]:
-        result = str(prepared.values[parent][0]["output"])
-    return _local_producer(
-        replace(port, producer_op_id=parent, producer_port_name=result or port.producer_port_name),
-        op, rank, by_id, prepared,
+    return local_producer(replace(port, producer_op_id=pa, producer_port_name=rs), node, rank, by_id, prepared)
+
+
+def _sp(
+    k: _ll.ScalePlaneKind, dt: str, pk: str, sh: _t.Shape, grp: int, *,
+    bk: Slot[tuple[int, ...]] = _ES,
+) -> _ll.ScalePlane:
+    return _ll.ScalePlane(k, _dc(dt), pk, sh, ceil(prod(sh) * _db(dt)), grp, expert_banks=bk.value_or(()))
+
+
+def _msp(r: int, c: int) -> _ll.ScalePlane:
+    sh = (r, ceil(ceil(c / _t.MX_SCALE_DEFAULT_GROUP) / _t.MX_SCALE_PACK), _t.MX_SCALE_PACK)
+    return _ll.ScalePlane("e8m0_block1x32", _b.DTypeCode.FP8_E8M0, "", sh, prod(sh), _t.MX_SCALE_DEFAULT_GROUP)
+
+
+def _pt(nm: str, fm: _ll.StorageFormat, dt: str, sh: _t.Shape, sc: _ll.ScalePlane, *, ub: bool = False) -> _ll.TensorPortContract:
+    pb = ceil(prod(sh) * _db(dt))
+    return _ll.TensorPortContract(nm, fm, _dc(dt), sh, sh, pb, pb, scales=sc, onchip_ub_resident=ub)
+
+
+def bind_matrix_scale_ports(node: Node, spec: _ls.LeafKernelSpec, ports: _t.Ports, inputs: Values) -> _t.Ports:
+    if not isinstance(spec, _ls.MatrixKernelSpec) or not (spec.m and spec.n and spec.k) or any(p.port_name in _EWS for p in ports):
+        return ports
+    dt, blk = spec.weight_scale_format, node.quant.weight_block.value_or(())
+    pkd, vld = dt in _MDT, dt in _MDT | _FDT
+    # A unit block is the ungrouped declaration, including ModelSlim W4A8 per-output-channel scales.
+    ubk = len(blk) == _R2 and blk != (1, 1)
+    slc = spec.grouped.present and any(
+        p.port_name.startswith("weight_slice")
+        or (p.port_name == "weight" and len(p.logical_shape) == len(v["storage_shape"]) == _t.RANK_3 and p.logical_shape[0] < v["storage_shape"][0])
+        for p, v in zip(ports, inputs, strict=True)
+    )
+    if slc:
+        if not vld:
+            return ports
+        br, grp = (blk[0], blk[1]) if ubk else (1, _t.MX_SCALE_DEFAULT_GROUP if pkd else spec.k)
+        grps = ceil(ceil(spec.k / grp) / _t.MX_SCALE_PACK) * _t.MX_SCALE_PACK if pkd else ceil(spec.k / grp)
+        kd: _ll.ScalePlaneKind = "e8m0_block1x32" if pkd else "per_channel_fp32"
+        op: list[_ll.TensorPortContract] = []
+        for p, v in zip(ports, inputs, strict=True):
+            if (p.port_name == "weight" or p.port_name.startswith("weight_slice")) and not p.scale_dtype:
+                bs = v["storage_shape"][1] * p.logical_shape[_R2]
+                b0, st = v["layout"]["offset"] // bs, v["layout"]["strides"][0] // bs
+                bks = tuple(range(b0, b0 + p.logical_shape[0] * st, st))
+                p = replace(p, scales=_sp(kd, dt, "block2d", (p.logical_shape[0], ceil(p.logical_shape[1] / br), grps), grp, bk=Slot.of(bks)))
+            op.append(p)
+        return tuple(op)
+    if len(blk) == _R2 and blk[0] > 1 and vld:
+        grps = ceil(ceil(spec.k / blk[1]) / _t.MX_SCALE_PACK) * _t.MX_SCALE_PACK if pkd else ceil(spec.k / blk[1])
+        bkk: _ll.ScalePlaneKind = "e8m0_block1x32" if pkd else "per_channel_fp32"
+        return tuple(
+            replace(p, scales=_sp(bkk, dt, "block2d", (*p.logical_shape[:-_R2], ceil(spec.n / blk[0]), grps), blk[1]))
+            if p.port_name == "weight" and not p.scale_dtype else p for p in ports
+        )
+    if pkd:
+        # vLLM-Ascend w{8a8,4a8,4a4}_mxfp*: dense scales grouped along K, paired, then transposed.
+        grp = blk[-1] if ubk else _t.MX_SCALE_DEFAULT_GROUP
+        prs = ceil(spec.k / (grp * _t.MX_SCALE_PACK))
+        return tuple(
+            replace(p, scales=_sp("e8m0_block1x32", dt, "block2d", (*p.logical_shape[:-_R2], prs, spec.n, _t.MX_SCALE_PACK), grp))
+            if p.port_name == "weight" and not p.scale_dtype else p for p in ports
+        )
+    if dt not in _FDT:
+        return ports
+    grp = blk[-1] if spec.dtype_b == "int4" and ubk else (spec.mx_quant.value.weight_scale_group_size if spec.mx_quant.present else 0)
+    bc, sl = node.execution.lowering.matrix_groups.value_or(1), _I8S if node.quant.int8_weight_metadata.text_or("") == "scale_offset" else 1
+    pk, cd = ("scale_offset" if sl > 1 and not grp else ""), (ceil(spec.k / grp) if grp else sl)
+    return tuple(
+        replace(p, scales=_sp("per_channel_fp32", dt, pk, (*(p.logical_shape[:-_R2] or ((bc,) if bc > 1 else ())), spec.n, cd), grp))
+        if p.port_name == "weight" and not p.scale_dtype else p for p in ports
+    )
+
+
+def fused_expert_scale_ports(node: Node, spec: _ls.LeafKernelSpec, quant: QuantBind, layer: LayerPlan | None) -> _t.Ports:
+    if not node.contraction_members or not isinstance(spec, _ls.MoeDispatchKernelSpec) or spec.stage != "fused_dispatch_ffn_combine" or layer is None:
+        return ()
+    geo, mx = node.execution.moe.megamoe_geometry.value, spec.fused_mc2_mode != 1 and spec.dispatch_dtype != "int8"
+    if not mx and spec.dispatch_dtype in {"bf16", "fp16"}:
+        return ()
+    tk, w, it = round(spec.tokens), spec.hidden_size, spec.intermediate_size
+    r, bk = spec.routing.value.local_received_tokens, spec.routing.value.active_experts_per_rank
+    # Explicit E8M0 planes carry all scale bytes; avoid counting composite MX bits twice.
+    pl = {"mxfp4": "fp4_e2m1", "mxfp8": "fp8_e4m3"}
+    rdt = _cf(quant.ffn_routed_weight)
+    rdt, idt = _t.lookup_or(pl, rdt, rdt), _t.lookup_or(pl, spec.dispatch_dtype, spec.dispatch_dtype)
+    ddt = "fp8_e4m3" if mx else idt
+    ug = node.execution.pointwise.activation.text_or("") in {"gelu", "gelu_tanh"}
+    uc, dc = (it if ug and not mx else _R2 * it), (_R2 * it if ug and geo.base.effective_enable_fused_mc2.value != 1 else it)
+    es: list[tuple[str, str, int, int, int, bool]] = [
+        ("weight1", rdt, bk * uc, w, FUSED_MOE_MSD_SCALE_GROUP if geo.gmm1_msd_w4a8 else 0, True),
+        ("weight2", rdt, bk * w, dc, FUSED_MOE_MSD_SCALE_GROUP if geo.gmm2_msd_w4a8 else 0, True),
+        ("dispatch_source", idt, tk * spec.top_k, w, 0, False),
+        ("dispatch_received", idt, r, w, 0, False), ("down_activation", ddt, r, dc, 0, False),
+    ]
+    if sh := geo.shared_intermediate:
+        sdt = _cf(quant.ffn_shared_weight)
+        sdt = _t.lookup_or(pl, sdt, sdt)
+        es.extend((
+            ("shared_weight1", sdt, _R2 * sh, w, 0, True), ("shared_weight2", sdt, w, sh, 0, True),
+            ("shared_activation", idt, tk, w, 0, False), ("shared_down_activation", ddt, tk, sh, 0, False),
+        ))
+    out: list[_ll.TensorPortContract] = []
+    for nm, pdt, rc, cl, grp, wt in es:
+        if not (rc and cl):
+            continue
+        sc = _msp(rc, cl) if mx else _sp("per_channel_fp32" if wt else "per_token_fp32", "fp32", "", (rc, ceil(cl / grp)) if grp else (rc,), grp)
+        out.append(_pt(nm, _ml(quant, nm), pdt, (rc, cl), sc, ub=True))
+    return tuple(out)
+
+
+def _arch22_w4a8_grouped_bias_ports(node: Node, spec: _ls.LeafKernelSpec, query: AbiQueryKey | None) -> _t.Ports:
+    if (
+        not isinstance(spec, _ls.MatrixKernelSpec) or not spec.grouped.present or spec.variant != "grouped_gemm"
+        or spec.dtype_a != _b.DTypeCode.INT8 or spec.dtype_b != _b.DTypeCode.INT4 or spec.n <= 0 or spec.has_bias
+        or query is None or query.soc_arch not in _A22 or any(p.role in _W4B for p in query.operands)
+    ):
+        return ()
+    if spec.weight_scale_format not in _FDT and spec.activation_scale_format not in _FDT:
+        return ()
+    wo = next((p for p in query.operands if p.role in {"w", "weight"} and len(p.shape) == _t.RANK_3), None)
+    bk = (
+        wo.shape[0] if wo is not None and wo.shape[0] > 0
+        else node.execution.lowering.matrix_weight_bank_groups.value_or(node.execution.lowering.matrix_groups.value_or(1))
+    )
+    if bk <= 0:
+        return ()
+    # vllm-ascend Arch22 W4A8 dynamic grouped matmul passes FP32 symmetry-compensation bias for MSD.
+    return (_pt("bias", "ND", "fp32", (bk, spec.n), _NO_SC),)
+
+
+def prolog_scale_ports(node: Node, spec: _ls.LeafKernelSpec, query: AbiQueryKey | None) -> _t.Ports:
+    if isinstance(spec, _ls.MatrixKernelSpec):
+        return _arch22_w4a8_grouped_bias_ports(node, spec, query)
+    if not isinstance(spec, _ls.AttentionKernelSpec) or not spec.prolog.present or query is None:
+        return ()
+    cl = node.execution.lowering.native_call
+    if cl.present and "MlaPreprocess" in cl.value.native_kinds:
+        # SFA passes rotary tensors twice; first comes from SSA, descales are explicit FP32 ports.
+        return tuple(_pt(p.role, _t.storage_format(p.layout), p.dtype, p.shape, _NO_SC) for p in query.operands[1:] if p.role not in {"sin_2", "cos_2"})
+    pr, so = spec.prolog.value, node.quant.int8_weight_metadata.text_or("") == "scale_offset"
+    sl, out = (_I8S if so else 1), list[_ll.TensorPortContract]()
+    for op in query.operands:
+        if len(op.shape) != _R2:
+            continue
+        rd, co = op.shape
+        if op.role in {"weight_dq", "weight_dkv_kr", "weight_uq_qr"}:
+            dt = "fp8_e4m3" if op.dtype == "fp8_e4m3fn" else _cf(op.dtype)
+            pk, grp, sh = "", 0, op.scale_shape
+            sdt: _b.DTypeCode | Literal[""] = "" if op.scale_dtype in {"", "none"} else _dc(op.scale_dtype)
+            if pr.weight_quant_mode == _FM:
+                grp, pk, sdt, sh = _FB, "block2d", _b.DTypeCode.FP32, (ceil(co / _FB), ceil(rd / _FB))
+            elif op.group_shape:
+                grp = op.group_shape[-1]
+            elif so and dt == "int8" and sdt is _b.DTypeCode.FP32 and sh == (1, co):
+                pk, sh = "scale_offset", (sl, co)
+            sb = ceil(prod(sh) * _db(sdt)) if sh and sdt else 0
+            kd: _ll.ScalePlaneKind = "none" if not sb else ("e8m0_block1x32" if sdt is _b.DTypeCode.FP8_E8M0 else "per_channel_fp32")
+            out.append(_pt(op.role, "NZ", dt, (co, rd), _ll.ScalePlane(kd, sdt, pk, sh, sb, grp)))
+    if not pr.emit_query_norm_out and (spec.query_dtype == "int8" or pr.weight_quant_mode in {_FM, _MM}):
+        r, w = spec.query_tokens, pr.q_lora_rank
+        qg = w if spec.query_dtype == "int8" else _FB
+        sc = _msp(r, w) if pr.weight_quant_mode == _MM else _sp("per_token_fp32", "fp32", "", (r, ceil(w / qg)), qg)
+        out.append(_pt("query_norm_out", "ND", spec.query_dtype, (r, w), sc, ub=True))
+    return tuple(out)
+
+
+def occurrence_quant(
+    node: Node, layer_bindings: Mapping[int, QuantBind], case: Case, *,
+    draft: DraftSpec | None = None, layer: LayerPlan | None = None,
+) -> QuantBind:
+    if node.layer_idx != -1 and node.role != "draft" and not _t.is_vision_op(node):
+        if node.layer_idx not in layer_bindings:
+            raise _ME(f"layer_quant_binding_required:{node.op_id}:{node.layer_idx}")
+        return layer_bindings[node.layer_idx]
+    hp = node.quant.precision_abi_signature.present
+    if not hp and node.role == "draft" and draft is not None and case.model.quant.present:
+        dq = _aqo(_dq(case.model, draft), layer) if layer is not None else _dq(case.model, draft)
+        qc, oc = ("mla", "mla.o") if layer is not None and layer.attention == "mla" else ("attn.qkv", "attn.o")
+        qa, ra = _dc(dq.for_category(qc).activation_format), _dc(dq.for_category("routed_expert").activation_format)
+        return QuantBind(
+            node.layer_idx, dq.format_for(qc), dq.format_for(oc), dq.format_for("routed_expert"),
+            dq.format_for("shared_expert"), qa, "stack_default", _ES,
+            routed_activation_dtype=_t.slot_if(bool(layer and layer.num_experts and ra != qa), ra),
+        )
+    act = _dc((node.quant.input_format.text_or("") if hp else "") or _ndt(node) or case.model.activation_dtype)
+    wt = (node.quant.weight_format.text_or("") if hp else "") or act.value
+    return QuantBind(node.layer_idx, wt, wt, wt, wt, act, "stack_default")
+
+
+def compile_physical_inputs(
+    op: Node, ins: Values, graph: _t.Graph, rank: int, case: Case, draft: DraftSpec | None,
+    requests: _t.Requests, by_id: NodesById, prepared: RankInputs,
+    tr: _af.AffineTransfer | None, *, ideal: bool,
+) -> Values:
+    vsz = (draft.vocab_size if draft is not None else 0) or case.model.vocab_size
+    hsz = (
+        draft.markov_rank if draft is not None and op.semantic_kind == "embedding" and op.sharding.replicated.value_or(False)
+        else (draft.hidden_size if draft is not None else case.model.hidden_size)
+    )
+    etp = graph.parallel.tp * op.sharding.local_tp_width.value_or(1)
+    ins = physical_inputs(op, ins, graph, rank, vsz, hsz, requests, by_id, prepared, embedding_tp=etp, ideal=ideal)
+    if _t.native_kind(op) == "_triton_rope":
+        ins = _rot_in(op, ins, extent=case.model.max_position_embeddings)
+    if tr is not None and len(ins) == 1 and (ps := by_id.get(ins[0]["producer"])) is not None and _t.is_paired_mla_pool_anchor(ps):
+        ins = ({**ins[0], "producer": f"r{rank}:{_t.PAIRED_MLA_BUFFER_PREFIX}{tr.source.alloc_id}"},)
+    px = f"r{rank}:"
+    return tuple(
+        {**v, "dtype": _cf(v["dtype"])}
+        if v["producer"].startswith(px) and persistent_port_role(str(v.get("consumer_field") or v["output"]), v["producer"], rank) == "kv_cache"
+        else v for v in ins
     )

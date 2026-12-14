@@ -18,12 +18,11 @@ import pytest
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
-from mindie_agent.sim.catalog.config import replace_declarations
 from mindie_agent.sim.hub.lowering import _rank_inputs
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.affine_legalize import AliasZeroCopyWitness, MaterializeGlueOpWitness
 from mindie_agent.sim.schema.stack import compute_model_checkpoint_fingerprint
-from mindie_agent.sim.schema.step import RankOps, StepRequest
+from mindie_agent.sim.schema.step import StepRequest
 
 pytestmark = pytest.mark.tier0
 
@@ -61,10 +60,11 @@ def _unfused_text_case(model_key: str, sku: str, options: dict[str, object]) -> 
         **options,
     })
     model = replace(base.model, catalog_facts=())
-    metadata = replace_declarations(base.runtime.metadata, {
-        "model_checkpoint_fingerprint": compute_model_checkpoint_fingerprint(model),
-    })
-    return replace(base, model=model, runtime=replace(base.runtime, metadata=metadata))
+    admission = replace(
+        base.runtime.admission,
+        model_checkpoint_fingerprint=compute_model_checkpoint_fingerprint(model),
+    )
+    return replace(base, model=model, runtime=replace(base.runtime, admission=admission))
 
 
 def test_qwen3_30b_tp4_unfused_qk_norm_emits_3d_q_and_2d_singleton_k_slice() -> None:
@@ -111,7 +111,7 @@ def test_qwen3_30b_b1_preserves_zero_copy_alias_without_slice() -> None:
         "layers": _TWO_LAYERS, "tp": _TP4, "ep": _EP4, "quant": "w8a8_dynamic",
     })
     invocation, kernels = _compile(case, 1)
-    prepared = _rank_inputs(RankOps(0, invocation.graphs[0]))
+    prepared = _rank_inputs(0, invocation.logical_graphs[0])
     assert isinstance(prepared.affine.verdicts["s0.l0.q_norm", "query"], AliasZeroCopyWitness)
     assert isinstance(prepared.affine.verdicts["s0.l0.k_norm", "key"], AliasZeroCopyWitness)
     kernel_ids = {k.occurrence_key[-1] for k in kernels}
@@ -127,7 +127,7 @@ def test_gemma4_v_norm_preserves_explicit_2d_slice_contract(sequences: int) -> N
         "graph_capture_mode": "decode_only_graph_capture",
     })
     invocation, _ = _compile(case, sequences)
-    prepared = _rank_inputs(RankOps(0, invocation.graphs[0]))
+    prepared = _rank_inputs(0, invocation.logical_graphs[0])
     for port, suffix in (("query", "q"), ("key", "k"), ("value", "v")):
         verdict = prepared.affine.verdicts[f"s0.l0.{suffix}_norm", port]
         assert isinstance(verdict, MaterializeGlueOpWitness)

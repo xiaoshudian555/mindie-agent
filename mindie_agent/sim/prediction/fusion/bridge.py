@@ -15,8 +15,7 @@
   ``ReplayProgramBook`` registrations.
 [Invariants] A settled copy moves bytes from the consumer to the prefetch.
   Its L1 allocation stays live until both operations complete. Pure SSA core
-  performs zero recipe-string dispatch; legacy ``CanonicalPlan`` /
-  ``OpSpec`` wrappers are thin ``# TEMP_B2_TO_B4_BRIDGE`` adapters.
+  performs zero recipe-string dispatch.
 [Timeouts & Locks] Finite in-memory graph rewriting; no locks.
 [Side-Effect Policy] Returns new node/operator tuples and private recipe books.
 """
@@ -36,7 +35,7 @@ from mindie_agent.sim.ir.op_execution_contracts import (
     OpLoweringContract,
     OpMemoryContract,
 )
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.fusion.pool import (
     PoolHolder,
     PrefetchPoolProgram,
@@ -47,15 +46,9 @@ from mindie_agent.sim.prediction.fusion.pool import (
 )
 from mindie_agent.sim.prediction.mechanism import Geometry, OperatorPlan, PlannedRecipe
 from mindie_agent.sim.prediction.program.binding import RecipeContext
-from mindie_agent.sim.prediction.values.typed import _opspec_as_logical_node
 from mindie_agent.sim.prediction.values.uses import _node_input_ports
 from mindie_agent.sim.schema.hardware import Device
-from mindie_agent.sim.schema.operators import (
-    OpSpec,
-    Work,
-    full_operand_ports,
-    rewritten_dependencies,
-)
+from mindie_agent.sim.schema.operators import Work
 
 if TYPE_CHECKING:
     from mindie_agent.sim.prediction.execution.weight_prefetch import PrefetchDecision
@@ -104,31 +97,10 @@ class LogicalPrefetchPlan:
 
 
 @dataclass(frozen=True, slots=True)
-class LogicalPrefetchRewrite:
+class _LogicalPrefetchRewrite:
     """Settled SSA prefetch rewrite carrying updated nodes and pool binding."""
 
     nodes: tuple[LogicalOpNode, ...]
-    binding: PlannedRecipe
-
-
-@dataclass(frozen=True, slots=True)
-class CanonicalPlan:
-    """# TEMP_B2_TO_B4_BRIDGE: legacy OpSpec plan carrier forwarding to ``LogicalPrefetchPlan``."""
-
-    ops: tuple[OpSpec, ...]
-    book: ReplayProgramBook
-    holders: tuple[_PrefetchHolder, ...] = ()
-
-    @property
-    def pool_holders(self) -> tuple[tuple[str, PoolHolder], ...]:
-        return tuple((entry.prefetch_id, entry.holder) for entry in self.holders)
-
-
-@dataclass(frozen=True)
-class PrefetchRewrite:
-    """# TEMP_B2_TO_B4_BRIDGE: legacy OpSpec rewrite carrier forwarding to ``LogicalPrefetchRewrite``."""
-
-    ops: tuple[OpSpec, ...]
     binding: PlannedRecipe
 
 
@@ -150,11 +122,11 @@ def _prefetch_recipe(decision: PrefetchDecision, holder: PoolHolder, amount: int
             pool_name=_pool_name_l1(context),
         )
 
-    def build(op: OpSpec, geometry: Geometry) -> OperatorPlan:
+    def build(op: LogicalOpNode, geometry: Geometry) -> OperatorPlan:
         del op, geometry
         return OperatorPlan(work, program)
 
-    return PlannedRecipe(build)
+    return PlannedRecipe.from_logical(build)
 
 
 def _release_recipe(holder: PoolHolder) -> PlannedRecipe:
@@ -162,11 +134,11 @@ def _release_recipe(holder: PoolHolder) -> PlannedRecipe:
         # Resolve the same per-(replica, stage) physical pool namespace acquired by the copy.
         return ReleasePoolProgram(holder, _pool_name_l1(context))
 
-    def build(op: OpSpec, geometry: Geometry) -> OperatorPlan:
+    def build(op: LogicalOpNode, geometry: Geometry) -> OperatorPlan:
         del op, geometry
         return OperatorPlan(Work(), program)
 
-    return PlannedRecipe(build)
+    return PlannedRecipe.from_logical(build)
 
 
 def _consumer_hbm_budget(
@@ -246,7 +218,7 @@ def add_prefetch_logical(
     return updated, prefetch_id
 
 
-def settle_prefetch_rewrite_logical(
+def _settle_prefetch_rewrite_logical(
     plan: LogicalPrefetchPlan,
     decision: PrefetchDecision,
     prefetch_id: str,
@@ -255,7 +227,7 @@ def settle_prefetch_rewrite_logical(
     _consumer_hbm_bytes: float | None = None,
     _positions: tuple[tuple[str, str], ...] | None = None,
     _scheduled: tuple[str, ...] | None = None,
-) -> LogicalPrefetchRewrite | None:
+) -> _LogicalPrefetchRewrite | None:
     """Settle completed prefetch bytes on SSA consumer and prefetch nodes via ``ir/graph_rewriter``."""
     done = max(0, min(int(completed_bytes), int(decision.target_bytes)))
     if done <= 0:
@@ -315,110 +287,12 @@ def settle_prefetch_rewrite_logical(
         nodes, (NodeId(consumer.op_id),), (updated_consumer,), {},
         preserve_shape=False, preserve_dtype=False,
     )
-    return LogicalPrefetchRewrite(nodes, _prefetch_recipe(decision, holder, done))
+    return _LogicalPrefetchRewrite(nodes, _prefetch_recipe(decision, holder, done))
 
 
-def apply_prefetch_rewrite_logical(
-    plan: LogicalPrefetchPlan, rewrite: LogicalPrefetchRewrite, prefetch_id: str,
+def _apply_prefetch_rewrite_logical(
+    plan: LogicalPrefetchPlan, rewrite: _LogicalPrefetchRewrite, prefetch_id: str,
 ) -> LogicalPrefetchPlan:
     """Apply a settled SSA prefetch rewrite to ``plan`` and register its updated binding."""
     book = register_recipe(plan.book, prefetch_id, rewrite.binding)
     return replace(plan, nodes=rewrite.nodes, book=book)
-
-
-# ---------------------------------------------------------------------------
-# # TEMP_B2_TO_B4_BRIDGE: thin OpSpec boundary adapters -> pure SSA core
-# ---------------------------------------------------------------------------
-
-
-def _normalize_prefetch_layout(raw: str) -> str:
-    token = (raw if raw else "contiguous").strip().lower()
-    if token == "fractal_nz":
-        return "nz"
-    return token if token in {"contiguous", "nd", "nz", "strided", "view"} else "contiguous"
-
-
-def add_prefetch(
-    plan: CanonicalPlan, decision: PrefetchDecision, hardware: HardwareProfile,
-) -> tuple[CanonicalPlan, str] | None:
-    """# TEMP_B2_TO_B4_BRIDGE: forward to ``add_prefetch_logical``."""
-    consumer = next((op for op in plan.ops if op.op_id == decision.op_id), None)
-    if consumer is None:
-        return None
-    logical_plan = LogicalPrefetchPlan(tuple(_opspec_as_logical_node(op) for op in plan.ops), plan.book, plan.holders)
-    added = add_prefetch_logical(
-        logical_plan, decision, hardware,
-        _consumer_hbm_bytes=consumer.hbm_bytes, _dtype_hint=consumer.dtype,
-    )
-    if added is None:
-        return None
-    updated_logical, prefetch_id = added
-    release_id = f"release_W_{decision.op_id}"
-    prefetch_layout = _normalize_prefetch_layout(str(consumer.layout))
-    pool_execution = OpExecutionContract(memory=OpMemoryContract(pointer_stable=Slot.of(True)))
-    prefetch_op = OpSpec(
-        op_id=prefetch_id, family="prefetch", phase=consumer.phase,
-        stage=consumer.stage, layer=consumer.layer, requests=(),
-        semantic_shape=(1,), local_shape=(1,), padded_shape=(1,), launch_shape=(1,),
-        hbm_bytes=float(decision.target_bytes),
-        dtype=consumer.dtype, layout=prefetch_layout, recipe=prefetch_id,
-        coverage="analytical_prototype", stream="prefetch",
-        execution=pool_execution, precision_abi=EMPTY_SLOT,
-    )
-    release_stream = consumer.stream if consumer.stream else "main"
-    release_op = OpSpec(
-        op_id=release_id, family="release", phase=consumer.phase,
-        stage=consumer.stage, layer=consumer.layer, requests=(),
-        semantic_shape=(1,), local_shape=(1,), padded_shape=(1,), launch_shape=(1,),
-        deps=(consumer.op_id, prefetch_id), recipe=release_id, coverage="pool_release",
-        dtype=consumer.dtype, layout=prefetch_layout, stream=release_stream,
-        execution=pool_execution, precision_abi=EMPTY_SLOT,
-    )
-    by_id: dict[str, OpSpec] = {op.op_id: op for op in plan.ops}
-    by_id[prefetch_id] = prefetch_op
-    by_id[release_id] = release_op
-    ops = tuple(by_id[node.op_id] for node in updated_logical.nodes)
-    return replace(plan, ops=ops, book=updated_logical.book, holders=updated_logical.holders), prefetch_id
-
-
-def settle_prefetch_rewrite(
-    plan: CanonicalPlan, decision: PrefetchDecision, prefetch_id: str, completed_bytes: int,
-) -> PrefetchRewrite | None:
-    """# TEMP_B2_TO_B4_BRIDGE: forward to ``settle_prefetch_rewrite_logical``."""
-    consumer = next((op for op in plan.ops if op.op_id == decision.op_id), None)
-    if consumer is None:
-        return None
-    by_name = {op.op_id: op for op in plan.ops}
-    positions = full_operand_ports(consumer, by_name)
-    scheduled = rewritten_dependencies(consumer, positions, {}, by_name)
-    logical_plan = LogicalPrefetchPlan(tuple(_opspec_as_logical_node(op) for op in plan.ops), plan.book, plan.holders)
-    settled = settle_prefetch_rewrite_logical(
-        logical_plan, decision, prefetch_id, completed_bytes,
-        _consumer_hbm_bytes=consumer.hbm_bytes, _positions=positions, _scheduled=scheduled,
-    )
-    if settled is None:
-        return None
-    done = max(0, min(int(completed_bytes), int(decision.target_bytes)))
-    ops: list[OpSpec] = []
-    for node in settled.nodes:
-        orig = by_name[node.op_id]
-        if node.op_id == consumer.op_id:
-            ops.append(replace(
-                orig, hbm_bytes=float(orig.hbm_bytes - done),
-                execution=node.execution, ports=node.ports, deps=node.data_deps,
-            ))
-        elif node.op_id == prefetch_id:
-            ops.append(replace(orig, hbm_bytes=float(done)))
-        else:
-            ops.append(orig)
-    return PrefetchRewrite(tuple(ops), settled.binding)
-
-
-def apply_prefetch_rewrite(
-    plan: CanonicalPlan, rewrite: PrefetchRewrite, prefetch_id: str,
-) -> CanonicalPlan:
-    """# TEMP_B2_TO_B4_BRIDGE: forward to ``apply_prefetch_rewrite_logical``."""
-    logical_plan = LogicalPrefetchPlan(tuple(_opspec_as_logical_node(op) for op in plan.ops), plan.book, plan.holders)
-    logical_rw = LogicalPrefetchRewrite(tuple(_opspec_as_logical_node(op) for op in rewrite.ops), rewrite.binding)
-    updated = apply_prefetch_rewrite_logical(logical_plan, logical_rw, prefetch_id)
-    return replace(plan, ops=rewrite.ops, book=updated.book)

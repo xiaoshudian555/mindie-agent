@@ -10,20 +10,17 @@
 
 """Zero-mock regression tests for Wave I-1 feature, fusion-role, and NGP guards."""
 
-from dataclasses import replace
-
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
 from mindie_agent.sim import api
 from mindie_agent.sim.catalog import load_model
-from mindie_agent.sim.catalog.config import replace_declarations
 from mindie_agent.sim.hub.feature_resolver import model_uses_sfa_sparse
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.op_enums import parse_fusion_role
-from mindie_agent.sim.ir.total_values import JsonNull
+from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.stacks.vllm_ascend.adapter import VllmAscendStackAdapter
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A2 = "Ascend910B4"
@@ -45,21 +42,22 @@ def _resolve(model: str, hardware: str, *, step: StepRequest | None = None, **op
     return case, spine, env, spine.resolve_invocation(req)
 
 
-def _with_additional_config(case, additional_config: dict):
-    raw_spine = declared_field(case.runtime.metadata, "single_spine").value_or(JsonNull.NULL)
-    assert isinstance(raw_spine, dict)
-    inputs = dict(raw_spine["contract_inputs"])
-    req_opts = dict(inputs["requested_options"])
-    prev_add = req_opts.get("additional_config")
-    req_opts["additional_config"] = {
-        **(prev_add if isinstance(prev_add, dict) else {}),
-        **additional_config,
+def _resolve_with_additional_config(case: Case, additional_config: dict[str, int | str]):
+    assert case.runtime.spine_contract.present
+    receipt = case.runtime.spine_contract.value
+    req_opts = {
+        **receipt.requested_options_dict(),
+        "additional_config": dict(additional_config),
     }
-    decls = {
-        "single_spine": {**raw_spine, "contract_inputs": {**inputs, "requested_options": req_opts}},
-        "stack_extra_config": dict(additional_config),
-    }
-    return replace(case, runtime=replace(case.runtime, metadata=replace_declarations(case.runtime.metadata, decls)))
+    return VllmAscendStackAdapter().resolve_options(
+        case.model,
+        case.machine,
+        case.runtime.parallel,
+        role=case.runtime.stack_context.deployment_role or "colocated",
+        track=receipt.stack_track or "shipping",
+        requested_options=req_opts,
+        field_origins={},
+    )
 
 
 @pytest.mark.parametrize("sp_opts", ({"sp": False, "enable_flashcomm1": False}, {"enable_flashcomm1": False}))
@@ -69,7 +67,7 @@ def test_kimi_k3_explicit_sp_false_keeps_mc2_tp_force_eplb(sp_opts: dict[str, bo
         enable_force_eplb=True, **sp_opts,
         stack_version=StackReleasePin.ASCEND_NIGHTLY.value,
     )
-    assert declared_field(case.runtime.metadata, "force_eplb_mode").value == "mc2_tp"
+    assert case.runtime.sharding_overrides.force_eplb_mode == "mc2_tp"
     assert env.feature_plan.moe.force_eplb_mode == "mc2_tp"
     plan = spine.compile_physical_plan(invocation.program, invocation)
     assert plan.verify_work_conservation().value.is_clean
@@ -128,8 +126,12 @@ def test_qwen36_a5_dflash_gdn_multi_query_decode_and_recurrent_vector_role():
         spec_method="dflash", mtp_proposal_tokens=15, recover_ssm=False,
         stack_version=StackReleasePin.ASCEND_NIGHTLY.value,
     )
-    gdn_ops = [op for op in inv.graphs[0] if op.family in {"gdn_gating", "recurrent_vector"}]
-    assert any(op.recipe == "recurrent_scan0" for op in gdn_ops)
+    gdn_ops = [op for op in inv.logical_graphs[0] if op.semantic_kind in {"gdn_gating", "recurrent_vector"}]
+    assert any(
+        op.op_id.endswith(".decode_recurrent_scan")
+        and op.execution.lowering.implementation.value_or("") == "analytical"
+        for op in gdn_ops
+    )
     # Multi-query bf16 GDN decode without dflash draft compiles end-to-end cleanly.
     body_step = StepRequest("decode", 16, 512, (1,), scope="model", admission_mode=_PROBE)
     _, spine, _, body_inv = _resolve(
@@ -188,10 +190,7 @@ def test_a3_colocated_dense_mla_int8_kv_and_mc2_hardware_guards():
         "enable_fused_mc2": 0, "enable_force_eplb": True, "quant": "w8a8_dynamic",
         "stack_version": StackReleasePin.ASCEND_NIGHTLY.value,
     })
-    step = StepRequest("decode", 1, 512, (1,), scope="model", admission_mode=_PROBE)
     with pytest.raises(ModelingError, match="combine_quant_mode"):
-        CanonicalOriginSpine(_with_additional_config(base, {"combine_quant_mode": 4})).resolve_invocation(step)
+        _resolve_with_additional_config(base, {"combine_quant_mode": 4})
     with pytest.raises(ModelingError, match="hierarchy"):
-        CanonicalOriginSpine(
-            _with_additional_config(base, {"mc2_comm_alg": "hierarchy", "enable_fused_mc2": 0})
-        ).resolve_invocation(step)
+        _resolve_with_additional_config(base, {"mc2_comm_alg": "hierarchy", "enable_fused_mc2": 0})

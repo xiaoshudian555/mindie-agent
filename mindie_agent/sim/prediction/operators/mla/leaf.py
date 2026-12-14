@@ -19,7 +19,8 @@ from typing import Final, Literal
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.abi_signatures import lookup_abi_signature
-from mindie_agent.sim.ir import FabricPortKey, FabricTierSpec, ResolvedHardwareEnv
+from mindie_agent.contracts.ir.hardware import hbm_service_time
+from mindie_agent.sim.ir import ResolvedHardwareEnv
 from mindie_agent.sim.ir.bindings import ResourceKey
 from mindie_agent.sim.ir.cache_abi import PAIRED_SFA_FLOAT_RECIPE
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
@@ -47,6 +48,7 @@ from mindie_agent.sim.ir.leaf_program import (
 from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, MlaParams
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
+from mindie_agent.sim.prediction.operators.collectives.fabric_physics import tier_port_key
 from mindie_agent.sim.prediction.operators.paged_mla.paged_mla_dispatch import (
     MlaOperandPorts,
     OperandParts,
@@ -271,8 +273,8 @@ def _communication(g: _Geometry, op: PhysicalKernelOp, hw: ResolvedHardwareEnv) 
     next_rank = group.ranks[(rank_index + 1) % degree]
     prev_rank = group.ranks[(rank_index - 1) % degree]
     ports = (
-        _fabric_port(tier, g.rank, next_rank, fabric.ranks_per_node, "tx"),
-        _fabric_port(tier, g.rank, prev_rank, fabric.ranks_per_node, "rx"),
+        tier_port_key(tier, g.rank, next_rank, fabric.ranks_per_node, "tx"),
+        tier_port_key(tier, g.rank, prev_rank, fabric.ranks_per_node, "rx"),
     )
     physical = group.effective_rank_peak_gbps or tier.aggregate_physical_peak_gbps(degree)
     wire_peak = min(physical, tier.physical_peak_gbps * tier.rails)
@@ -290,33 +292,6 @@ def _communication(g: _Geometry, op: PhysicalKernelOp, hw: ResolvedHardwareEnv) 
         deliveries=(DeliveryTerm("hccl_tx_bytes", payload), DeliveryTerm("hccl_rx_bytes", payload)),
     )
     return _Communication((g.stage(name + "_startup", latency_ms=startup), transfer), payload / (wire_peak * _BYTES_PER_GB_PER_US), payload)
-
-
-def _fabric_port(
-    tier: FabricTierSpec, rank: int, peer: int, ranks_per_node: int, direction: Literal["tx", "rx"],
-) -> FabricPortKey:
-    protocol = tier.protocol.upper()
-    kind: Literal["nic_port", "pcie_rc", "switch_rail", "hccs_port", "sio_link"]
-    node = rank // ranks_per_node
-    endpoint = str(rank)
-    if protocol.startswith("SIO"):
-        kind = "sio_link"
-        endpoint = f"{rank}->{peer}"
-    elif protocol.startswith(("ROCE", "URMA")):
-        kind = "nic_port"
-        endpoint = str(node)
-    elif protocol.startswith("PCIE"):
-        kind = "pcie_rc"
-    elif tier.semantics == "shared":
-        kind = "switch_rail"
-        domain = rank // tier.domain_max_ranks
-        node = domain * tier.domain_max_ranks // ranks_per_node
-        endpoint = str(domain)
-    else:
-        kind = "hccs_port" if protocol.startswith("HCCS") else "switch_rail"
-        if tier.semantics == "per_pair":
-            endpoint = f"{rank}->{peer}"
-    return FabricPortKey(kind, node, f"{tier.tier}:{endpoint}", direction)
 
 
 def _decode_matrix(
@@ -367,7 +342,7 @@ def _decode_matrix(
         caps.append(PipeCapTerm("fixpipe", fixpipe_rate * len(active) / _MS_PER_SECOND))
     return LeafStageSpec(
         name, ResourceWorkTerms(aic_flops=((precision, cube),), mte1_bytes=lhs + rhs, fixpipe_bytes=fixpipe),
-        caps=tuple(caps), placement=tuple(PipePlacement(pipe, active) for pipe in ("aic", "mte1", "fixpipe")),
+        caps=tuple(caps), placement=(PipePlacement("aic", active), PipePlacement("mte1", active), PipePlacement("fixpipe", active)),
     )
 
 
@@ -781,6 +756,14 @@ class MlaPhysics:
         if spec.query_tokens:
             setup_ns = hw.primitive_band("P03_fixpipe", "setup_ns").value_or(_NS_PER_SECOND / arch.clock_hz)
             prefix = (LeafStageSpec("fixpipe_setup", ResourceWorkTerms(), latency_ms=setup_ns / _NS_PER_MS, stage_role=StageRole.FIXPIPE_SETUP), *communication.stages)
+        if spec.query_tokens and op.logical_attrs.selection_index_read_bytes.present:
+            index_bytes = ceil(op.logical_attrs.selection_index_read_bytes.value)
+            index_port = mla_operand_port(op.input_ports, "indices", "sparse_indices", "cmp_sparse_indices")
+            if index_bytes:
+                prefix = (*prefix, g.stage(
+                    "load_selection_indices",
+                    accesses=g.transfers("read", ((index_bytes, index_port),)),
+                ))
         chain = (*prefix, *(stages[:1] if decode_edges else stages))
         edges = (*tuple(SyncEdge(a.stage_id, b.stage_id) for a, b in pairwise(chain)), *decode_edges)
         stages = (*prefix, *stages)
@@ -809,7 +792,7 @@ class MlaPhysics:
         compute_us = max(cube_us, fixpipe_us, total.vector_time_us(dict(hw.vector_peaks_tflops)))
         read_us = read / (arch.hbm_read_gbps * _BYTES_PER_GB_PER_US)
         write_us = write / (arch.hbm_write_gbps * _BYTES_PER_GB_PER_US)
-        hbm_us = max(read_us + arch.hbm_rw_alpha * write_us, write_us + arch.hbm_rw_alpha * read_us)
+        hbm_us = hbm_service_time(read_us, write_us, arch.hbm_rw_alpha)
         link_us = communication.physical_floor_us
         lineage = CaptureAndCalibrationLineage(
             op.occurrence_key, op.source_logical_ids, op.family, abi.implementation_id, abi.aclnn_symbol, "MIX",
@@ -881,7 +864,7 @@ class SparseAttentionEnvelopePhysics:
                                  mte3_bytes=float(write_bytes), hbm_read_bytes=float(read_bytes), hbm_write_bytes=float(write_bytes))
         compute_us = max(sum(f / (hw.native_cube_peak_tflops(dt) * _US_PER_SECOND) for dt, f in work.aic_flops), work.vector_time_us(dict(hw.vector_peaks_tflops)))
         read_us, write_us = read_bytes / (arch.hbm_read_gbps * _BYTES_PER_GB_PER_US), write_bytes / (arch.hbm_write_gbps * _BYTES_PER_GB_PER_US)
-        hbm_us = max(read_us + arch.hbm_rw_alpha * write_us, write_us + arch.hbm_rw_alpha * read_us)
+        hbm_us = hbm_service_time(read_us, write_us, arch.hbm_rw_alpha)
         lineage = CaptureAndCalibrationLineage(
             op.occurrence_key, op.source_logical_ids, op.family, abi.implementation_id, abi.aclnn_symbol, "MIX",
             op.capture_eligibility.value_or(CaptureEligibility(op.capture_mode != "eager", op.capture_mode, "device_kernel")),

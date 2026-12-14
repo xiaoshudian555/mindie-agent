@@ -3,7 +3,7 @@
   "device_arch": "A3",
   "sku_id": "ascend910_9362",
   "stack_or_cann_version": "cann-9.3.0+vllm-ascend@0c99d3fc",
-  "payload_sha256": "dc00aff3fc34a60c69c6fa20dbd0d8ec319223b40ece03012e94ea149237621b",
+  "payload_sha256": "1b18e4f08c9229313bd41659ca155d6593209dcafce6ebfa6dbc79a064d64768",
   "entries": [
     {
       "entry_id": "a3_cann_embedding",
@@ -909,12 +909,6 @@
       "require_no_bias": false,
       "probe_signature_sha256": "ec52bfe25b4e833c8d6d0dfa14a00fa9fcb7dbdacd49de35c808b0faf4a883f1",
       "probe_domain_note": "A5 MXFP8/MXFP4 (mode 4 BF16 in or mode 0 topoType=0); A2/A3 BF16/INT8/INT4 NZ (no FP8)",
-      "min_cann_version": "9.3.0",
-      "max_cann_version": null,
-      "verified_cann_versions": [
-        "9.3.0"
-      ],
-      "optional_provider_pkg": "cann_ops_transformer",
       "tuple_launch_ports": [
         {
           "inputs": [
@@ -958,7 +952,13 @@
             "y::ND:@0"
           ]
         }
-      ]
+      ],
+      "min_cann_version": "9.3.0",
+      "max_cann_version": null,
+      "verified_cann_versions": [
+        "9.3.0"
+      ],
+      "optional_provider_pkg": "cann_ops_transformer"
     },
     {
       "entry_id": "a3_hccl_hcom_allreduce",
@@ -5199,6 +5199,211 @@
       "optional_provider_pkg": null
     },
     {
+      "entry_id": "a3_csrc_sharedkv_metadata",
+      "abi_id": "aclnnSparseAttnSharedkvMetadata",
+      "available_on_device": true,
+      "backend_kind": "vllm_ascend_csrc",
+      "symbol_or_kernel": "aclnnSparseAttnSharedkvMetadata",
+      "device_arch": "A3",
+      "stack_or_cann_version": "cann-9.3.0+vllm-ascend@a28bbccfd",
+      "role": "ai_cpu_metadata",
+      "dtype_tuple": [
+        [
+          "cu_seqlens_q:int32:ND:none::none",
+          "seqused_kv:int32:ND:none::none"
+        ]
+      ],
+      "shape_constraints": {
+        "k_min": 0,
+        "k_max_exclusive": 0,
+        "n_max_inclusive": 0,
+        "require_even_n": false,
+        "require_even_k_for_fp4": false,
+        "require_even_n_for_fp4_transb": false,
+        "require_m_divisible_by_ws": false,
+        "max_comm_bytes_formula": "none",
+        "hidden_allowed_set": [],
+        "hidden_range": [
+          0,
+          0
+        ],
+        "hidden_divisibility": 0,
+        "inter_min": 0,
+        "inter_max": 0,
+        "inter_divisibility": 0,
+        "topk_range": [
+          0,
+          0
+        ],
+        "max_shared_experts_per_rank": -1
+      },
+      "source_ref": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "a28bbccfd85bd09d749ba6ce3a644a9f6b14a022",
+        "relative_path": "csrc/attention/sparse_attn_sharedkv_metadata/op_kernel_aicpu/sparse_attn_sharedkv_metadata_aicpu.cpp",
+        "source_sha256": "1b161c698b4553b111a8abc85e71c33a640bbfbc939f536f266a63b6f3f6a875"
+      },
+      "graph_motif": "sharedkv_metadata",
+      "vllm_ascend_track": "merged",
+      "required_stack_pass_id": "",
+      "required_mechanism_id": "",
+      "vllm_ascend_ref": "vllm_ascend/attention/dsa_attn_kv_plan.py:253",
+      "op_plugin_ref": "",
+      "cann_check_params_ref": "",
+      "device_kernel_expansion": [
+        "SparseAttnSharedkvMetadata"
+      ],
+      "allowed_output_tuples": [
+        [
+          "metadata:int32:ND"
+        ]
+      ],
+      "allowed_rank_placements": [
+        "local"
+      ],
+      "allowed_world_sizes": [
+        1
+      ],
+      "allowed_activations": [
+        "none"
+      ],
+      "allowed_model_scopes": [
+        "draft",
+        "target"
+      ],
+      "allow_bias": true,
+      "require_no_bias": false,
+      "probe_signature_sha256": "5d95d363eaa27c6dde5002cd53965045f26a76bd3123ecfaa425978280d260e0",
+      "probe_domain_note": "AI CPU schedule from cumulative Q lengths and KV lengths. The result has 1024 int32 values. Signature digest covers csrc/torch_binding.cpp. Ascend910_9362 P253, torch-npu 2.10.0.post7, vllm-ascend a28bbccfd. SWA, 4x sparse compression and 128x compression verified.",
+      "min_cann_version": "9.3.0",
+      "max_cann_version": null,
+      "verified_cann_versions": [
+        "9.3.0.P253"
+      ],
+      "optional_provider_pkg": null
+    },
+    {
+      "entry_id": "a3_csrc_sharedkv_scfa",
+      "abi_id": "aclnnSparseAttnSharedkv",
+      "available_on_device": true,
+      "backend_kind": "vllm_ascend_csrc",
+      "symbol_or_kernel": "aclnnSparseAttnSharedkv",
+      "device_arch": "A3",
+      "stack_or_cann_version": "cann-9.3.0+vllm-ascend@a28bbccfd",
+      "role": "attention",
+      "dtype_tuple": [
+        [
+          "q:bf16:ND:dense::none",
+          "ori_kv:bf16:ND:dense::none",
+          "ori_block_table:int32:ND:none::none",
+          "cu_seqlens_q:int32:ND:none::none",
+          "seqused_kv:int32:ND:none::none",
+          "sinks:fp32:ND:dense::none",
+          "metadata:int32:ND:none::none"
+        ],
+        [
+          "q:bf16:ND:dense::none",
+          "ori_kv:bf16:ND:dense::none",
+          "cmp_kv:bf16:ND:dense::none",
+          "cmp_sparse_indices:int32:ND:none::none",
+          "ori_block_table:int32:ND:none::none",
+          "cmp_block_table:int32:ND:none::none",
+          "cu_seqlens_q:int32:ND:none::none",
+          "seqused_kv:int32:ND:none::none",
+          "sinks:fp32:ND:dense::none",
+          "metadata:int32:ND:none::none"
+        ],
+        [
+          "q:bf16:ND:dense::none",
+          "ori_kv:bf16:ND:dense::none",
+          "cmp_kv:bf16:ND:dense::none",
+          "ori_block_table:int32:ND:none::none",
+          "cmp_block_table:int32:ND:none::none",
+          "cu_seqlens_q:int32:ND:none::none",
+          "seqused_kv:int32:ND:none::none",
+          "sinks:fp32:ND:dense::none",
+          "metadata:int32:ND:none::none"
+        ]
+      ],
+      "shape_constraints": {
+        "k_min": 0,
+        "k_max_exclusive": 0,
+        "n_max_inclusive": 0,
+        "require_even_n": false,
+        "require_even_k_for_fp4": false,
+        "require_even_n_for_fp4_transb": false,
+        "require_m_divisible_by_ws": false,
+        "max_comm_bytes_formula": "none",
+        "hidden_allowed_set": [],
+        "hidden_range": [
+          0,
+          0
+        ],
+        "hidden_divisibility": 0,
+        "inter_min": 0,
+        "inter_max": 0,
+        "inter_divisibility": 0,
+        "topk_range": [
+          0,
+          0
+        ],
+        "max_shared_experts_per_rank": -1
+      },
+      "source_ref": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "a28bbccfd85bd09d749ba6ce3a644a9f6b14a022",
+        "relative_path": "csrc/attention/sparse_attn_sharedkv/op_host/sparse_attn_sharedkv_tiling.cpp",
+        "source_sha256": "98fb6d201fd7657fe44c4ebe9a2445af377cb4b5db47861f0b52db2a8b8dacf1"
+      },
+      "graph_motif": "sharedkv_scfa",
+      "vllm_ascend_track": "merged",
+      "required_stack_pass_id": "",
+      "required_mechanism_id": "",
+      "vllm_ascend_ref": "vllm_ascend/attention/dsa_attn_kv_plan.py:252",
+      "op_plugin_ref": "",
+      "cann_check_params_ref": "",
+      "device_kernel_expansion": [
+        "SparseAttnSharedkv"
+      ],
+      "allowed_output_tuples": [
+        [
+          "out:bf16:ND",
+          "softmax_lse:fp32:ND"
+        ],
+        [
+          "out:bf16:ND",
+          "softmax_lse:fp32:ND"
+        ],
+        [
+          "out:bf16:ND",
+          "softmax_lse:fp32:ND"
+        ]
+      ],
+      "allowed_rank_placements": [
+        "local"
+      ],
+      "allowed_world_sizes": [
+        1
+      ],
+      "allowed_activations": [
+        "none"
+      ],
+      "allowed_model_scopes": [
+        "draft",
+        "target"
+      ],
+      "allow_bias": true,
+      "require_no_bias": false,
+      "probe_signature_sha256": "5d95d363eaa27c6dde5002cd53965045f26a76bd3123ecfaa425978280d260e0",
+      "probe_domain_note": "TND BF16 query, PA_ND cache, FP32 sinks. The LSE output has zero elements when return_softmax_lse is false. Signature digest covers csrc/torch_binding.cpp. Ascend910_9362 P253, torch-npu 2.10.0.post7, vllm-ascend a28bbccfd. SWA, 4x sparse compression and 128x compression verified.",
+      "min_cann_version": "9.3.0",
+      "max_cann_version": null,
+      "verified_cann_versions": [
+        "9.3.0.P253"
+      ],
+      "optional_provider_pkg": null
+    },
+    {
       "entry_id": "a3_cann_gbsa",
       "abi_id": "aclnnGenericBlockSparseAttention",
       "available_on_device": true,
@@ -6091,6 +6296,199 @@
       "max_cann_version": null,
       "verified_cann_versions": [
         "9.3.0"
+      ],
+      "optional_provider_pkg": null
+    },
+    {
+      "entry_id": "a3_fla_recurrent_gdn_v2",
+      "abi_id": "aclnnRecurrentGatedDeltaRuleV2",
+      "available_on_device": true,
+      "backend_kind": "third_party_wheel",
+      "symbol_or_kernel": "aclnnRecurrentGatedDeltaRuleV2",
+      "device_arch": "A3",
+      "stack_or_cann_version": "cann-9.3.0+vllm-ascend@a28bbccfd",
+      "role": "third_party_kernel",
+      "dtype_tuple": [
+        [
+          "query:bf16:ND:dense::none",
+          "key:bf16:ND:dense::none",
+          "value:bf16:ND:dense::none",
+          "beta:bf16:ND:dense::none",
+          "state:fp32:ND:dense::none",
+          "actual_seq_lengths:int32:ND:none::none",
+          "ssm_state_indices:int32:ND:none::none",
+          "g:bf16:ND:dense::none",
+          "A_log:fp32:ND:dense::none",
+          "dt_bias:fp32:ND:dense::none"
+        ],
+        [
+          "query:bf16:ND:dense::none",
+          "key:bf16:ND:dense::none",
+          "value:bf16:ND:dense::none",
+          "beta:bf16:ND:dense::none",
+          "state:fp32:ND:dense::none",
+          "actual_seq_lengths:int32:ND:none::none",
+          "ssm_state_indices:int32:ND:none::none",
+          "g:bf16:ND:dense::none",
+          "num_accepted_tokens:int32:ND:none::none",
+          "A_log:fp32:ND:dense::none",
+          "dt_bias:fp32:ND:dense::none"
+        ],
+        [
+          "query:bf16:ND:dense::none",
+          "key:bf16:ND:dense::none",
+          "value:bf16:ND:dense::none",
+          "beta:bf16:ND:dense::none",
+          "state:fp32:ND:dense::none",
+          "actual_seq_lengths:int32:ND:none::none",
+          "ssm_state_indices:int32:ND:none::none",
+          "g:fp32:ND:dense::none"
+        ],
+        [
+          "query:bf16:ND:dense::none",
+          "key:bf16:ND:dense::none",
+          "value:bf16:ND:dense::none",
+          "beta:bf16:ND:dense::none",
+          "state:fp32:ND:dense::none",
+          "actual_seq_lengths:int32:ND:none::none",
+          "ssm_state_indices:int32:ND:none::none",
+          "g:fp32:ND:dense::none",
+          "num_accepted_tokens:int32:ND:none::none"
+        ],
+        [
+          "query:bf16:ND:dense::none",
+          "key:bf16:ND:dense::none",
+          "value:bf16:ND:dense::none",
+          "beta:bf16:ND:dense::none",
+          "state:bf16:ND:dense::none",
+          "actual_seq_lengths:int32:ND:none::none",
+          "ssm_state_indices:int32:ND:none::none",
+          "g:bf16:ND:dense::none",
+          "A_log:fp32:ND:dense::none",
+          "dt_bias:fp32:ND:dense::none"
+        ],
+        [
+          "query:bf16:ND:dense::none",
+          "key:bf16:ND:dense::none",
+          "value:bf16:ND:dense::none",
+          "beta:bf16:ND:dense::none",
+          "state:bf16:ND:dense::none",
+          "actual_seq_lengths:int32:ND:none::none",
+          "ssm_state_indices:int32:ND:none::none",
+          "g:bf16:ND:dense::none",
+          "num_accepted_tokens:int32:ND:none::none",
+          "A_log:fp32:ND:dense::none",
+          "dt_bias:fp32:ND:dense::none"
+        ],
+        [
+          "query:bf16:ND:dense::none",
+          "key:bf16:ND:dense::none",
+          "value:bf16:ND:dense::none",
+          "beta:bf16:ND:dense::none",
+          "state:bf16:ND:dense::none",
+          "actual_seq_lengths:int32:ND:none::none",
+          "ssm_state_indices:int32:ND:none::none",
+          "g:fp32:ND:dense::none"
+        ],
+        [
+          "query:bf16:ND:dense::none",
+          "key:bf16:ND:dense::none",
+          "value:bf16:ND:dense::none",
+          "beta:bf16:ND:dense::none",
+          "state:bf16:ND:dense::none",
+          "actual_seq_lengths:int32:ND:none::none",
+          "ssm_state_indices:int32:ND:none::none",
+          "g:fp32:ND:dense::none",
+          "num_accepted_tokens:int32:ND:none::none"
+        ]
+      ],
+      "shape_constraints": {
+        "k_min": 0,
+        "k_max_exclusive": 0,
+        "n_max_inclusive": 0,
+        "require_even_n": false,
+        "require_even_k_for_fp4": false,
+        "require_even_n_for_fp4_transb": false,
+        "require_m_divisible_by_ws": false,
+        "max_comm_bytes_formula": "none",
+        "hidden_allowed_set": [],
+        "hidden_range": [
+          0,
+          0
+        ],
+        "hidden_divisibility": 0,
+        "inter_min": 0,
+        "inter_max": 0,
+        "inter_divisibility": 0,
+        "topk_range": [
+          0,
+          0
+        ],
+        "max_shared_experts_per_rank": -1
+      },
+      "source_ref": {
+        "repository": "flashserve/flash-linear-attention-npu",
+        "revision": "7b0b1b7c14d87bba0e057a1ed341dd77a2c02b4b",
+        "relative_path": "fla/ops/ascendc/gdn/recurrent_gdn/recurrent_gated_delta_rule/op_host/recurrent_gated_delta_rule_tiling.cpp",
+        "source_sha256": "43cabaebd8f89451ccc98c77e23bcc34f9cb3f902933451a9e589ba088b7d1bb"
+      },
+      "graph_motif": "recurrent_gdn",
+      "vllm_ascend_track": "merged",
+      "required_stack_pass_id": "",
+      "required_mechanism_id": "",
+      "vllm_ascend_ref": "vllm_ascend/attention/gdn.py:1037",
+      "op_plugin_ref": "torch_custom/fla_npu/csrc/src/stable_recurrent_gated_delta_rule.cpp:82",
+      "cann_check_params_ref": "",
+      "device_kernel_expansion": [
+        "RecurrentGatedDeltaRule"
+      ],
+      "allowed_output_tuples": [
+        [
+          "out:bf16:ND"
+        ],
+        [
+          "out:bf16:ND"
+        ],
+        [
+          "out:bf16:ND"
+        ],
+        [
+          "out:bf16:ND"
+        ],
+        [
+          "out:bf16:ND"
+        ],
+        [
+          "out:bf16:ND"
+        ],
+        [
+          "out:bf16:ND"
+        ],
+        [
+          "out:bf16:ND"
+        ]
+      ],
+      "allowed_rank_placements": [
+        "local"
+      ],
+      "allowed_world_sizes": [
+        1
+      ],
+      "allowed_activations": [
+        "none"
+      ],
+      "allowed_model_scopes": [
+        "draft",
+        "target"
+      ],
+      "allow_bias": true,
+      "require_no_bias": false,
+      "probe_signature_sha256": "61248482e00503e3e2d25d0adab657e16dce8c52510a78ecdb76edda46e58e07",
+      "probe_domain_note": "FLA 26.11.0.dev20261126+7b0b1b7 is bundled by the selected vLLM Ascend stack. The signature digest covers stable_recurrent_gated_delta_rule.cpp, including ordered V2 dispatch and the mutable state. A3 P253 tested with grouped BF16 QKV, FP32 state, raw gates, lengths [B+1], slots [T].",
+      "min_cann_version": "9.3.0",
+      "max_cann_version": null,
+      "verified_cann_versions": [
+        "9.3.0.P253"
       ],
       "optional_provider_pkg": null
     },
@@ -21311,6 +21709,15 @@
         [
           "x:int8:ND:dense::none",
           "expert_idx:int32:ND:dense::none"
+        ],
+        [
+          "x:int8:ND:dense::none",
+          "expert_idx:int32:ND:dense::none",
+          "scale:fp32:ND:dense::none"
+        ],
+        [
+          "x:bf16:ND:dense::none",
+          "expert_idx:int32:ND:dense::none"
         ]
       ],
       "shape_constraints": {
@@ -21420,6 +21827,18 @@
           "output:int8:ND",
           "activation_scales:fp32:ND",
           "inverse_indices:int32:ND"
+        ],
+        [
+          "expanded_x:int8:ND",
+          "expanded_row_idx:int32:ND",
+          "expert_tokens_count:int64:ND",
+          "expanded_scale:fp32:ND"
+        ],
+        [
+          "expanded_x:int8:ND",
+          "expanded_row_idx:int32:ND",
+          "expert_tokens_count:int64:ND",
+          "expanded_scale:fp32:ND"
         ]
       ],
       "allowed_rank_placements": [
@@ -21438,7 +21857,7 @@
       "allow_bias": true,
       "require_no_bias": false,
       "probe_signature_sha256": "812411f8c9e6ea54d74e743fbea76a9fed4449d18157e0264bcdd6be68505b14",
-      "probe_domain_note": "Unquantized routing with expert token counts enabled.",
+      "probe_domain_note": "aclnnMoeInitRoutingV3, LaunchL0AndCopyOutputs. quantMode=-1 permutes data and scales together. Dynamic routing from BF16 produces expanded scales without a scale input.",
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [],
@@ -27015,6 +27434,10 @@
         [
           "self:bf16:ND:dense::none",
           "mask:bool:ND:dense::none"
+        ],
+        [
+          "self:fp16:ND:dense::none",
+          "mask:bool:ND:dense::none"
         ]
       ],
       "shape_constraints": {
@@ -27063,6 +27486,9 @@
         ],
         [
           "self:bf16:ND"
+        ],
+        [
+          "self:fp16:ND"
         ]
       ],
       "allowed_rank_placements": [
@@ -27081,7 +27507,7 @@
       "allow_bias": true,
       "require_no_bias": false,
       "probe_signature_sha256": "a767664d261b818fca410a9ed2d411d032dd55899dc0e0a5974ad3c3685f4f83",
-      "probe_domain_note": "Grouped routing applies the expanded boolean exclusion mask to the FP32 expert scores.",
+      "probe_domain_note": "FP32 routing and BF16/FP16 vocabulary outputs use a broadcastable bool mask. The vocabulary domain follows CheckDtypeValid and CheckShape in aclnn_masked_fill_scalar.cpp, lines 54-106, and the AICore list in masked_fill.cpp.",
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [],
@@ -27782,6 +28208,42 @@
           "x:fp16:ND:dense::none",
           "weight:int8:FRACTAL_NZ:antiquant_per_channel::fp16",
           "antiquant_scale:fp16:ND:dense::none"
+        ],
+        [
+          "x:bf16:ND:dense::none",
+          "weight:int4:ND:antiquant_per_group::bf16",
+          "antiquant_scale:bf16:ND:dense::none",
+          "antiquant_offset:bf16:ND:dense::none"
+        ],
+        [
+          "x:fp16:ND:dense::none",
+          "weight:int4:ND:antiquant_per_group::fp16",
+          "antiquant_scale:fp16:ND:dense::none",
+          "antiquant_offset:fp16:ND:dense::none"
+        ],
+        [
+          "x:bf16:ND:dense::none",
+          "weight:int8:ND:antiquant_per_channel::bf16",
+          "antiquant_scale:bf16:ND:dense::none",
+          "antiquant_offset:bf16:ND:dense::none"
+        ],
+        [
+          "x:bf16:ND:dense::none",
+          "weight:int8:FRACTAL_NZ:antiquant_per_channel::bf16",
+          "antiquant_scale:bf16:ND:dense::none",
+          "antiquant_offset:bf16:ND:dense::none"
+        ],
+        [
+          "x:fp16:ND:dense::none",
+          "weight:int8:ND:antiquant_per_channel::fp16",
+          "antiquant_scale:fp16:ND:dense::none",
+          "antiquant_offset:fp16:ND:dense::none"
+        ],
+        [
+          "x:fp16:ND:dense::none",
+          "weight:int8:FRACTAL_NZ:antiquant_per_channel::fp16",
+          "antiquant_scale:fp16:ND:dense::none",
+          "antiquant_offset:fp16:ND:dense::none"
         ]
       ],
       "shape_constraints": {
@@ -27825,6 +28287,24 @@
         "aclnnWeightQuantBatchMatmulV2"
       ],
       "allowed_output_tuples": [
+        [
+          "y:bf16:ND"
+        ],
+        [
+          "y:fp16:ND"
+        ],
+        [
+          "y:bf16:ND"
+        ],
+        [
+          "y:bf16:ND"
+        ],
+        [
+          "y:fp16:ND"
+        ],
+        [
+          "y:fp16:ND"
+        ],
         [
           "y:bf16:ND"
         ],
@@ -29512,27 +29992,26 @@
       "dtype_tuple": [
         [
           "input:bf16:ND",
-          "gamma_0:bf16:ND",
-          "beta_0:bf16:ND",
           "quant_scale_0:bf16:ND",
           "quant_offset_0:int8:ND",
           "wdqkv:int8:FRACTAL_NZ",
-          "descale_0:fp32:ND",
           "bias_0:int32:ND",
           "gamma_1:bf16:ND",
           "beta_1:bf16:ND",
           "quant_scale_1:bf16:ND",
           "quant_offset_1:int8:ND",
-          "wuq:int8:FRACTAL_NZ",
-          "descale_1:fp32:ND",
-          "bias_1:int32:ND",
           "gamma_2:bf16:ND",
-          "cos:bf16:ND",
           "sin:bf16:ND",
-          "wuk:bf16:ND",
+          "cos:bf16:ND",
+          "sin_2:bf16:ND",
+          "cos_2:bf16:ND",
           "kv_cache:bf16:ND",
-          "kv_cache_rope:bf16:ND",
           "slot_mapping:int32:ND",
+          "wuq:int8:FRACTAL_NZ",
+          "bias_1:int32:ND",
+          "wuk:bf16:ND",
+          "descale_0:fp32:ND",
+          "descale_1:fp32:ND",
           "ctkv_scale:bf16:ND",
           "q_nope_scale:bf16:ND"
         ]
@@ -29565,18 +30044,18 @@
         ]
       },
       "source_ref": {
-        "repository": "cann/ops-transformer",
-        "revision": "2d3f4f6db0231ac2e9e487cf62e94f6e173eb946",
-        "relative_path": "attention/mla_preprocess/op_host/mla_preprocess_def.cpp",
-        "source_sha256": "5d1043edfda44108f835759579dda568fe02b18682626d3d68bee147a50f3983"
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "f76408ca5744871adfe43a15a31a458d973b45fd",
+        "relative_path": "csrc/mla_preprocess/op_host/mla_preprocess_def.cpp",
+        "source_sha256": "9a233954477f08b25089128c80ad7916881a4229d0b00b019ba223c60c723c47"
       },
       "graph_motif": "mla_preprocess",
       "vllm_ascend_track": "merged",
       "required_stack_pass_id": "",
       "required_mechanism_id": "",
-      "vllm_ascend_ref": "vllm_ascend/attention/sfa_v1.py",
-      "op_plugin_ref": "",
-      "cann_check_params_ref": "cann/ops-transformer/attention/mla_preprocess/op_host/mla_preprocess_def.cpp",
+      "vllm_ascend_ref": "vllm_ascend/attention/sfa_v1.py:1827-1857",
+      "op_plugin_ref": "csrc/mla_preprocess/mla_preprocess_torch_adpt.h:156-190",
+      "cann_check_params_ref": "csrc/mla_preprocess/op_host/mla_preprocess_def.cpp:24-160",
       "device_kernel_expansion": [
         "MlaPreprocess"
       ],
@@ -29585,7 +30064,8 @@
           "q_out:bf16:ND",
           "kv_cache_out:bf16:ND",
           "q_rope_out:bf16:ND",
-          "kr_cache_out:bf16:ND"
+          "kr_cache_out:bf16:ND",
+          "norm:bf16:ND"
         ]
       ],
       "allowed_rank_placements": [
@@ -29603,40 +30083,40 @@
       ],
       "allow_bias": false,
       "require_no_bias": true,
-      "probe_signature_sha256": "2d50ce71aab0412050bd9442a5f6f64a30fe499b4c2296e92ae0e658b592f5bf",
-      "probe_domain_note": "Legacy W8A8 per-tensor MLA preprocessing with BF16 activations/caches and INT8 NZ weights. CANN definition and vLLM wrapper have distinct signatures.",
+      "probe_signature_sha256": "dc4c2a05c73d7523443601f464773a8c009cdd197e43c807db161e635a66e7c2",
+      "probe_domain_note": "Source-derived SFA MLAPO. BF16 input and caches, INT8 NZ wdqkv and wuq, repeated sin and cos and enableInnerOut=true. No device probe.",
       "launch_ports": {
         "inputs": [
           "hiddenState::ND:@0",
-          "quantScale1:fp32:ND:@cols",
-          "quantOffset1:int8:ND:@cols",
-          "wdqkv::FRACTAL_NZ:@name:weight_dq",
-          "bias1:int32:ND:@cols",
-          "gamma2:bf16:ND:@cols",
-          "beta2:bf16:ND:@cols",
-          "quantScale2:fp32:ND:@cols",
-          "quantOffset2:int8:ND:@cols",
-          "gamma3:bf16:ND:@cols",
-          "sin1:bf16:ND:@rows",
-          "cos1:bf16:ND:@rows",
-          "sin2:bf16:ND:@rows",
-          "cos2:bf16:ND:@rows",
-          "keycache:bf16:ND:@rows",
-          "slotMapping:int32:ND:@rows",
-          "wuq::FRACTAL_NZ:@name:weight_uq_qr",
-          "bias2:int32:ND:@cols",
-          "wuk:bf16:ND:@name:weight_dkv_kr",
-          "descale1:fp32:ND:@cols",
-          "descale2:fp32:ND:@cols",
-          "ctkvScale:bf16:ND:@scalar",
-          "qnopeScale:bf16:ND:@scalar"
+          "quantScale1::ND:@name:quant_scale_0",
+          "quantOffset1::ND:@name:quant_offset_0",
+          "wdqkv::FRACTAL_NZ:@name:wdqkv",
+          "bias1::ND:@name:bias_0",
+          "gamma2::ND:@name:gamma_1",
+          "beta2::ND:@name:beta_1",
+          "quantScale2::ND:@name:quant_scale_1",
+          "quantOffset2::ND:@name:quant_offset_1",
+          "gamma3::ND:@name:gamma_2",
+          "sin1::ND:@name:sin",
+          "cos1::ND:@name:cos",
+          "sin2::ND:@name:sin",
+          "cos2::ND:@name:cos",
+          "keycache::ND:@name:kv_cache",
+          "slotMapping::ND:@name:slot_mapping",
+          "wuq::FRACTAL_NZ:@name:wuq",
+          "bias2::ND:@name:bias_1",
+          "wuk::ND:@name:wuk",
+          "descale1::ND:@name:descale_0",
+          "descale2::ND:@name:descale_1",
+          "ctkvScale::ND:@name:ctkv_scale",
+          "qnopeScale::ND:@name:q_nope_scale"
         ],
         "outputs": [
           "q::ND:@0",
-          "keycacheOut:bf16:ND:@rows",
-          "q2:bf16:ND:@rows",
-          "keycacheOut2:bf16:ND:@rows",
-          "innerOut:bf16:ND:@rows"
+          "keycacheOut::ND:@1",
+          "q2::ND:@2",
+          "keycacheOut2::ND:@3",
+          "innerOut::ND:@4"
         ]
       },
       "min_cann_version": "9.3.0",

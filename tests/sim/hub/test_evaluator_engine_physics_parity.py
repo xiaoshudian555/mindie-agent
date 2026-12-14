@@ -26,7 +26,7 @@ from mindie_agent.sim.hub.evaluator import (
 )
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.ir import ResolvedAbiCapability, ResolvedHardwareEnv
-from mindie_agent.sim.ir.bindings import DTypeCode, ResourceKey, ServiceModeRateEntry
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName, ResourceKey, ServiceModeRateEntry
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureAndCalibrationLineage,
     CaptureEligibility,
@@ -62,6 +62,7 @@ from mindie_agent.sim.prediction.program.pipeline import (
 from mindie_agent.sim.prediction.program.stages import Stage
 from mindie_agent.sim.prediction.runtime.accel_build import discover_compiler
 from mindie_agent.sim.prediction.runtime.engine import Engine
+from mindie_agent.sim.prediction.runtime.engine_types import Resource
 from mindie_agent.sim.prediction.runtime.leaf_lowering import (
     LoweredLeafProgram,
     lower_leaf_program,
@@ -280,6 +281,70 @@ def test_live_transfer_keeps_hbm_cap_and_copy_placement(monkeypatch):
     assert kernel.bound_type == "hbm"
 
 
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("pipe", ["hbm_r", "mte2_aiv"])
+def test_stage_cap_is_shared_only_by_delivered_sibling_work(pipe: str, warm: bool) -> None:
+    hw = _hardware()
+    rate = 1e6
+    small, large = 4096, 12288
+    k, v = _port("k", small, producer="first"), _port("v", large, producer="second")
+    cold = _op("read", input_ports=(k, v))
+    ops = (_op("prime", input_ports=(k,)), cold) if warm else (cold,)
+
+    def lower(kernel: PhysicalKernelOp, hardware: ResolvedHardwareEnv) -> LoweredLeafProgram:
+        accesses = tuple(replace(
+            _access("read", port.physical_bytes).hbm_accesses[0], operand_port=Slot.of(PortName(port.port_name)),
+        ) for port in kernel.input_ports)
+        stage = replace(_access("read", small), hbm_accesses=accesses, caps=(PipeCapTerm(pipe, rate),))
+        return lower_leaf_program(_source(kernel, (stage,)), hardware)
+
+    submitted = submit_iteration_plan(_plan(hw, ops), ops, lower)
+    engine = submitted.engine
+    engine.advance()
+    ready, done, source = submitted.events[0, "read"]
+    traffic = submitted.traffic[0, "read"].settle(source)[1]
+    expected_hbm = large if warm else small + large
+    assert traffic.read_bytes == expected_hbm
+    assert traffic.l2_hit_bytes == (small if warm else 0)
+    floor_ms = (expected_hbm if pipe == "hbm_r" else small + large) / rate
+    # The L2 hit and DRAM miss share one copy owner. A hit may serialize
+    # that owner, but cannot occupy the stage's DRAM rate constraint.
+    mte = engine.resources["die:0:mte2_aiv"]
+    hit_ms = small / min(mte.rate / mte.units, engine.resources["die:0:l2"].rate)
+    slack = hit_ms if pipe == "hbm_r" and warm else 0.0
+    assert floor_ms - 1e-12 <= done.time - ready.time <= floor_ms + slack + 1e-12
+    assert engine.delivered["hbm_read@d0"] == small + large
+    assert engine.serviced["die:0:mte2_aiv"] == pytest.approx(large + small * (1 + int(warm)))
+    summary = engine.summary()
+    for key in ("resource_busy_ms", "serviced"):
+        assert all("@stage_limit:" not in name for name in summary[key])
+
+
+def test_overlapping_stages_lease_distinct_limits_until_join() -> None:
+    engine = Engine(tuple(Resource(f"die:{die}:{row}", 1000.0)
+                          for die in (0, 1) for row in ("hbm_read", "hbm_write")))
+    rows = ("die:0:hbm_read", "die:0:hbm_write", "die:1:hbm_read")
+    first = engine.reserve_stage_limits(rows)
+    second = engine.reserve_stage_limits(rows)
+    assert len(set(dict(first).values()) | set(dict(second).values())) == 2 * len(rows)
+    # Stagger two unequal flows. Sharing must remain work-conserving as
+    # the short one ends. A second independent stage fits under bus peak.
+    for limits in (first, second):
+        events = []
+        for source, gate in limits:
+            for n, release in ((2, 0.0), (1, 0.5)):
+                events.append(engine.submit(source, {source: n * 10, gate: n}, release=release, coupled=True))
+        joined = engine.submit("join", after=tuple(events))
+        engine.release_stage_limits(limits, joined)
+    engine.advance()
+    assert engine.now == pytest.approx(3.0)
+    assert all(engine.serviced[row] == pytest.approx(60) for row in rows)
+    reused = engine.reserve_stage_limits(rows)
+    assert reused == first
+    engine.release_stage_limits(reused, engine.submit("done"))
+    engine.advance()
+
+
 def test_capped_matrix_store_reaches_same_die_consumer() -> None:
     case = api.compose_case("qwen3-8b", "A3", options={"admission_mode": _PROBE, "tp": 2, "layers": 1})
     result = api.evaluate_step(case, StepRequest("prefill", tokens=512, context=0, sequences=1, admission_mode=_PROBE))
@@ -372,15 +437,28 @@ def test_a5_decode_live_store_preserves_read_floor_and_fixpipe_bytes() -> None:
     assert duration_ms >= _cold_read_floor(hw, table) - 1e-12
     traffic = submitted.traffic[key]
     assert traffic.read_delta == 0 and traffic.write_delta == 0
-    assert traffic.settle(source)[1].read_bytes == 2_113_536
+    # TP8 leaves 4 heads of 128 BF16 elements for the input and one
+    # 2048 x 512 weight matrix. A strip requests the activation per AIC,
+    # but only the first copy of the materialized row is compulsory.
+    service = traffic.settle(source)[1]
+    activation = 4 * 128 * 2
+    weight = 2048 * 512 * 2
+    assert service.read_bytes == activation + weight
+    assert service.l2_hit_bytes == (hw.microarch.value.aic_count - 1) * activation
+    assert source.total_work.mte2_aic_bytes == service.read_bytes + service.l2_hit_bytes
     # Under moe_flashcomm1_only, s0.l0.output feeds HcclAllreduce (unmanaged reader); s0.l0.expert_up live-stores to L2.
     live_key = (0, "s0.l0.expert_up")
     live_ready, live_done, live_source = submitted.events[live_key]
     assert live_ready.time is not None and live_done.time is not None
     assert live_done.time - live_ready.time >= _cold_read_floor(hw, table) - 1e-12
     live_traffic = submitted.traffic[live_key]
-    assert live_traffic.read_delta == 0 and live_traffic.write_delta < 0
-    assert live_traffic.settle(live_source)[1].write_bytes == 0
+    # The group-list producer has already delivered 16 int64 entries.
+    # The weight bank bypasses L2, while the new output remains private.
+    assert live_traffic.read_delta == -(16 * 8)
+    assert live_traffic.write_delta == -(2 * 1536 * 2)
+    live_service = live_traffic.settle(live_source)[1]
+    assert live_service.read_bytes == 2 * (2048 + 2048 * 1536) * 2
+    assert live_service.write_bytes == 0 and live_service.allocated_write_bytes == -live_traffic.write_delta
     fixpipe_bytes = sum(leaf.source.total_work.fixpipe_bytes for op_key, leaf in submitted.leaves.items() if op_key[0] == 0)
     assert fixpipe_bytes > 0
     assert submitted.engine.serviced["die:0:fixpipe"] == pytest.approx(fixpipe_bytes)
@@ -591,7 +669,43 @@ def test_settled_grouped_gemm_preserves_hbm_bound_at_observed_clock() -> None:
     result = spine.evaluate(replace(plan, hardware_env=hw), request.scope)
     expert_up = next(row for row in result.kernels if row.occurrence_key[2:] == (0, "s0.l0.expert_up"))
     assert expert_up.implementation_id == "grouped_gemm"
-    assert expert_up.duration_us == pytest.approx(72.909, abs=0.001)
+    # The cumulative routing list contains 16 entries. Nine active
+    # experts yield 54 N-strips of width 256 over 32 cores. The busiest
+    # core loads two strips with a total of three routed activation rows.
+    op = next(op for _, ops in plan.kernels_by_rank for op in ops if op.occurrence_key == expert_up.occurrence_key)
+    assert op.spec.kind == "matrix"
+    assert (op.spec.m, op.spec.n, op.spec.k) == (11, 1536, 2048)
+    ports = {port.port_name: port for port in op.input_ports}
+    assert ports["group_list"].logical_shape == (16,)
+    assert ports["weight"].logical_shape == (9, 1536, 2048)
+    arch = hw.microarch.value
+    assert arch.aic_count == 32
+    groups, active, n, k, tile_n, panels = 16, 9, 1536, 2048, 256, 16
+    assert expert_up.hbm_read_bytes == (active * n + op.spec.m) * k * 2
+    group_us = groups * 8 * 1e6 / hw.pipe_rate_contract("mte2_aic").value.replay_rate
+    offsets_us = (2 * groups + 3 * active + 2 * 3) * 1e6 / arch.clock_hz
+    # Each N-strip reloads its routed activations from L2 while weights miss to HBM.
+    # At the 304.3 MHz observed AICore clock, the chip-wide AIC MTE2 ceiling
+    # (warm_aic_mte2_bw) bounds panel loads rather than the per-core cold-HBM latency.
+    total_mte2_bytes = (active * n + (n // tile_n) * op.spec.m) * k * 2
+    warm_mte2_rate = min(arch.chip_pipe_rate("mte2_aic"), hw.warm_aic_mte2_bw(arch.aic_count).value)
+    cold_mte2_rate = hw.cold_aic_hbm_bw(arch.aic_count).value
+    cold_frac = expert_up.hbm_read_bytes / total_mte2_bytes
+    owner_rate = (1.0 / (cold_frac / cold_mte2_rate + (1.0 - cold_frac) / warm_mte2_rate)) / arch.aic_count
+    owner_loads_us = (2 * tile_n + 3) * k * 2 * 1e6 / owner_rate
+    chip_loads_us = total_mte2_bytes * 1e6 / warm_mte2_rate
+    assert chip_loads_us > owner_loads_us
+    loads_us = max(owner_loads_us, chip_loads_us)
+    # Ping-pong hides all but the last LoadData and Cube phases. Each
+    # activation strip occupies a full 16-row fractal in L0.
+    total_l0 = active * (n + (n // tile_n) * 16) * k * 2
+    feed_us = total_l0 * 1e6 / (panels * hw.pipe_rate_contract("mte1").value.replay_rate)
+    cube_rate = dict(hw.rate_overlay.value.compute_peaks)["bf16"]
+    cube_us = 2 * 2 * 16 * tile_n * k * arch.aic_count * 1e6 / (panels * cube_rate)
+    assert loads_us / panels > feed_us + cube_us
+    store_us = 2 * hw.primitive_band("P03_fixpipe", "setup_ns").value / 1000
+    expected_us = group_us + offsets_us + loads_us + feed_us + cube_us + store_us
+    assert expert_up.duration_us == pytest.approx(expected_us, abs=0.001)
     assert expert_up.bound_type == "hbm"
 
 

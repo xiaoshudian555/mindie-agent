@@ -29,6 +29,7 @@ from mindie_agent.sim.hub.lowering import _kernel_spec
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import DTypeCode, RuntimeEnvSemantics, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import AbiPinBinding, KernelId
+from mindie_agent.sim.ir.feature_plan import ResolvedMoeComm
 from mindie_agent.sim.ir.hub_contracts import LayerQuantBinding, StackBindingPolicy
 from mindie_agent.sim.ir.leaf_specs import (
     CollectiveKernelSpec,
@@ -37,20 +38,19 @@ from mindie_agent.sim.ir.leaf_specs import (
     VectorNormKernelSpec,
     group_quant_work,
 )
-from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_domain_contracts import LogicalOpAttributes
 from mindie_agent.sim.ir.physical_plan import _kernel_work_budget, abi_cube_work, kernel_work_totals
 from mindie_agent.sim.ir.subgraph_conservation import SubgraphDemandLedger
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.frontend.leaf_replay import LeafReplayPrograms
 from mindie_agent.sim.prediction.mechanism import Geometry
-from mindie_agent.sim.prediction.operators.mc2.leaf import _expert_stages
+from mindie_agent.sim.prediction.operators.mc2.leaf import MC2_LEAF_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.mx_quant_matrix import _matrix_operand
 from mindie_agent.sim.prediction.program.recipes import ExecutionPrograms
 from mindie_agent.sim.public.environment import _StandaloneCase
 from mindie_agent.sim.public.sdk import evaluate_step
 from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.step import StepRequest
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -102,17 +102,18 @@ def test_a5_rejected_megamoe_overrides_stale_runtime_metadata():
                     installed_providers=["cann_ops_transformer"])
     case, _, _ = _invocation("qwen3.6-35b-a3b", _A5, quant="fp8", moe_comm_mode="dynamic",
                              installed_providers=["cann_ops_transformer"])
-    metadata = dict(case.runtime.metadata)
-    metadata.update(fused_mc2_level=2, resolved_fused_mc2=3, moe_mega_moe_supported=True)
-    effective_case = replace(case, runtime=replace(case.runtime, metadata=tuple(metadata.items())))
+    effective_case = replace(
+        case,
+        runtime=replace(case.runtime, resolved_moe_comm=Slot.of(ResolvedMoeComm(3, True))),
+    )
     spine = CanonicalOriginSpine(effective_case)
     step = StepRequest("decode", 1, 512, (1, 1), scope="body", admission_mode=_PROBE)
     invocation = spine.resolve_invocation(step)
     runtime = invocation.base.case.runtime
     assert runtime.resolved_moe_comm.value.enable_fused_mc2 == 0
     assert not runtime.resolved_moe_comm.value.mega_moe_supported
-    assert dict(runtime.metadata)["resolved_fused_mc2"] == 3
-    assert dict(runtime.metadata)["moe_mega_moe_supported"] is True
+    assert effective_case.runtime.resolved_moe_comm.value.enable_fused_mc2 == 3
+    assert effective_case.runtime.resolved_moe_comm.value.mega_moe_supported is True
     plan = spine.compile_physical_plan(invocation.program, invocation)
     assert plan.feature_plan.value.moe.enable_fused_mc2 == 0
     assert all(kernel.abi_binding.aclnn_symbol != symbols.MegaMoe
@@ -201,15 +202,31 @@ def test_fused_mc2_launches(hardware, quant, mode, symbol):
                     if isinstance(kernel.spec, MoeDispatchKernelSpec)
                     and kernel.spec.stage == "fused_dispatch_ffn_combine")
         assert fused.spec.fused_mc2_mode == mode
+        # One of two expert ranks is remote. Eight assignments return full
+        # BF16 hidden vectors, irrespective of the compressed dispatch format.
+        remote_rows = fused.spec.tokens * fused.spec.top_k // 2
+        expected_return = remote_rows * fused.spec.hidden_size * 2
+        assert fused.spec.combine_link_bytes == expected_return > 0
+        if quant == "bf16":
+            assert fused.spec.dispatch_link_bytes == expected_return
+        else:
+            assert 0 < fused.spec.dispatch_link_bytes < expected_return
         if quant == "w4a8":
             assert {dtype for dtype, _ in abi_cube_work(fused)} == {"int4"}
         if quant == "w4a8_mxfp":
             weights = {port.port_name: port for port in fused.input_ports if port.port_name in {"weight1", "weight2"}}
             assert set(weights) == {"weight1", "weight2"} and all(len(p.logical_shape) == 2 for p in weights.values())
-            gate, _, down = _expert_stages(fused, fused.spec, plan.hardware_env)
-            assert gate.work.hbm_read_bytes == weights["weight1"].physical_bytes + weights["weight1"].scale_bytes
-            assert down.work.hbm_read_bytes == weights["weight2"].physical_bytes + weights["weight2"].scale_bytes
-            assert {dtype for dtype, _ in (*gate.work.aic_flops, *down.work.aic_flops)} == {"mxfp4"}
+            leaf = MC2_LEAF_DESCRIPTOR.kernel.build_program(fused, plan.hardware_env)
+            # A8W4 stores packed FP4 and E8M0 planes, then converts
+            # each bank to FP8 on AIV0 before the Cube reads it.
+            for name, tensor in weights.items():
+                rows, width = tensor.logical_shape
+                assert tensor.physical_bytes == rows * width // 2
+                assert tensor.scale_bytes == rows * width // 32
+                cold = sum(a.miss_bytes * n for s, n in leaf.stage_runs() for a in s.hbm_accesses
+                           if a.operand_port.present and a.operand_port.value.value == name)
+                assert cold == tensor.physical_bytes + tensor.scale_bytes
+            assert {dtype for dtype, _ in leaf.total_work.aic_flops} == {"mxfp8"}
             packed = next(port for port in fused.input_ports if port.port_name == "dispatch_source")
             rows, width = packed.logical_shape
             _, reductions = group_quant_work(rows, width, packed.scale_group_size)
@@ -318,12 +335,13 @@ def test_unknown_family_rejected_by_compiler_and_leaf_replay():
     kernel = next(kernel for _, kernels in plan.kernels_by_rank for kernel in kernels
                   if isinstance(kernel.spec, VectorNormKernelSpec))
     shape = (1, 32)
-    op = OpSpec("unknown", "unknown_family", "decode", 0, 0, (), shape, shape, shape, shape, dtype="bf16")
+    tensor = TensorSpec("x", shape, DTypeCode.BF16, 64)
+    node = LogicalOpNode("unknown", "unknown_family", 0, "decode", (tensor,), (tensor,), (), (), "custom")
     with pytest.raises(ModelingError, match="unmatched_lowering_op_family:unknown:unknown_family"):
-        _kernel_spec(op, invocation.program.graph, kernel.abi_binding, ())
+        _kernel_spec(node, invocation.program.graph, kernel.abi_binding, ())
     with pytest.raises(ModelingError, match="unmatched_lowering_op_family:unknown:unknown_family"):
-        LeafReplayPrograms(ExecutionPrograms(), _StandaloneCase(case.machine, runtime=case.runtime))._physical(
-            op, Geometry(compute_units=1),
+        LeafReplayPrograms(ExecutionPrograms(), _StandaloneCase(case.machine, runtime=case.runtime)).physical_logical(
+            node, Geometry(compute_units=1),
         )
 
 

@@ -198,9 +198,9 @@ def test_native_logical_norm_quant_mla_and_transforms_ssa_rewrites() -> None:
         input_producers=((0, "s0.l0.norm1", "norm"),),
         logical_attrs=LogicalOpAttributes(matrix_geometry=Slot.of(LogicalMatrixGeometry(4, 64, 128))),
         quant=OpQuantContract(
-            activation_format=Slot.of(DTypeCode.INT8), input_format=Slot.of("int8"),
-            compute_format=Slot.of("int8"), output_format=Slot.of("bf16"),
-            activation_group_size=Slot.of(128), activation_scale_format=Slot.of("fp32"),
+            activation_format=Slot.of(DTypeCode.INT8), input_format=Slot.of(DTypeCode.INT8),
+            compute_format=Slot.of(DTypeCode.INT8), output_format=Slot.of(DTypeCode.BF16),
+            activation_group_size=Slot.of(128), activation_scale_format=Slot.of(DTypeCode.FP32),
             activation_scale_shape=Slot.of((4,)), activation_scale_bytes=Slot.of(16.0),
         ),
         execution=OpExecutionContract(

@@ -312,7 +312,7 @@ def _validate_bounds_pair(pair: Sequence[int], code: str) -> tuple[int, int]:
 
 @dataclass(frozen=True, slots=True)
 class OperandPortSig:
-    """Exact per-port tensor contract derived from resolved OpSpec bindings."""
+    """Exact per-port tensor contract derived from resolved LogicalOpNode / PhysicalKernelOp bindings."""
 
     role: str
     dtype: str
@@ -579,7 +579,7 @@ class AbiShapeConstraints:
 
 @dataclass(frozen=True, slots=True)
 class AbiQueryKey:
-    """Zero-default composite invocation signature derived strictly from OpSpecs."""
+    """Zero-default composite invocation signature derived strictly from LogicalOpNode / PhysicalKernelOp."""
 
     soc_arch: SocArch
     sku_id: str

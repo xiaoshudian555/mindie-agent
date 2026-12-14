@@ -65,12 +65,12 @@ _LAUNCH_MAP: Mapping[str, LaunchPath] = MappingProxyType({
 })
 _DESC_TABLES = (
     "static_kinds", "observed", "router_native", "tp_qk_norm_native", "declared_triton",
-    "early_native_kinds", "native_kinds", "kernel_symbols", "temp_legacy_recipes",
+    "early_native_kinds", "native_kinds", "kernel_symbols",
     "ep_collectives", "ideal_primitives", "region_summary", "hc_roles",
     "moe_allgather_keyed", "mc2_keyed", "gdn_prefill_keyed", "grouped_swiglu_keyed",
 )
 _RULE_PHASES = (
-    "pre_observed", "post_observed", "temp_legacy", "families",
+    "pre_observed", "post_observed", "families",
     "moe", "grouped_moe", "qfa", "mla", "gdn_prefill",
 )
 _RULE_PHASE_SET = frozenset(_RULE_PHASES)
@@ -161,7 +161,6 @@ class AbiSpecBundle:
     catalog_implementations: frozenset[str]
     tables: Mapping[str, Mapping[str, AbiDescriptor]]
     kind_aliases: Mapping[str, str]
-    legacy_recurrent_aliases: Mapping[str, str]
     recurrent_stages: Mapping[str, tuple[str, ...]]
     catalog_aliases: Mapping[str, str]
     mc2: Mapping[tuple[str, str], AbiDescriptor]
@@ -411,7 +410,6 @@ def _load_abi_spec_from_path(path: Path) -> AbiSpecBundle:
         catalog_implementations=frozenset(a.implementation for a in (*known_abis, *tables_dict["observed"].values())) | direct_impls,
         tables=MappingProxyType(tables_dict),
         kind_aliases=MappingProxyType({_req_str(r, "key"): _req_str(r, "val") for r in _obj_seq(raw_tables["kind_aliases"], "kind_aliases")}),
-        legacy_recurrent_aliases=MappingProxyType({_req_str(r, "key"): _req_str(r, "val") for r in _obj_seq(raw_tables["temp_legacy_recurrent_aliases"], "temp_legacy_recurrent_aliases")}),
         recurrent_stages=MappingProxyType({_req_str(r, "key"): _str_tuple(r["vals"], "recurrent_stages.vals") for r in _obj_seq(raw_tables["recurrent_stages"], "recurrent_stages")}),
         catalog_aliases=MappingProxyType({_req_str(r, "key"): _req_str(r, "val") for r in _obj_seq(raw_tables["catalog_aliases"], "catalog_aliases")}),
         mc2=MappingProxyType({(_req_str(r, "arch"), _req_str(r, "stage")): descriptors[_req_str(r, "val")] for r in _obj_seq(raw_tables["mc2"], "mc2")}),

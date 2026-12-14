@@ -21,7 +21,7 @@
 """
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, TypeAlias
 
@@ -40,14 +40,7 @@ from mindie_agent.sim.ir.op_contracts import (
 )
 from mindie_agent.sim.ir.op_extended_contracts import PortByteCount
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.prediction.program.implementation_audit import (
-    add_input_ports as add_input_ports,
-)
-from mindie_agent.sim.prediction.values.typed import (
-    _opspec_as_logical_node,
-    produced_values,
-    produced_values_logical,
-)
+from mindie_agent.sim.prediction.values.typed import produced_values_logical
 from mindie_agent.sim.prediction.values.uses import (
     _node_input_ports,
     consumer_value_uses_logical,
@@ -57,39 +50,9 @@ from mindie_agent.sim.schema.common import ModelingError
 if TYPE_CHECKING:
     from mindie_agent.sim.prediction.values.typed import LoweringValue
     from mindie_agent.sim.prediction.values.uses import _ValueName, _ValuesById, _ValueUse
-    from mindie_agent.sim.schema.operators import OpSpec
 
     _PortTarget: TypeAlias = tuple[str, _ValueName] | tuple[str, _ValueName, LoweringValue]
     _PortMap: TypeAlias = Mapping[_ValueUse, _PortTarget]
-
-
-def _preserve_graph_logical(source: LogicalOpNode, semantic: LogicalOpNode) -> LogicalOpNode:
-    """Keep semantic identity, graph placement and the declared result contract on LogicalOpNode."""
-    s_ports, sem_ports = source.ports, semantic.ports
-    ports = replace(
-        s_ports,
-        control_edges=sem_ports.control_edges if sem_ports.control_edges.present else s_ports.control_edges,
-        input_bindings=s_ports.input_bindings if s_ports.input_bindings.present else sem_ports.input_bindings,
-        retained_ports=s_ports.retained_ports if s_ports.retained_ports.present else sem_ports.retained_ports,
-        tensor_outputs=s_ports.tensor_outputs or sem_ports.tensor_outputs,
-        request_shapes=sem_ports.request_shapes,
-        primary_output=s_ports.primary_output if s_ports.primary_output.present else sem_ports.primary_output,
-    )
-    s_low, sem_low = source.execution.lowering, semantic.execution.lowering
-    lowering = replace(
-        s_low,
-        structure_block=sem_low.structure_block if sem_low.structure_block.present else s_low.structure_block,
-        structure_role=sem_low.structure_role if sem_low.structure_role.present else s_low.structure_role,
-    )
-    return replace(
-        source,
-        op_id=semantic.op_id, semantic_kind=semantic.semantic_kind, role=semantic.role,
-        stage=semantic.stage, layer_idx=semantic.layer_idx, requests=semantic.requests,
-        data_deps=semantic.data_deps, control_deps=semantic.control_deps, stream=semantic.stream,
-        semantics=semantic.semantics if semantic.semantics.present else source.semantics,
-        capture=semantic.capture if semantic.capture.present else source.capture,
-        ports=ports, execution=replace(source.execution, lowering=lowering),
-    )
 
 
 def set_input_ports_logical(node: LogicalOpNode, entries: Iterable[Mapping[str, str | int]]) -> LogicalOpNode:
@@ -113,7 +76,7 @@ def set_input_ports_logical(node: LogicalOpNode, entries: Iterable[Mapping[str, 
     return replace(node, ports=ports, input_producers=producers)
 
 
-def attach_quantized_ports_logical(
+def _attach_quantized_ports_logical(
     nodes: Iterable[LogicalOpNode], replacements: Mapping[str, LogicalOpNode], *,
     _payload_ids: Collection[str] | None = None,
 ) -> list[LogicalOpNode]:
@@ -179,7 +142,7 @@ def _dedup_control_edges(edges: tuple[ControlEdgeRecord, ...]) -> tuple[ControlE
     return tuple(deduped.values())
 
 
-def rewire_value_graph_logical(
+def _rewire_value_graph_logical(
     nodes: Iterable[LogicalOpNode], *, replacements: Mapping[str, LogicalOpNode],
     aliases: Mapping[str, str], removed: Collection[str], port_map: _PortMap,
     values_by_id: _ValuesById | None,
@@ -320,7 +283,7 @@ def rewire_value_graph_logical(
     return result
 
 
-def rewire_replacements_logical(
+def _rewire_replacements_logical(
     nodes: Iterable[LogicalOpNode], *, replacements: Mapping[str, LogicalOpNode],
     aliases: Mapping[str, str], removed: Iterable[str],
     ports: Mapping[str, _ValueName | Mapping[_ValueName, _ValueName]],
@@ -355,123 +318,7 @@ def rewire_replacements_logical(
             target = fused_values.get(target_name)
             if target is not None:
                 port_map[(old_id, val["output"])] = (fused.op_id, target["output"], target)
-    return rewire_value_graph_logical(
+    return _rewire_value_graph_logical(
         seq, replacements=replacements, aliases=aliases, removed=removed_set,
         port_map=port_map, values_by_id=values_by_id,
-    )
-
-
-# ---------------------------------------------------------------------------
-# # TEMP_B2_TO_B4_BRIDGE: thin OpSpec boundary adapters -> pure SSA core
-# ---------------------------------------------------------------------------
-
-
-def preserve_graph(source: OpSpec, semantic: OpSpec) -> OpSpec:
-    """# TEMP_B2_TO_B4_BRIDGE: forward to ``_preserve_graph_logical``."""
-    merged = _preserve_graph_logical(_opspec_as_logical_node(source), _opspec_as_logical_node(semantic))
-    return replace(
-        source, op_id=semantic.op_id, family=semantic.family, phase=semantic.phase,
-        stage=semantic.stage, layer=semantic.layer, requests=semantic.requests,
-        deps=semantic.deps, stream=semantic.stream, semantic_shape=semantic.semantic_shape,
-        semantics=merged.semantics, capture=merged.capture, ports=merged.ports,
-        execution=merged.execution, notes=semantic.notes + source.notes,
-    )
-
-
-def set_input_ports(op: OpSpec, entries: Iterable[Mapping[str, str | int]]) -> OpSpec:
-    """# TEMP_B2_TO_B4_BRIDGE: forward to ``set_input_ports_logical``."""
-    updated = set_input_ports_logical(_opspec_as_logical_node(op), entries)
-    return op.with_ports(updated.ports)
-
-
-def attach_quantized_ports(ops: Iterable[OpSpec], replacements: Mapping[str, OpSpec]) -> list[OpSpec]:
-    """# TEMP_B2_TO_B4_BRIDGE: forward to ``attach_quantized_ports_logical``."""
-    op_list = list(ops)
-    payload_ids = frozenset(
-        k for k, v in replacements.items()
-        if any(val["output"] == "payload" for val in produced_values(v))
-    )
-    updated = attach_quantized_ports_logical(
-        (_opspec_as_logical_node(op) for op in op_list),
-        {k: _opspec_as_logical_node(v) for k, v in replacements.items()},
-        _payload_ids=payload_ids,
-    )
-    return [op if node.ports == op.ports else op.with_ports(node.ports) for op, node in zip(op_list, updated, strict=True)]
-
-
-def _sync_rewired_ops(
-    op_seq: tuple[OpSpec, ...], replacements: Mapping[str, OpSpec], rewired_nodes: Sequence[LogicalOpNode],
-) -> list[OpSpec]:
-    orig_by_id = {op.op_id: op for op in op_seq}
-    rep_by_new_id = {fused.op_id: fused for fused in replacements.values()}
-    out: list[OpSpec] = []
-    for node in rewired_nodes:
-        base = rep_by_new_id[node.op_id] if node.op_id in rep_by_new_id else orig_by_id[node.op_id]
-        if node.data_deps == base.deps and node.ports == base.ports and node.execution == base.execution:
-            out.append(base)
-        else:
-            out.append(replace(base, deps=node.data_deps, ports=node.ports, execution=node.execution))
-    return out
-
-
-def rewire_value_graph(
-    ops: Iterable[OpSpec], *, replacements: Mapping[str, OpSpec], aliases: Mapping[str, str],
-    removed: Collection[str], port_map: _PortMap, values_by_id: _ValuesById | None,
-) -> list[OpSpec]:
-    """# TEMP_B2_TO_B4_BRIDGE: forward to ``rewire_value_graph_logical``."""
-    op_seq = tuple(ops)
-    rewired = rewire_value_graph_logical(
-        (_opspec_as_logical_node(op) for op in op_seq),
-        replacements={k: _opspec_as_logical_node(v) for k, v in replacements.items()},
-        aliases=aliases, removed=removed, port_map=port_map, values_by_id=values_by_id,
-    )
-    return _sync_rewired_ops(op_seq, replacements, rewired)
-
-
-def rewire_replacements(
-    ops: Iterable[OpSpec], *, replacements: Mapping[str, OpSpec], aliases: Mapping[str, str],
-    removed: Iterable[str], ports: Mapping[str, _ValueName | Mapping[_ValueName, _ValueName]],
-) -> list[OpSpec]:
-    """# TEMP_B2_TO_B4_BRIDGE: forward to ``rewire_replacements_logical``."""
-    op_seq = tuple(ops)
-    removed_set = set(removed)
-    affected = set(replacements) | removed_set | set(aliases)
-    values_by_id = {op.op_id: produced_values(op) for op in op_seq if op.op_id in affected}
-    rep_values = {fused.op_id: produced_values(fused) for fused in replacements.values()}
-    rewired = rewire_replacements_logical(
-        (_opspec_as_logical_node(op) for op in op_seq),
-        replacements={k: _opspec_as_logical_node(v) for k, v in replacements.items()},
-        aliases=aliases, removed=removed_set, ports=ports,
-        _values_by_id=values_by_id, _replacement_values=rep_values,
-    )
-    return _sync_rewired_ops(op_seq, replacements, rewired)
-
-
-def rewire_replacement(
-    ops: Iterable[OpSpec], *, replacement_key: str, fused: OpSpec,
-    removed: Iterable[str], ports: Mapping[str, _ValueName],
-) -> list[OpSpec]:
-    """# TEMP_B2_TO_B4_BRIDGE: generic-transform adapter forwarding to ``rewire_value_graph_logical``."""
-    op_seq = tuple(ops)
-    removed_set = set(removed)
-    aliases = {key: replacement_key for key in removed_set}
-    aliases[replacement_key] = replacement_key
-    affected = {replacement_key} | removed_set
-    values_by_id = {op.op_id: produced_values(op) for op in op_seq if op.op_id in affected}
-    fused_values = {val["output"]: val for val in produced_values(fused)}
-    port_map: dict[_ValueUse, _PortTarget] = {}
-    for old in op_seq:
-        if old.op_id not in affected:
-            continue
-        requested = ports.get(old.op_id)
-        for val in values_by_id.get(old.op_id) or ():
-            target_name = requested or val["output"]
-            target = fused_values.get(target_name)
-            if target is None and requested is None:
-                target = next(iter(fused_values.values()), None)
-            if target is not None:
-                port_map[(old.op_id, val["output"])] = (fused.op_id, target["output"], target)
-    return rewire_value_graph(
-        op_seq, replacements={replacement_key: fused}, aliases=aliases,
-        removed=removed_set, port_map=port_map, values_by_id=values_by_id,
     )

@@ -21,7 +21,7 @@ from mindie_agent.sim.backends.abi_registry import (
     OperandPortSig,
     default_abi_registry,
 )
-from mindie_agent.sim.catalog.ops import gemm_op, precision_abi_for_gemm
+from mindie_agent.sim.catalog.ops import _gemm_logical, precision_abi_for_gemm
 from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.compose.case import decode_case
 from mindie_agent.sim.compose.inputs import (
@@ -281,12 +281,15 @@ def test_w8a16_policy_per_channel_abi_and_w4a16_remains_rejected() -> None:
 
     # W4A16 groupwise dequantization work stays intact in catalog/ops.py.
     w4a16_spec = lookup_quant_recipe("w4a16").matches[0].spec
-    w4a16_op = gemm_op(
+    w4a16_node = _gemm_logical(
         op_id="s0.l0.w4a16_qkv", deps=(), stage=0, layer=0, requests=("r0",),
         m=4, n=256, k=512, quant=w4a16_spec, category="attn.qkv", phase="decode",
     )
-    assert w4a16_op.quant.dequant == Slot.of("groupwise_fused")
-    assert w4a16_op.vector_ops > 0
+    assert w4a16_node.quant.dequant == Slot.of("groupwise_fused")
+    assert (
+        w4a16_node.quant.dequant_ops_per_weight.value * w4a16_node.quant.dequant_weight_elements.value
+        > 0
+    )
 
     # Plane-1 still rejects w4a16.
     base_case = decode_case(compose_case("qwen3-0.6b", _A3_SKU, tp=1, quant="bf16"))
@@ -315,6 +318,11 @@ def test_w8a16_policy_per_channel_abi_and_w4a16_remains_rejected() -> None:
             outputs=(_out_port("y", "bf16", (4, 4096)),),
         )
         assert registry.verify(good_int8).status == "admitted_shipping"
+        scale = good_int8.operands[2]
+        for offset, accepted in ((replace(scale, role="antiquant_offset"), True),
+                                 (replace(scale, role="antiquant_offset", shape=(1024,)), False)):
+            with_offset = replace(good_int8, operands=(*good_int8.operands, offset))
+            assert (registry.verify(with_offset).status == "admitted_shipping") == accepted
 
         bad_scale_int8 = replace(
             good_int8,

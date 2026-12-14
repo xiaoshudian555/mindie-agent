@@ -14,7 +14,6 @@ from dataclasses import replace
 
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.backends.abi_registry import default_abi_registry
-from mindie_agent.sim.catalog.config import replace_declarations
 from mindie_agent.sim.hub.abi_resolver import (
     DefaultAbiCapabilityResolver,
     SuperKernelAbiBinding,
@@ -31,20 +30,38 @@ from mindie_agent.sim.ir.hub_contracts import LayerQuantBinding, StackBindingPol
 from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_domain_contracts import LogicalOpAttributes
-from mindie_agent.sim.ir.total_values import JsonNull, Slot
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.public.sdk import compose_case, evaluate_step
 from mindie_agent.sim.schema.abi import AbiQueryKey, OperandPortSig
-from mindie_agent.sim.schema.json_codec import declared_field
+from mindie_agent.sim.schema.case import AscendCompilationOptions, StackExtraOptions
 from mindie_agent.sim.schema.step import StepRequest
 
 
 def _eval_sk(model: str, sku: str, options: dict[str, object], *, cann: str):
     case = compose_case(model, sku, options={**options, "admission_mode": SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE})
-    raw = declared_field(case.runtime.metadata, "single_spine").value_or(JsonNull.NULL)
-    assert isinstance(raw, dict)
-    inputs, req_opts = dict(raw["contract_inputs"]), dict(raw["contract_inputs"]["requested_options"])
-    req_opts.update(enable_super_kernel=True, additional_config={"ascend_compilation_config": {"enable_npugraph_ex": True, "enable_static_kernel": True, "enable_super_kernel": True}})
-    case = replace(case, runtime=replace(case.runtime, metadata=replace_declarations(case.runtime.metadata, {"cann_version": cann, "single_spine": {**raw, "contract_inputs": {**inputs, "requested_options": req_opts}}})))
+    assert case.runtime.spine_contract.present
+    receipt = case.runtime.spine_contract.value
+    req_opts = receipt.requested_options
+    stack_extra = req_opts.stack_extra_config.value_or(StackExtraOptions())
+    ascend_comp = AscendCompilationOptions(
+        enable_npugraph_ex=Slot.of(True),
+        enable_static_kernel=Slot.of(True),
+        enable_super_kernel=Slot.of(True),
+    )
+    req_opts = replace(
+        req_opts,
+        enable_super_kernel=Slot.of(True),
+        stack_extra_config=Slot.of(replace(stack_extra, ascend_compilation_config=Slot.of(ascend_comp))),
+    )
+    env = replace(case.runtime.environment_declaration, cann_version=cann)
+    case = replace(
+        case,
+        runtime=replace(
+            case.runtime,
+            environment=Slot.of(env),
+            spine_contract=Slot.of(replace(receipt, requested_options=req_opts)),
+        ),
+    )
     ev = evaluate_step(case, StepRequest(phase="decode", tokens=1, sequences=4, context=4096, scope="model", admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE))
     ev.physical_plan.validate_executable_abis()
     return ev.physical_plan

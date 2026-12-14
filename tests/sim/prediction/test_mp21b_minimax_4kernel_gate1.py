@@ -40,7 +40,7 @@ def test_minimax_native_caller_contracts_on_conserved_plan(model: str, sku: str)
     assert receipt.enforcement_mode == "strict_fail_closed"
     assert not receipt.violations
 
-    ops = {op.op_id: op for entry in compiled.executable for op in entry.ops}
+    ops = {op.op_id: op for _, nodes in compiled.logical_nodes for op in nodes}
     kernels = {kernel.occurrence_key[-1]: kernel for _, rank in physical.kernels_by_rank for kernel in rank}
     assert not any(
         "split_qkv_rmsnorm_mrope_kernel" in kernel.abi_binding.device_kernel_expansion
@@ -81,7 +81,7 @@ def test_minimax_native_caller_contracts_on_conserved_plan(model: str, sku: str)
         attention = ops[f"{prefix}.attention"]
         assert attention.execution.lowering.native_kind.value.value == symbols.GenericBlockSparseAttention
         assert metadata_kernels.intersection(
-            (*attention.deps, *(ancestor for dep in attention.deps for ancestor in ops[dep].deps))
+            (*attention.data_deps, *(ancestor for dep in attention.data_deps for ancestor in ops[dep].data_deps))
         )
     if sku == "Ascend910_9382":
         activation = ops["s0.l0.swiglu"].execution.lowering.native_implementation.value

@@ -23,10 +23,13 @@ from mindie_agent.sim.catalog.quant import projection_quant
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.frontend.gdn_call_builders import GDN_VERIFY_KERNEL
-from mindie_agent.sim.prediction.frontend.gdn_linear_builders import GdnDecodeOptions, _gdn_decode
-from mindie_agent.sim.prediction.lowering import Builder
+from mindie_agent.sim.prediction.frontend.gdn_linear_builders import (
+    GdnDecodeOptions,
+    _gdn_decode_logical,
+)
+from mindie_agent.sim.prediction.lowering import LogicalBuilder
 from mindie_agent.sim.prediction.projections import bind_gdn_projection_quant
-from mindie_agent.sim.prediction.tensors import TensorLowering
+from mindie_agent.sim.prediction.tensors import LogicalTensorLowering
 from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.model_types import LayerSequence
@@ -88,20 +91,26 @@ def test_gdn_packing_uses_checkpoint_operand_roles(hardware, method):
     model = bind_gdn_projection_quant(case.model, plan)
     view = RequestView("req", 1, 32, False, "decode")
     for layer in model.layer_plans[:3]:
-        builder = Builder("gdn", layer, 0, (view,), model, "decode")
-        result = _gdn_decode(
-            builder, TensorLowering(builder), (view,), "hidden", 1, 8192, 16, 32, 128, 128, 1,
+        builder = LogicalBuilder("gdn", layer, 0, (view,), model, "decode")
+        tensors = LogicalTensorLowering(
+            builder.nodes, prefix=builder.prefix, common=builder.common,
+            activation_dtype=model.activation_dtype,
+        )
+        _gdn_decode_logical(
+            builder, builder.nodes, tensors, (view,), "hidden", 1, 8192, 16, 32, 128, 128, 1,
             GdnDecodeOptions(1, "analytical"), None,
         )
         for recipe in ("linear_qkvz", "linear_output", "linear_beta_alpha"):
-            abi = next(op.precision_abi.value for op in result.ops if op.recipe == recipe)
+            node = next(op for op in builder.nodes if op.op_id.endswith(f".{recipe}"))
             expected = "dense" if recipe == "linear_beta_alpha" else method
-            assert abi.linear_method == expected
+            assert node.quant.linear_method.value == expected
             if expected == "mx_fp8":
-                assert (abi.input_dtype, abi.weight_dtype) == ("fp8_e4m3", "fp8_e4m3")
-                assert abi.act_scale_dtype in {"e8m0", "fp8_e8m0"}
+                assert (
+                    node.quant.input_format.text_or(""), node.quant.weight_format.text_or(""),
+                ) == ("fp8_e4m3", "fp8_e4m3")
+                assert node.quant.activation_scale_format.text_or("") in {"e8m0", "fp8_e8m0"}
             else:
-                assert abi.weight_dtype == "bf16"
+                assert node.quant.weight_format.text_or("") == "bf16"
     if hardware == _A3:
         abis = dict(plan.port_abis)
         assert abis["target", 3, "q_proj"].input_dtype == "int8"
@@ -113,16 +122,23 @@ def test_decode_only_launches_external_gates_for_preprocessed_kernel_arguments(i
     case = _case(_A5, quant="bf16", layers=1)
     (layer,) = case.model.layer_plans
     view = RequestView("req", 1, 32, False, "decode")
-    builder = Builder("gdn", layer, 0, (view,), case.model, "decode")
-    result = _gdn_decode(
-        builder, TensorLowering(builder), (view,), "hidden", 1, 8192, 16, 32, 128, 128, 1,
+    builder = LogicalBuilder("gdn", layer, 0, (view,), case.model, "decode")
+    tensors = LogicalTensorLowering(
+        builder.nodes, prefix=builder.prefix, common=builder.common,
+        activation_dtype=case.model.activation_dtype,
+    )
+    _gdn_decode_logical(
+        builder, builder.nodes, tensors, (view,), "hidden", 1, 8192, 16, 32, 128, 128, 1,
         GdnDecodeOptions(1, implementation), None,
     )
-    recipes = {op.recipe for op in result.ops}
+    recipes = {
+        op.execution.lowering.implementation.value_or(op.op_id.rsplit(".", 1)[-1])
+        for op in builder.nodes
+    } | {op.op_id.rsplit(".", 1)[-1] for op in builder.nodes}
     assert ("decode_q_l2norm" in recipes) == ("decode_k_l2norm" in recipes) == external
     assert ("ascend_gdn_decode_gating" in recipes) == external
     assert "linear_output_norm_gate" in recipes
-    scan = next(op for op in result.ops if op.family == "recurrent_vector")
+    scan = next(op for op in builder.nodes if op.semantic_kind == "recurrent_vector")
     assert bool(scan.execution.kernels.value.recurrent.value.fused_qk_l2norm_ops) != external
 
 
@@ -187,7 +203,7 @@ def test_shipping_gdn_recoverssm_runs_device_verify_and_grouped_commit(revision,
     assert all("l2norm" not in kernel.occurrence_key[-1] and "delta_gates" not in kernel.occurrence_key[-1]
                for kernel in kernels)
     assert sum(op.execution.recurrent.state_contract.text_or() == "state_publish"
-               for op in invocation.graphs[0]) == 2
+               for op in invocation.logical_graphs[0]) == 2
     assert all(effect[0][1].endswith(".recover_ssm_commit") for effect in invocation.program.graph.state_effects
                if effect[2] == "ssm")
 
@@ -303,7 +319,9 @@ def test_a3_and_a5_dflash_gdn_decode_fuse_gating_and_l2norm_with_native_output_n
     a3_scan, = (kernel for kernel in a3_kernels if kernel.occurrence_key[-1] == "s0.l0.decode_recurrent_scan")
     assert a3_scan.spec.fused_qk_l2norm_ops > 0
     assert a3_scan.spec.fused_gdn_gate_ops > 0
-    norm_op = next(op for op in a3_inv.graphs[0] if op.recipe == "linear_output_norm_gate")
+    norm_op = next(
+        op for op in a3_inv.logical_graphs[0] if op.op_id.endswith(".linear_output_norm_gate")
+    )
     assert tuple(kind.value for kind in norm_op.execution.lowering.native_kinds) == (
         "_layer_norm_fwd_1pass_kernel_npu", "FusedRMSNormGated",
     )

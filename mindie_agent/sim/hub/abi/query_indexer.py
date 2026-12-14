@@ -319,7 +319,8 @@ def _mc2_combine_v3(_c: AbiCallContext, _a: AbiDescriptor, q: AbiQueryKey) -> Ab
     if len(q.operands) != 6:
         return None
     *req, exp_sc = q.operands
-    if exp_sc != replace(req[2], role="expand_scales", dtype="fp32"):
+    if (len(exp_sc.shape) != 1 or exp_sc != replace(req[2], role="expand_scales", dtype="fp32", shape=exp_sc.shape)
+            or req[2].shape != (max(prod(req[1].shape), exp_sc.shape[0] * 128),)):
         raise ModelingError("mc2_combine_v3_expand_scales_signature_mismatch")
     return replace(q, operands=tuple(req))
 
@@ -336,16 +337,15 @@ def _quant_matrix_query(c: AbiCallContext, _a: AbiDescriptor, q: AbiQueryKey) ->
 
 
 def _weight_only_query(c: AbiCallContext, _a: AbiDescriptor, q: AbiQueryKey) -> AbiQueryKey | None:
-    if c.source.linear_method.value_or("") != "w8a16" or len(q.operands) != _RANK_2D or len(q.outputs) != 1:
+    method = c.source.linear_method.value_or("")
+    if method not in {"w8a16", "w4a16"} or len(q.operands) not in {3, 4} or len(q.outputs) != 1:
         return None
-    act, wt = q.operands
-    if act.transposed or wt.dtype != "int8" or len(wt.shape) != _RANK_2D:
+    act, wt, scale, *offset = q.operands
+    if scale.role != "antiquant_scale" or (offset and offset[0].role != "antiquant_offset"):
         return None
-    out_d = wt.shape[0] if wt.transposed else wt.shape[1]
-    return replace(q, operands=(
-        dense_port(act, "x"), replace(wt, role="weight", quant_mode="antiquant_per_channel", group_shape=(), scale_dtype=act.dtype, scale_shape=(out_d,)),
-        OperandPortSig.create("antiquant_scale", act.dtype, "ND", False, (out_d,), "dense", (), "none", ()),
-    ))
+    mode = "antiquant_per_group" if method == "w4a16" else "antiquant_per_channel"
+    weight = replace(wt, role="weight", quant_mode=mode, scale_dtype=scale.dtype, scale_shape=scale.shape)
+    return replace(q, operands=(dense_port(act, "x"), weight, dense_port(scale, scale.role), *(dense_port(p, p.role) for p in offset)))
 
 
 INDEXER_COMM_PROJECTORS: Mapping[str, ProjectorFn] = MappingProxyType({

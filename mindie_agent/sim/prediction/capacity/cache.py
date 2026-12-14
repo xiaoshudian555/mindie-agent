@@ -43,7 +43,6 @@ from mindie_agent.sim.catalog.cache_pools import (
     evaluate_hybrid_pool_receipt,
     resolve_pool_allocator_contract,
 )
-from mindie_agent.sim.catalog.config import entry_value
 from mindie_agent.sim.catalog.context_parallel import (
     cp_interleave,
     dcp_indexer_sharded,
@@ -51,7 +50,7 @@ from mindie_agent.sim.catalog.context_parallel import (
     owned_positions,
 )
 from mindie_agent.sim.ir import CacheDtypeBinding
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.json_wire import wire_array, wire_mapping
 from mindie_agent.sim.schema.model import ModelSpec
@@ -189,14 +188,13 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
         dspark = model.auxiliary.value.dspark
         if not dspark.present or dspark.value.attention_kind.strip().lower() != "mla":
             return None
-        fields = self.case.runtime.metadata
-        if (not entry_value(fields, "latent_moe_dspark_c8_mla").value_or(False)
-                or entry_value(fields, "raw_eager").value_or(False)):
+        rt = self.case.runtime
+        if (not rt.speculative_input.latent_moe_dspark_c8_mla
+                or rt.stack_context.raw_eager):
             return None
         arch = str(
             self.case.machine.arch_family
-            or entry_value(fields, "arch_family").value_or("")
-            or entry_value(fields, "device_arch").value_or("")
+            or rt.stack_context.target_arch
             or ""
         ).strip().lower()
         if arch == "a5":
@@ -466,24 +464,17 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
         ))
 
     def _draft_context_cap(self, draft: DraftSpec) -> int:
-        from mindie_agent.sim.catalog.draft_spec import effective_draft_context_cap
-        return effective_draft_context_cap(draft, self.case.runtime.metadata)
+        candidates = (draft.max_position_embeddings, self.case.runtime.speculative_input.draft_max_model_len)
+        return min((cap for cap in candidates if cap > 0), default=0)
 
     def _resolve_draft_tp(self) -> int:
-        """Resolve draft tensor-parallel degree strictly from contract/runtime metadata."""
+        """Resolve draft tensor-parallel degree strictly from typed speculative input."""
         rt = self.case.runtime
-        fields = rt.metadata
-        contract = entry_value(fields, "speculative_contract").value_or(JsonNull.NULL)
-        spec_cfg = entry_value(fields, "speculative_config").value_or(JsonNull.NULL)
-        raw_values = (
-            contract.get("draft_tp") if isinstance(contract, dict) else None,
-            entry_value(fields, "draft_tp").value_or(JsonNull.NULL),
-            (spec_cfg.get("draft_tensor_parallel_size") or spec_cfg.get("draft_tp"))
-            if isinstance(spec_cfg, dict) else None,
-        )
-        for value in raw_values:
-            if not isinstance(value, bool) and (draft_tp := _wire_int(value)) > 0:
-                return draft_tp
+        spec_in = rt.speculative_input
+        if spec_in.speculative_contract.present and spec_in.speculative_contract.value.draft_tp > 0:
+            return spec_in.speculative_contract.value.draft_tp
+        if spec_in.speculative_draft_tensor_parallel_size > 0:
+            return spec_in.speculative_draft_tensor_parallel_size
         return max(1, int(rt.parallel.tp))
 
     def _draft_dcp_rank(self, rank: int, cp: int) -> int:

@@ -1481,9 +1481,8 @@ def _is_workload_domain(value: str) -> TypeGuard[WorkloadDomain]:
 
 def infer_model_workload_domain(model: ModelSpec) -> WorkloadDomain:
     """Classify ``ModelSpec`` structurally into ``llm`` / ``vlm`` / ``diffusion``."""
-    runtime_fields = {key: value for key, value in model.metadata}
     facts = dict(model.catalog_facts)
-    explicit_domain = str(runtime_fields.get("domain") or facts.get("workload_domain") or "").strip().lower()
+    explicit_domain = str(model.domain or facts.get("workload_domain") or "").strip().lower()
     if _is_workload_domain(explicit_domain):
         return explicit_domain
     for plan in model.layer_plans:

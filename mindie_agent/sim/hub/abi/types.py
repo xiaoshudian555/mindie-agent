@@ -481,19 +481,8 @@ class AbiCallContext:
         return abi if isinstance(abi, SourceLogicalAbi) else _EMPTY_SOURCE_ABI
 
     @property
-    def legacy_tag(self) -> str:
-        """Single B1-to-B4 compatibility boundary reading upstream-blocked emitter tags."""
-        return self.op.logical_attrs.source_recipe.value_or("")
-
-    @property
     def swiglu_boundary(self) -> Slot[SwiGluBoundary]:
-        typed = self.source.swiglu_boundary
-        if self.legacy_tag != GROUPED_SWIGLU_RECIPE:
-            return typed
-        declared: Slot[SwiGluBoundary] = Slot.of("grouped_epilogue")
-        if typed.present and typed != declared:
-            raise ModelingError(f"swiglu_boundary_conflict:{self.op.op_id}")
-        return declared
+        return self.source.swiglu_boundary
 
     @property
     def native_kind(self) -> str:

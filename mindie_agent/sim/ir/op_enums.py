@@ -18,7 +18,7 @@ from typing import Literal, TypeAlias, TypeGuard, TypeVar, get_args
 
 from mindie_agent.contracts.ir.types import DeploymentRole, Phase
 
-from .bindings import ModelingError
+from .bindings import DTypeCode, ModelingError, parse_dtype_code
 
 _Token = TypeVar("_Token", bound=str)
 
@@ -85,7 +85,7 @@ KernelFamily = Literal[
     "qkv_preprocess", "qkv_projection", "quant_four_over_six_a5", "quant_matmul", "quantize", "recover_ssm",
     "recover_ssm_commit", "recurrent", "recurrent_local", "recurrent_output", "recurrent_scan",
     "recurrent_vector", "recv", "reduce", "reduce_scatter", "rejection_sampler", "release", "relu", "reshape",
-    "residual_add", "residual_norm", "rewrite_fused", "rmsnorm", "rmsnorm_quant", "rotary",
+    "resident_region", "residual_add", "residual_norm", "rewrite_fused", "rmsnorm", "rmsnorm_quant", "rotary",
     "rotary_embedding", "router", "routing", "sampling", "scatter", "send", "send_recv", "sharedkv",
     "short_convolution", "sibling_projection", "sigmoid", "silu", "silu_mul", "situ", "situ_mx_quant",
     "situ_quantize", "situglu", "slice", "slice_view", "softmax", "sp_allgather", "sp_reduce_scatter",
@@ -184,12 +184,12 @@ NativeTraversal = Literal["forward", "reverse", "chunked", "sequential", "token_
 NgramSpeculator = Literal["NgramGPUSpeculator", "NgramHostSpeculator"]
 NormKind = Literal["layernorm", "rmsnorm", "gated_rmsnorm", "layer_norm", "rms_norm", "none", "0", "1", "2", "3"]
 Normalization = Literal["inverse_sqrt_width", "l1", "l2", "softmax", "none"]
-NumericFormat = Literal["none", "auto", "bf16", "fp16", "fp32", "float16", "float32", "bfloat16", "fp64", "hf32", "fp4", "fp8", "fp8_e4m3", "fp8_e5m2", "fp8_e8m0", "fp4_e2m1", "mxfp4", "mxfp8", "hifloat8", "hif8", "int4", "int8", "int16", "int32", "int64", "uint8", "uint64", "bool", "e8m0", "ue8m0", "nvfp4"]
+NumericFormat: TypeAlias = DTypeCode | Literal["none", "auto"]
 OperandLayoutKind = Literal[
     "contiguous", "strided", "view", "semantic", "physical", "dense", "packed",
     "ND", "NZ", "nz", "nd", "fractal", "fractal_nz", "FRACTAL_NZ", "FRACTAL_ZN",
     "TND", "tnd", "BNSD", "bnsd", "BSND", "bsnd", "NBSD", "PA_BSND", "pa_bsnd",
-    "PA_BBND", "pa_bbnd", "PA_ND", "PA_NZ", "pa_nz", "PA_NZ_SCALE",
+    "PA_BBND", "pa_bbnd", "PA_BNBD", "pa_bnbd", "PA_ND", "PA_NZ", "pa_nz", "PA_NZ_SCALE",
     "PACKED_LATENT", "TURBOQUANT_V4", "TURBOQUANT_SFA", "C8_MXFP", "N2TGD",
     "RowMajor", "ColumnMajor", "row_major", "column_major", "col_major", "rowmajor", "columnmajor",
     "paged", "paged_kv", "flat", "packed_row", "packed_subbyte", "opaque",
@@ -215,7 +215,7 @@ RepoMode = Literal["0", "1"]
 RetainedKvLayout = Literal["source_s2_tile_adjacent_generations"]
 RmsNormSourceClass = Literal["gemma", "GemmaRMSNorm", "GemmaRMSNormXPU", "Gemma3RMSNorm", "rmsnorm", "RMSNorm", "LlamaRMSNorm", "DeepseekV3RMSNorm", "gated_rmsnorm", "gemma_rms_norm"]
 RouterTopkMode = Literal["group_score", "group_topk", "expert_topk"]
-ScaleFormat = Literal["none", "bf16", "fp16", "fp32", "float32", "fp8_e8m0", "e8m0", "ue8m0", "int64", "uint64", "packed_int64_fp32", "packed_uint64_fp32"]
+ScaleFormat: TypeAlias = DTypeCode | Literal["none"]
 ScaleGranularity = Literal["none", "per_tensor", "per_token", "per_row", "per_channel", "per_group", "per_block", "block32", "mx32", "group128"]
 ScalePack = Literal["none", "1", "2", "pack1", "pack2", "single", "pair", "paired"]
 ScoreFunction = Literal["softmax", "sigmoid", "sqrtsoftplus", "linear", "hash"]
@@ -232,7 +232,7 @@ StructureBlock = Literal["attention", "ffn", "embedding", "head", "vision", "dif
 StructureKind = Literal["dense_paged_latent", "mixed_quant_shared_kv", "situ", "attn_res_prefix", "compressed_attention", "dsa", "gdn", "kda", "mhc", "mla", "moe", "norm_gate", "pooled_indexer", "qkv_preprocess"]
 StructureRole = Literal["body", "residual", "attn_res_prefix_point", "kda_recurrent", "gdn_recurrent", "mla_prolog", "situ_quant", "attention", "ffn", "norm", "query", "key", "value", "output", "embedding", "compressor", "gated_rmsnorm", "gdn_chunk", "grouped_gate_up_act", "grouped_gate_up_activation_quant", "grouped_gate_up_situ_quant", "hc_post", "hc_pre", "kda_chunk", "key_pool", "lightning_indexer", "pool_key_indexer", "qkv_norm_rope", "quant_lightning_indexer", "router_selection"]
 QuantRole = KernelFamily | StructureRole | Literal["", "none", "dense"]
-TensorLayout = Literal["ND", "NZ", "FRACTAL_NZ", "FRACTAL_ZN", "TND", "BNSD", "BSND", "NBSD", "PA_BSND", "PA_BBND", "PA_ND", "PA_NZ", "RowMajor", "ColumnMajor", "row_major", "column_major", "col_major", "contiguous", "paged", "expert_grouped", "packed_int8_bf16_rope_fp32_scale", "packed_k_plus_scale_suffix", "k_only", "NCHW", "NHWC", "NCDHW", "NDCWH", "NCDWH", "NDHWC", "BNSD_BSND", "NCL", "BSH", "SBH", "BHSD", "BSND_BNSD", "PACKED_LATENT", "TURBOQUANT_V4", "TURBOQUANT_SFA", "C8_MXFP", "N2TGD"]
+TensorLayout = Literal["ND", "NZ", "FRACTAL_NZ", "FRACTAL_ZN", "TND", "BNSD", "BSND", "NBSD", "PA_BSND", "PA_BBND", "PA_BNBD", "PA_ND", "PA_NZ", "RowMajor", "ColumnMajor", "row_major", "column_major", "col_major", "contiguous", "paged", "expert_grouped", "packed_int8_bf16_rope_fp32_scale", "packed_k_plus_scale_suffix", "k_only", "NCHW", "NHWC", "NCDHW", "NDCWH", "NCDWH", "NDHWC", "BNSD_BSND", "NCL", "BSH", "SBH", "BHSD", "BSND_BNSD", "PACKED_LATENT", "TURBOQUANT_V4", "TURBOQUANT_SFA", "C8_MXFP", "N2TGD"]
 TileLangCubeEpilogue = Literal["fixpipe", "vector", "identity", "none", "l0c_to_ub"]
 TileLangDispatchMode = Literal["eager", "aclgraph_full", "aclgraph_piecewise", "captured", "host", "device", "none"]
 TileLangDmaPattern = Literal["rw11", "rw12", "rw21", "read", "write", "copy", "load_store", "none"]
@@ -242,7 +242,7 @@ TpOutputPlacement = Literal["replicated", "partial", "sharded", "partitioned", "
 TransportBackend = Literal["c", "dsl_vec", "python", "tilelang", "triton", "cann", "aicore", "analytical", "dsl_cube", "catlass"]
 VectorLaunchOwnership = Literal["row_owned", "column_owned", "element_owned", "block_owned", "tile_owned"]
 VectorSubmode = Literal["broadcast_elementwise", "outer_axis_reduction", "last_axis_reduction", "elementwise", "reduction", "simd", "simt"]
-WeightOffsetFormat = Literal["none", "fp32", "int32", "int8"]
+WeightOffsetFormat: TypeAlias = DTypeCode | Literal["none"]
 WeightPackFormat = Literal["NONE", "INT4PACK", "INT8PACK", "MXFP4_E8M0", "MXFP8_E8M0", "NVFP4_G16"]
 WeightRepresentation = Literal["fp8_block1x32_fp8_e8m0", "int8_payload_without_matrix_scales"]
 
@@ -507,9 +507,31 @@ def parse_normalization(raw: str) -> Normalization:
     tokens: tuple[Normalization, ...] = get_args(Normalization)
     return _parse(raw, tokens, "normalization")
 
-def parse_numeric_format(raw: str) -> NumericFormat:
-    tokens: tuple[NumericFormat, ...] = get_args(NumericFormat)
-    return _parse(raw, tokens, "numeric_format")
+_NUMERIC_FORMAT_EXTRA_ALIASES: Mapping[str, DTypeCode] = MappingProxyType({
+    "uint64": DTypeCode.INT64,
+    "nvfp4": DTypeCode.FP4_E2M1,
+})
+_SCALE_FORMAT_EXTRA_ALIASES: Mapping[str, DTypeCode] = MappingProxyType({
+    "uint64": DTypeCode.INT64,
+    "packed_int64_fp32": DTypeCode.INT64,
+    "packed_uint64_fp32": DTypeCode.INT64,
+})
+
+
+def parse_numeric_format(raw: str | DTypeCode) -> NumericFormat:
+    if isinstance(raw, DTypeCode):
+        return raw
+    token = raw.strip().lower()
+    if token == "none":
+        return "none"
+    if token == "auto":
+        return "auto"
+    if token in _NUMERIC_FORMAT_EXTRA_ALIASES:
+        return _NUMERIC_FORMAT_EXTRA_ALIASES[token]
+    try:
+        return parse_dtype_code(token)
+    except ModelingError as exc:
+        raise ModelingError(f"invalid_numeric_format:{raw!r}") from exc
 
 def is_operand_layout_kind(raw: str) -> TypeGuard[OperandLayoutKind]:
     return raw in _OPERAND_LAYOUT_KIND_MAP
@@ -584,9 +606,18 @@ def parse_rms_norm_source_class(raw: str) -> RmsNormSourceClass:
     tokens: tuple[RmsNormSourceClass, ...] = get_args(RmsNormSourceClass)
     return _parse(raw, tokens, "rms_norm_source_class")
 
-def parse_scale_format(raw: str) -> ScaleFormat:
-    tokens: tuple[ScaleFormat, ...] = get_args(ScaleFormat)
-    return _parse(raw, tokens, "scale_format")
+def parse_scale_format(raw: str | DTypeCode) -> ScaleFormat:
+    if isinstance(raw, DTypeCode):
+        return raw
+    token = raw.strip().lower()
+    if token == "none":
+        return "none"
+    if token in _SCALE_FORMAT_EXTRA_ALIASES:
+        return _SCALE_FORMAT_EXTRA_ALIASES[token]
+    try:
+        return parse_dtype_code(token)
+    except ModelingError as exc:
+        raise ModelingError(f"invalid_scale_format:{raw!r}") from exc
 
 def parse_scale_granularity(raw: str) -> ScaleGranularity:
     tokens: tuple[ScaleGranularity, ...] = get_args(ScaleGranularity)
@@ -676,9 +707,16 @@ def parse_vector_submode(raw: str) -> VectorSubmode:
     tokens: tuple[VectorSubmode, ...] = get_args(VectorSubmode)
     return _parse(raw, tokens, "vector_submode")
 
-def parse_weight_offset_format(raw: str) -> WeightOffsetFormat:
-    tokens: tuple[WeightOffsetFormat, ...] = get_args(WeightOffsetFormat)
-    return _parse(raw, tokens, "weight_offset_format")
+def parse_weight_offset_format(raw: str | DTypeCode) -> WeightOffsetFormat:
+    if isinstance(raw, DTypeCode):
+        return raw
+    token = raw.strip().lower()
+    if token == "none":
+        return "none"
+    try:
+        return parse_dtype_code(token)
+    except ModelingError as exc:
+        raise ModelingError(f"invalid_weight_offset_format:{raw!r}") from exc
 
 def parse_weight_pack_format(raw: str) -> WeightPackFormat:
     tokens: tuple[WeightPackFormat, ...] = get_args(WeightPackFormat)
@@ -693,15 +731,23 @@ def parse_fusion_role(raw: str) -> FusionRole:
     return _parse(raw, tokens, "fusion_role")
 
 
-_KERNEL_FAMILY_MAP: Mapping[str, KernelFamily] = MappingProxyType({token: token for token in get_args(KernelFamily)})
-_QUANT_ROLE_TOKENS: tuple[QuantRole, ...] = (*get_args(KernelFamily), *get_args(StructureRole), "", "none", "dense")
+_KERNEL_FAMILY_TOKENS: tuple[KernelFamily, ...] = get_args(KernelFamily)
+_STRUCTURE_ROLE_TOKENS: tuple[StructureRole, ...] = get_args(StructureRole)
+_STEP_PHASE_TOKENS: tuple[StepPhase, ...] = get_args(StepPhase)
+_PHASE_TOKENS: tuple[Phase, ...] = get_args(Phase)
+_DEPLOYMENT_ROLE_TOKENS: tuple[DeploymentRole, ...] = get_args(DeploymentRole)
+_PCP_LANE_POLICY_TOKENS: tuple[PcpLanePolicy, ...] = get_args(PcpLanePolicy)
+_OPERAND_LAYOUT_KIND_TOKENS: tuple[OperandLayoutKind, ...] = get_args(OperandLayoutKind)
+
+_KERNEL_FAMILY_MAP: Mapping[str, KernelFamily] = MappingProxyType({token: token for token in _KERNEL_FAMILY_TOKENS})
+_QUANT_ROLE_TOKENS: tuple[QuantRole, ...] = (*_KERNEL_FAMILY_TOKENS, *_STRUCTURE_ROLE_TOKENS, "", "none", "dense")
 _QUANT_ROLE_MAP: Mapping[str, QuantRole] = MappingProxyType({token: token for token in _QUANT_ROLE_TOKENS})
-_STEP_PHASE_MAP: Mapping[str, StepPhase] = MappingProxyType({token: token for token in get_args(StepPhase)})
-_EXECUTION_PHASE_TOKENS: tuple[ExecutionPhase, ...] = (*get_args(StepPhase), *get_args(Phase))
+_STEP_PHASE_MAP: Mapping[str, StepPhase] = MappingProxyType({token: token for token in _STEP_PHASE_TOKENS})
+_EXECUTION_PHASE_TOKENS: tuple[ExecutionPhase, ...] = (*_STEP_PHASE_TOKENS, *_PHASE_TOKENS)
 _EXECUTION_PHASE_MAP: Mapping[str, ExecutionPhase] = MappingProxyType({token: token for token in _EXECUTION_PHASE_TOKENS})
-_DEPLOYMENT_ROLE_MAP: Mapping[str, DeploymentRole] = MappingProxyType({token: token for token in get_args(DeploymentRole)})
-_PCP_LANE_POLICY_MAP: Mapping[str, PcpLanePolicy] = MappingProxyType({token: token for token in get_args(PcpLanePolicy)})
-_OPERAND_LAYOUT_KIND_MAP: Mapping[str, OperandLayoutKind] = MappingProxyType({token: token for token in get_args(OperandLayoutKind)})
+_DEPLOYMENT_ROLE_MAP: Mapping[str, DeploymentRole] = MappingProxyType({token: token for token in _DEPLOYMENT_ROLE_TOKENS})
+_PCP_LANE_POLICY_MAP: Mapping[str, PcpLanePolicy] = MappingProxyType({token: token for token in _PCP_LANE_POLICY_TOKENS})
+_OPERAND_LAYOUT_KIND_MAP: Mapping[str, OperandLayoutKind] = MappingProxyType({token: token for token in _OPERAND_LAYOUT_KIND_TOKENS})
 
 
 def parse_kernel_family(raw: str) -> KernelFamily:

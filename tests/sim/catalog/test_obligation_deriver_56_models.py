@@ -27,7 +27,6 @@ from mindie_agent.sim.catalog.checkpoint_reader import (
     read_safetensors_header,
 )
 from mindie_agent.sim.catalog.companion_drafts import COMPANION_DRAFTS
-from mindie_agent.sim.catalog.config import entry_value
 from mindie_agent.sim.catalog.expert_slots import expert_slot_plan
 from mindie_agent.sim.catalog.loading import CONFIG_DIR
 from mindie_agent.sim.catalog.obligation_deriver import (
@@ -79,7 +78,7 @@ def _assert_digest(ledger: SourceObligationLedger) -> None:
 
 
 def _assert_model(model: ModelSpec) -> None:
-    is_dit = entry_value(model.metadata, "dit_config").present
+    is_dit = model.lowering_hints.dit_config.present
     boundary = FullComponentStepBoundary(component="dit_backbone") if is_dit else _TARGET
     parallel = ParallelSpec()
     ledger = derive_source_ledger(model, model.quant.value, parallel, _DEFAULT_REQUEST, boundary)

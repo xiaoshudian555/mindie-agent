@@ -27,6 +27,7 @@ from mindie_agent.sim.ir import (
     leaf_linkage,
     leaf_program,
     logical_graph,
+    op_enums,
     physical_plan,
     subgraph_conservation,
     total_values,
@@ -103,9 +104,11 @@ def _bind_scale(port: leaf_linkage.TensorPortContract, names: Mapping[str, str])
 
 
 def _fuse_group(members: tuple[physical_plan.PhysicalKernelOp, ...], *, stream_id: int, ext_consumed: frozenset[tuple[str, str]], hw: hub_contracts.ResolvedHardwareEnv, snapshot: hub_contracts.CannAbiSnapshot, resolver: abi_mod.DefaultAbiCapabilityResolver, leaf_registry: hub_contracts.LeafFamilyRegistry) -> tuple[physical_plan.PhysicalKernelOp, SealedSuperKernelProgram, dict[tuple[bindings.OccurrenceKey, str], str], dict[tuple[bindings.OccurrenceKey, int], tuple[int, str]]]:
-    anchor, mids, phases = members[-1], {m.occurrence_key[-1] for m in members}, []
+    anchor, mids = members[-1], {m.occurrence_key[-1] for m in members}
+    phases: list[leaf_program.LeafExecutionProgram] = []
     for member in members:
-        src = eval_mod._bind_fabric(hw, member, eval_mod.lower_physical_kernel(member, hw, leaf_registry, bind_native_peer=total_values.Slot.of(eval_mod.bind_moe_native_peer)), {})[1].source
+        lowered = eval_mod.lower_physical_kernel(member, hw, leaf_registry)
+        src = eval_mod._bind_fabric(hw, member, lowered, {})[1].source
         fext = tuple(t for st, _ in src.stage_runs() for t in st.work.extended if t.fabric.present)
         if fext and not any(t.fabric.present for t in src.total_work.extended):
             src = replace(src, total_work=replace(src.total_work, hccl_bytes=0, extended=(*src.total_work.extended, *fext)))
@@ -113,17 +116,32 @@ def _fuse_group(members: tuple[physical_plan.PhysicalKernelOp, ...], *, stream_i
     core: abi_mod.SuperKernelCore = "MIX_AIC" if any(p.total_work.total_aic_flops > 0 for p in phases) else "AI_VECTOR_CORE"
     role, motif = ("mix", "superkernel_mix_aic") if core == "MIX_AIC" else ("aiv", "superkernel_aiv")
     region = logical_graph.SuperKernelRegionSpec(f"sk:{anchor.occurrence_key[-1]}", tuple((m.occurrence_key[0], m.occurrence_key[-1]) for m in members), "npugraph_ex", "SuperKernel", dcci_after_kernel_end=total_values.Slot.of(()), compiler_receipt_sha256=total_values.Slot.of(bindings.canonical_sha256(tuple(m.kernel_sha256 for m in members))))
-    query = abi_schema.AbiQueryKey.create(hw.soc_arch, hw.canonical_sku, "SuperKernel", motif, "target", "none", "shipping", (abi_schema.OperandPortSig(role, "bf16", "ND", False, (1,), "dense", (), "none", ()),), (abi_schema.OperandPortSig("out", "bf16", "ND", False, (1,), "dense", (), "none", ()),), "local", 1, "none", 1, "none", "none", "none", (), False, False, 0, 0, 0, 0, 0, "none", False, 1, "none", False, 1, False, frozenset(), snapshot.cann_version.raw_version)
+    query = abi_schema.AbiQueryKey.create(hw.soc_arch, hw.canonical_sku, "SuperKernel", motif, "target", "none", "shipping", (abi_schema.OperandPortSig(role, "bf16", "ND", False, (1,), "dense", (), "none", ()),), (abi_schema.OperandPortSig("out", "bf16", "ND", False, (1,), "dense", (), "none", ()),), "local", 1, "none", 1, "none", "none", "none", (), False, False, 0, 0, 0, 0, 0, "none", False, 1, "none", False, 1, False, frozenset(), abi_mod.release_for(snapshot).raw_version)
     abi = resolver.resolve_superkernel(region=region, core_type=core, hw=hw, snapshot=snapshot, query=query)
-    in_p, in_l, out_p, out_l, out_r, in_rm, out_rm, seen_in, seen_out = [], [], [], [], [], {}, {}, set(), set()
+    in_p: list[leaf_linkage.TensorPortContract] = []
+    in_l: list[physical_plan.PhysicalTensorLayout] = []
+    out_p: list[leaf_linkage.TensorPortContract] = []
+    out_l: list[physical_plan.PhysicalTensorLayout] = []
+    out_r: list[physical_plan.OutputAddressRunBinding] = []
+    in_rm: dict[tuple[bindings.OccurrenceKey, int], tuple[int, str]] = {}
+    out_rm: dict[tuple[bindings.OccurrenceKey, str], str] = {}
+    seen_in: set[str] = set()
+    seen_out: set[str] = set()
     orig_runs = {(m.occurrence_key[-1], b.port.value): b.runs for m in members for b in m.output_address_runs}
     for mi, m in enumerate(members):
-        oid, mn, me, mo, mk, miu, mik = m.occurrence_key[-1], {}, [], {}, [], {}, []
+        oid = m.occurrence_key[-1]
+        mn: dict[str, str] = {}
+        mo: dict[str, str] = {}
+        miu: dict[str, str] = {}
+        me: list[tuple[int, leaf_linkage.TensorPortContract, physical_plan.PhysicalTensorLayout, str]] = []
+        mk: list[tuple[leaf_linkage.TensorPortContract, physical_plan.PhysicalTensorLayout, str, bool]] = []
+        mik: list[tuple[leaf_linkage.TensorPortContract, physical_plan.PhysicalTensorLayout, str]] = []
         for idx, (port, lay) in enumerate(zip(m.input_ports, m.inputs, strict=True)):
             if port.producer_op_id not in mids:
                 pn = port.port_name if port.port_name not in seen_in else f"m{mi}_{idx}:{port.port_name}"
                 seen_in.add(pn)
-                mn[port.port_name], me = pn, [*me, (idx, port, lay, pn)]
+                mn[port.port_name] = pn
+                me.append((idx, port, lay, pn))
         in_rm.update({(m.occurrence_key, idx): (len(in_p) + off, pn) for off, (idx, _, _, pn) in enumerate(me)})
         in_p.extend(_bind_scale(replace(port, port_name=pn, onchip_ub_resident=port.onchip_ub_resident or m is not anchor), mn) for _, port, _, pn in me)
         in_l.extend(lay for _, _, lay, _ in me)
@@ -133,7 +151,8 @@ def _fuse_group(members: tuple[physical_plan.PhysicalKernelOp, ...], *, stream_i
             if ext or (mi == 0 and oi == 0) or port.scale_bytes > 0 or port.port_name in kb:
                 pn = port.port_name if (m is anchor and port.port_name not in seen_out) else f"m{mi}:{port.port_name}"
                 seen_out.add(pn)
-                mo[port.port_name], mk = pn, [*mk, (port, lay, pn, ext)]
+                mo[port.port_name] = pn
+                mk.append((port, lay, pn, ext))
         out_p.extend(_bind_scale(replace(port, port_name=pn, onchip_ub_resident=port.onchip_ub_resident or not ext or (m is not anchor and port.scale_bytes > 0)), mo) for port, _, pn, ext in mk)
         out_l.extend(lay for _, lay, _, _ in mk)
         out_rm.update({(m.occurrence_key, port.port_name): pn for port, _, pn, _ in mk})
@@ -143,17 +162,19 @@ def _fuse_group(members: tuple[physical_plan.PhysicalKernelOp, ...], *, stream_i
             if port.producer_op_id in mids and (port.scale_bytes > 0 or port.port_name in ib or port.port_name in _SCALE_PORTS):
                 pn = f"m{mi}i{ii}:{port.port_name}" if (port.scale_bytes > 0 or port.port_name in ib) else next((c for c in _SCALE_PORTS if c not in seen_out), f"m{mi}i{ii}:{port.port_name}")
                 seen_out.add(pn)
-                miu[port.port_name], mik = pn, [*mik, (port, lay, pn)]
+                miu[port.port_name] = pn
+                mik.append((port, lay, pn))
         out_p.extend(_bind_scale(replace(port, port_name=pn, producer_op_id="", producer_port_name="", onchip_ub_resident=True), miu) for port, _, pn in mik)
         out_l.extend(lay for _, lay, _ in mik)
-    base, ov = next((m.stream_overlap.value for m in members if m.stream_overlap.present), None), total_values.EMPTY_SLOT
+    base = next((m.stream_overlap.value for m in members if m.stream_overlap.present), None)
+    ov: total_values.Slot[leaf_linkage.StreamOverlapContract] = total_values.EMPTY_SLOT
     if base is not None:
         ws_e, ss_e = tuple(e for m in members if m.stream_overlap.present for e in m.stream_overlap.value.wait_events), tuple(e for m in members if m.stream_overlap.present for e in m.stream_overlap.value.signal_events)
         inner = {e.event_id for e in ws_e} & {e.event_id for e in ss_e}
         ew, es = tuple(replace(e, consumer_stream_id=stream_id, consumer_domain=base.stream_domain, wait_stage="") for e in ws_e if e.event_id not in inner), tuple(replace(e, producer_op_id=anchor.occurrence_key[-1], producer_stream_id=stream_id, producer_domain=base.stream_domain, signal_stage="") for e in ss_e if e.event_id not in inner)
         ov = total_values.Slot.of(replace(base, stream_id=stream_id, wait_events=ew, signal_events=es)) if (ew or es) else total_values.EMPTY_SLOT
-    d_deps, spec = tuple(dict.fromkeys(d for m in members for d in m.data_deps if d not in mids)), next((m.spec for m in members if m.spec.kind == "matrix" and m.spec.variant == "grouped_swiglu_quant"), None) or next((m.spec for m in members if (m.spec.kind == "attention" and m.spec.prolog.present) or (m.spec.kind == "matrix" and m.spec.grouped.present)), anchor.spec)
-    fused = replace(anchor, spec=spec, family=abi_mod.SUPERKERNEL_FAMILY, abi_binding=abi, stream_id=stream_id, source_logical_ids=tuple(dict.fromkeys(s for m in members for s in m.source_logical_ids)), inputs=tuple(in_l), outputs=tuple(out_l), input_ports=tuple(in_p), output_ports=tuple(out_p), data_deps=d_deps, control_deps=tuple(dict.fromkeys(d for m in members for d in m.control_deps if d not in mids and d not in d_deps)), stream_overlap=ov, workspace_bytes=max(m.workspace_bytes for m in members), implicit_weight_scale_bytes=sum(m.implicit_weight_scale_bytes for m in members), hccl_group=next((m.hccl_group for m in members if m.hccl_group.present), total_values.EMPTY_SLOT), region_members=members, floating_transpose_precision=total_values.EMPTY_SLOT, output_address_runs=tuple(out_r))
+    d_deps, spec = tuple(dict.fromkeys((d for m in members for d in m.data_deps if d not in mids), False)), next((m.spec for m in members if m.spec.kind == "matrix" and m.spec.variant == "grouped_swiglu_quant"), None) or next((m.spec for m in members if (m.spec.kind == "attention" and m.spec.prolog.present) or (m.spec.kind == "matrix" and m.spec.grouped.present)), anchor.spec)
+    fused = replace(anchor, spec=spec, family=op_enums.parse_kernel_family(abi_mod.SUPERKERNEL_FAMILY), abi_binding=abi, stream_id=stream_id, source_logical_ids=tuple(dict.fromkeys((s for m in members for s in m.source_logical_ids), False)), inputs=tuple(in_l), outputs=tuple(out_l), input_ports=tuple(in_p), output_ports=tuple(out_p), data_deps=d_deps, control_deps=tuple(dict.fromkeys((d for m in members for d in m.control_deps if d not in mids and d not in d_deps), False)), stream_overlap=ov, workspace_bytes=max(m.workspace_bytes for m in members), implicit_weight_scale_bytes=sum(m.implicit_weight_scale_bytes for m in members), hccl_group=next((m.hccl_group for m in members if m.hccl_group.present), total_values.EMPTY_SLOT), region_members=members, floating_transpose_precision=total_values.EMPTY_SLOT, output_address_runs=tuple(out_r))
     return fused, SealedSuperKernelProgram(tuple(phases), handoff_ms=0.0, memory_delta=leaf_program.MemoryFootprintDelta(), abi=abi, dcci_writeback_bytes=total_values.EMPTY_SLOT), out_rm, in_rm
 
 
@@ -161,7 +182,7 @@ def apply_superkernel_scope_fusion(plan: physical_plan.PhysicalKernelPlan, *, hw
     """Fuse eligible CANN static kernels and AIV collectives into verified SuperKernel scopes."""
     if "enable_super_kernel" not in feature_plan.enabled_feature_ids or hw.soc_arch not in {"A3", "A5"} or "SuperKernel" not in snapshot.available_symbols or feature_plan.capture.raw_eager_baseline:
         return plan
-    mso, mso_p253 = feature_plan.moe.multistream_overlap_shared_expert, (snapshot.cann_version.raw_version == "9.3.0.P253" or "P253" in stack_revision) and feature_plan.moe.multistream_overlap_shared_expert
+    mso, mso_p253 = feature_plan.moe.multistream_overlap_shared_expert, (abi_mod.release_for(snapshot).raw_version == "9.3.0.P253" or "P253" in stack_revision) and feature_plan.moe.multistream_overlap_shared_expert
     sealed, lineage, in_rm, out_rm, ranks = dict(plan.sealed_region_programs), {}, {}, {}, []
     def is_static(op: physical_plan.PhysicalKernelOp) -> bool:
         s = _sym(op)
@@ -206,7 +227,7 @@ def apply_superkernel_scope_fusion(plan: physical_plan.PhysicalKernelPlan, *, hw
                 in_rm.update(irm)
                 lineage.update({m.occurrence_key: fused.occurrence_key for m in ms})
                 id_map.update({m.occurrence_key[-1]: fused.occurrence_key[-1] for m in ms})
-        rewired = [replace(op, data_deps=tuple(dict.fromkeys(_or(id_map, d, d) for d in op.data_deps if _or(id_map, d, d) != op.occurrence_key[-1])), control_deps=tuple(dict.fromkeys(_or(id_map, d, d) for d in op.control_deps if _or(id_map, d, d) != op.occurrence_key[-1] and _or(id_map, d, d) not in {_or(id_map, x, x) for x in op.data_deps})), input_ports=tuple(replace(p, producer_op_id=id_map[p.producer_op_id], producer_port_name=_or(out_rm, (key_by_id[p.producer_op_id], p.producer_port_name), p.producer_port_name)) if p.producer_op_id in id_map else p for p in op.input_ports)) for op in new_ops]
+        rewired = [replace(op, data_deps=tuple(dict.fromkeys((_or(id_map, d, d) for d in op.data_deps if _or(id_map, d, d) != op.occurrence_key[-1]), False)), control_deps=tuple(dict.fromkeys((_or(id_map, d, d) for d in op.control_deps if _or(id_map, d, d) != op.occurrence_key[-1] and _or(id_map, d, d) not in {_or(id_map, x, x) for x in op.data_deps}), False)), input_ports=tuple(replace(p, producer_op_id=id_map[p.producer_op_id], producer_port_name=_or(out_rm, (key_by_id[p.producer_op_id], p.producer_port_name), p.producer_port_name)) if p.producer_op_id in id_map else p for p in op.input_ports)) for op in new_ops]
         j = 0
         while j < len(rewired):
             if rewired[j].stream_id != comm_st:
@@ -235,7 +256,8 @@ def apply_superkernel_scope_fusion(plan: physical_plan.PhysicalKernelPlan, *, hw
         ranks.append((rank, tuple(rewired)))
     if not lineage:
         return plan
-    by_rank, demand = tuple(ranks), total_values.EMPTY_SLOT
+    by_rank = tuple(ranks)
+    demand: total_values.Slot[subgraph_conservation.SubgraphDemandLedger] = total_values.EMPTY_SLOT
     if plan.subgraph_demand.present:
         live = {k.occurrence_key: k for _, ks in by_rank for k in ks}
         oidx = {k: {p.port_name: i for i, p in enumerate(live[k].output_ports)} for k in set(lineage.values()) if k in live}

@@ -21,7 +21,7 @@ from mindie_agent.sim.catalog.context_parallel import owned_positions
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import PortName, SymbolName
-from mindie_agent.sim.ir.logical_graph import LogicalRole
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, SourceBoundaryKind
 from mindie_agent.sim.ir.op_contracts import (
     AttentionTensorView,
     AttentionTrafficPlan,
@@ -38,19 +38,25 @@ from mindie_agent.sim.ir.op_domain_contracts import (
 from mindie_agent.sim.ir.op_execution_contracts import SparseOffloadDeclaration
 from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
+from mindie_agent.sim.prediction import fusion_regions as fr
 from mindie_agent.sim.prediction.frontend.context_parallel_geometry import (
+    SOFTMAX_VECTOR_OPS_PER_PAIR,
     active_layer_dcp,
     should_split_mtp_dcp,
 )
 from mindie_agent.sim.prediction.frontend.mla_attention_contracts import (
     DEFAULT_INTERLEAVE,
     FP32_BYTES,
-    SOFTMAX_VECTOR_OPS_PER_PAIR,
 )
 from mindie_agent.sim.prediction.frontend.mla_cp_geometry import (
     attention_tensor_view,
     window_cache_read_by_rank,
 )
+from mindie_agent.sim.prediction.frontend.mla_head_builders import (
+    build_resource_work,
+    parse_compute_precision,
+)
+from mindie_agent.sim.prediction.frontend.mla_tensor_declarations import _logical_role
 from mindie_agent.sim.prediction.frontend.mla_view_preparation import (
     _is_unabsorbed_dense_prefill_view,
 )
@@ -66,11 +72,13 @@ from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-    from typing import Literal, Protocol
+    from typing import Protocol
 
     from mindie_agent.sim.ir.total_values import JsonObject
-    from mindie_agent.sim.prediction.frontend.mla_head_builders import HeadPadding
-    from mindie_agent.sim.prediction.frontend.mla_tensor_declarations import _MlaBuilder as Builder
+    from mindie_agent.sim.prediction.frontend.mla_head_builders import (
+        HeadPadding,
+        LogicalMlaBuilder,
+    )
     from mindie_agent.sim.prediction.frontend.mla_view_geometry import _AttentionViewRecord
     from mindie_agent.sim.prediction.frontend.software_bindings import Selection
     from mindie_agent.sim.schema.case import Software
@@ -78,48 +86,25 @@ if TYPE_CHECKING:
     from mindie_agent.sim.schema.json_codec import FrozenJsonValue
     from mindie_agent.sim.schema.model import ModelSpec
     from mindie_agent.sim.schema.model_types import LayerPlan, QuantSpec
-    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.parallel import ParallelSpec
     from mindie_agent.sim.schema.physical_mechanisms import MemoryHierarchySpec
     from mindie_agent.sim.schema.workload import RequestView
 
-    class _RequestContext(Protocol):
-        def __getitem__(self, key: Literal["phase"], /) -> str: ...
-
     class _MlaRequestRecord(_AttentionViewRecord):
         orig_idx: int
 
-    class _MlaWork(Protocol):
+    class _SharedKvLogicalLowerer(Protocol):
         def __call__(
-            self, name: str, deps: tuple[str, ...], shape: tuple[int, ...], /, *,
-            flops: float, vector: float, read: float, hbm_read: float, write: float,
-            family: str,
-        ) -> str: ...
-
-    class _SharedKvLowerer(Protocol):
-        def __call__(
-            self, op: OpSpec, /, *, selection: Selection, view: RequestView, plan: LayerPlan,
+            self, node: LogicalOpNode, /, *, selection: Selection, view: RequestView, plan: LayerPlan,
             views: Sequence[RequestView], heads: int, parallel: ParallelSpec, model: ModelSpec,
             quant: QuantSpec,
-        ) -> OpSpec: ...
+        ) -> LogicalOpNode: ...
 
-    class _IndexedAttentionLowerer(Protocol):
+    class _IndexedLogicalLowerer(Protocol):
         def __call__(
-            self, op: OpSpec, /, *, selection: Selection, view: RequestView,
+            self, node: LogicalOpNode, /, *, selection: Selection, view: RequestView,
             views: Sequence[RequestView], plan: LayerPlan, parallel: ParallelSpec,
-        ) -> OpSpec: ...
-
-
-def _logical_role(phase: str) -> LogicalRole:
-    match phase:
-        case "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify":
-            return phase
-        case "draft_prefill":
-            return "draft"
-        case "denoise_step":
-            return "denoise"
-        case _:
-            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
+        ) -> LogicalOpNode: ...
 
 
 def _plan_rank_attention_traffic(
@@ -211,11 +196,13 @@ def _tensor_view(port: str, extent: tuple[int, ...], dtype: str | DTypeCode) -> 
     return Slot.of(TensorGeometry(PortName(port), dtype=Slot.of(code), shape=Slot.of(extent)))
 
 
-def _append_mla_request(
+def build_mla_request_logical(
     rec: _MlaRequestRecord, grp_views: Sequence[RequestView], grp_dsa: bool, eff_cp: int,
-    worst_pairs_r: int, worst_sweeps_r: int, kv_row_b: float, *, b: Builder,
-    runtime: Software | None, parallel: ParallelSpec, quant: QuantSpec,
-    local_heads: int, dcp_heads: int, dp_width: int, qk_dim: int, latent_dim: int, latent: bool,
+    worst_pairs_r: int, worst_sweeps_r: int, kv_row_b: float, *, prefix: str,
+    plan: LayerPlan, model: ModelSpec, stage: int, layer: int,
+    requests: tuple[str, ...], phase: str, mode: str,
+    parallel: ParallelSpec, quant: QuantSpec,
+    local_heads: int, dcp_heads: int, qk_dim: int, latent_dim: int, latent: bool,
     query_tile: int, hierarchy: MemoryHierarchySpec, topk: str | None,
     q_local: str, rotary_local: str, q_dcp: str, rotary_dcp: str,
     store: str | None, long_store: str | None, metadata_ready: str | None,
@@ -225,12 +212,8 @@ def _append_mla_request(
     interleave: int = DEFAULT_INTERLEAVE,
     q_unabsorbed: str | None = None, kv_b_dep: str | None = None,
     view_unabsorbed: bool = False, emit_dcp_lse: bool = False,
-) -> tuple[str, float, float]:
-    """[Cohesive-Pipeline] Append one request's MLA prefill/decode attention, C8 NZ KV, and DCP LSE lowering."""
-    plan: LayerPlan = b.plan
-    model: ModelSpec = b.model
-    context = b.placement
-    mode = context["phase"]
+) -> tuple[tuple[LogicalOpNode, ...], float, float]:
+    """[Cohesive-Pipeline] Build one pure SSA MLA request ``LogicalOpNode``."""
     orig_idx = rec["orig_idx"]
     view = rec["view"]
     eff_q = rec["eff_q"]
@@ -334,12 +317,12 @@ def _append_mla_request(
                 for end in (view.kv_len if plan.noncausal_attention else min(view.kv_len, history + offset + 1),)
             )
         local_pairs = sum(pair.query * pair.context for pair in sequences)
-    flops = 2 * local_pairs * attn_heads * (eff_qk_dim + eff_v_dim)
+    score_flops = 2 * local_pairs * attn_heads * (eff_qk_dim + eff_v_dim)
     traffic_plan = AttentionTrafficPlan(
         sequences=sequences, logical_pairs=Slot.of(round(pairs)), local_pairs=Slot.of(local_pairs),
         physical_query_rows=Slot.of(q_eff), physical_heads=Slot.of(attn_heads),
         query_bytes=Slot.of(q_read), cache_read_bytes=Slot.of(kv_hbm_component), output_bytes=Slot.of(out_write),
-        score_flops=Slot.of(flops),
+        score_flops=Slot.of(score_flops),
     )
     generic_schedule = replace(
         traffic_plan, sequences=(SequenceLengthPair(q_eff, max(0, vis_keys)),),
@@ -347,11 +330,9 @@ def _append_mla_request(
     out_dt = parse_dtype_code(model.compute_dtype)
     q_dt = parse_dtype_code(model.activation_dtype)
     kv_dt = parse_dtype_code(_resolve_kv_tensor_dtype(quant.kv_dtype))
-    req_phase = b.common["phase"]
-    req_tuple = (view.request_id,) if mode == "mixed" else b.common["requests"]
+    req_tuple = (view.request_id,) if mode == "mixed" else requests
     ssa = LogicalGraphBuilder(
-        layer_idx=b.common["layer"], role=_logical_role(req_phase),
-        stage=b.common["stage"], requests=req_tuple,
+        layer_idx=layer, role=_logical_role(phase), stage=stage, requests=req_tuple,
     )
     kv_heads = attn_heads if view_unabsorbed else 1
     q_val = ssa.input("q", (q_eff, attn_heads, eff_qk_dim), q_dt)
@@ -360,10 +341,10 @@ def _append_mla_request(
     ssa.attention(
         q_val, k_val, v_val, kind="attention", v_head_dim=eff_v_dim,
         output_dtype=Slot.of(out_dt), global_kv_rows=Slot.of(view.kv_len),
-        name=f"{b.prefix}.latent_attention{orig_idx}", recipe=f"latent_attention{orig_idx}",
+        name=f"{prefix}.latent_attention{orig_idx}",
     )
-    (bridged,) = ssa.emit_op_spec_bridge()
-    execution = bridged.execution
+    (emitted,) = ssa.emit_logical_nodes()
+    execution = emitted.execution
     req_shapes = (
         (RequestShapeRecord(view.request_id, (q_eff, view.context)),)
         if (mode == "mixed" and eff_cp == 1 and parallel.pcp == 1 and plan.cache_kind == "dense" and not topk)
@@ -371,14 +352,14 @@ def _append_mla_request(
     )
     ports = (
         OpPortContract(
-            tensor_inputs=bridged.ports.tensor_inputs,
-            tensor_outputs=bridged.ports.tensor_outputs,
-            output_layout=bridged.ports.output_layout,
+            tensor_inputs=emitted.ports.tensor_inputs,
+            tensor_outputs=emitted.ports.tensor_outputs,
+            output_layout=emitted.ports.output_layout,
             request_shapes=req_shapes,
         )
         if view_unabsorbed
         else OpPortContract(
-            output_layout=bridged.ports.output_layout,
+            output_layout=emitted.ports.output_layout,
             request_shapes=req_shapes,
         )
     )
@@ -407,45 +388,10 @@ def _append_mla_request(
         )) if type(physical_heads) is int else EMPTY_SLOT,
         cert_kv_hbm_read_bytes=Slot.of(traffic.cert_hbm_read_bytes) if traffic.cert_hbm_read_bytes is not None else EMPTY_SLOT,
     )
-    lowering = replace(
-        execution.lowering, native_kind=native_kind, program_kind=Slot.of(
-            "indexed_attention" if topk else "dense_latent_attention_generic",
-        ) if topk or is_generic_decode else execution.lowering.program_kind,
-    )
-    kernels = replace(
-        execution.kernels.value_or(KernelExecutionDeclarations()),
-        lse_write_bytes=Slot.of(float(lse_write)) if lse_write else EMPTY_SLOT,
-        mla_attention_mode=Slot.of("unabsorbed_prefill") if view_unabsorbed else EMPTY_SLOT,
-        pcp_sparse_prefill=Slot.of(True)
-        if topk and plan.cache_kind == "dense" and view.phase == "prefill" and parallel.pcp > 1 else EMPTY_SLOT,
-    )
-    mte2_read = kv_mte2_component + rec["selection_reads"] + q_read
-    hbm_read = kv_hbm_component + rec["selection_reads"] + q_read
-    op = replace(
-        bridged,
-        phase=req_phase,
-        deps=deps,
-        dtype=model.compute_dtype,
-        layout="contiguous",
-        flops=flops,
-        vector_ops=SOFTMAX_VECTOR_OPS_PER_PAIR * local_pairs * attn_heads,
-        hbm_bytes=hbm_read + out_write,
-        mte2_bytes=mte2_read,
-        mte3_bytes=out_write,
-        ports=ports,
-        execution=replace(
-            execution, attention=attention, lowering=lowering, kernels=Slot.of(kernels),
-            memory=replace(execution.memory, kv_row_bytes=Slot.of(kv_row_b)),
-        ),
-        sharding=replace(bridged.sharding, cp=Slot.of(eff_cp)),
-    )
-    last = b.add(op)
-    ops: list[OpSpec] = b.ops
+    memory = replace(execution.memory, kv_row_bytes=Slot.of(kv_row_b))
     if offload_info:
-        offload_op = ops[-1]
-        memory = offload_op.execution.memory
-        misses = offload_info.get("miss_tokens", 0)
-        transfer_bytes = offload_info.get("miss_h2d_bytes", 0.0)
+        misses = fr.lookup_or(offload_info, "miss_tokens", 0)
+        transfer_bytes = fr.lookup_or(offload_info, "miss_h2d_bytes", 0.0)
         if type(misses) is not int or not isinstance(transfer_bytes, (int, float)):
             raise ModelingError("sparse_offload_transfer_geometry_invalid")
         memory = replace(memory, sparse_kv_offload=Slot.of(SparseOffloadDeclaration(
@@ -456,41 +402,114 @@ def _append_mla_request(
             memory = replace(memory, memfabric_call=Slot.of(MemfabricCallDeclaration(
                 direction=Slot.of("h2d"), rows=Slot.of(misses), payload_bytes=Slot.of(float(transfer_bytes)),
             )))
-        ops[-1] = replace(offload_op, execution=replace(offload_op.execution, memory=memory))
     fused_sfa = (
         offload_info.get("fused_sfa_recipe")
         if (offload_info and view.phase == "decode") else None
     )
+    source_boundary: SourceBoundaryKind = emitted.source_boundary
+    node_requests = emitted.requests
     if fused_sfa and offload_info is not None:
-        assert isinstance(fused_sfa, str)
-        req_scope = (view.request_id,) if view.request_id else ops[-1].requests
-        ops[-1] = replace(
-            ops[-1],
-            requests=req_scope,
-            recipe=fused_sfa,
-            source_boundary="kernel",
-            execution=replace(
-                ops[-1].execution,
-                lowering=replace(ops[-1].execution.lowering, native_kind=Slot.of(SymbolName(fused_sfa))),
-            ),
-        )
+        if not isinstance(fused_sfa, str):
+            raise ModelingError("sparse_offload_fused_sfa_identifier_invalid")
+        native_kind = Slot.of(SymbolName(fused_sfa))
+        source_boundary = "kernel"
+        node_requests = (view.request_id,) if view.request_id else emitted.requests
+    comp_prec = parse_compute_precision(model.compute_dtype)
+    score_f = float(traffic_plan.score_flops.value)
+    vec_ops = float(SOFTMAX_VECTOR_OPS_PER_PAIR * traffic_plan.local_pairs.value * traffic_plan.physical_heads.value)
+    q_read_b = float(traffic_plan.query_bytes.value)
+    out_write_b = float(traffic_plan.output_bytes.value) + float(lse_write)
+    sel_read_b = float(rec["selection_reads"])
+    req_work = build_resource_work(
+        aic_flops=((comp_prec, score_f),) if score_f > 0.0 else (),
+        aiv_ops=vec_ops,
+        mte2_aic_bytes=float(kv_mte2_component) + sel_read_b + q_read_b,
+        write_bytes=out_write_b,
+        hbm_read_bytes=float(kv_hbm_component) + sel_read_b + q_read_b,
+        hbm_write_bytes=out_write_b,
+    )
+    lowering = replace(
+        execution.lowering, native_kind=native_kind, program_kind=Slot.of(
+            "indexed_attention" if topk else "dense_latent_attention_generic",
+        ) if topk or is_generic_decode else execution.lowering.program_kind,
+        resource_work=Slot.of(req_work),
+    )
+    kernels = replace(
+        execution.kernels.value_or(KernelExecutionDeclarations()),
+        lse_write_bytes=Slot.of(float(lse_write)) if lse_write else EMPTY_SLOT,
+        mla_attention_mode=Slot.of("unabsorbed_prefill") if view_unabsorbed else EMPTY_SLOT,
+        pcp_sparse_prefill=Slot.of(True)
+        if topk and plan.cache_kind == "dense" and view.phase == "prefill" and parallel.pcp > 1 else EMPTY_SLOT,
+    )
+    node = replace(
+        emitted,
+        data_deps=deps,
+        requests=node_requests,
+        source_boundary=source_boundary,
+        ports=ports,
+        execution=replace(
+            execution, attention=attention, lowering=lowering, kernels=Slot.of(kernels), memory=memory,
+        ),
+        sharding=replace(emitted.sharding, cp=Slot.of(eff_cp)),
+    )
+    return (node,), kv_hbm_component, kv_mte2_component
+
+
+def _append_mla_request(
+    rec: _MlaRequestRecord, grp_views: Sequence[RequestView], grp_dsa: bool, eff_cp: int,
+    worst_pairs_r: int, worst_sweeps_r: int, kv_row_b: float, *, b: LogicalMlaBuilder,
+    runtime: Software | None, parallel: ParallelSpec, quant: QuantSpec,
+    local_heads: int, dcp_heads: int, dp_width: int, qk_dim: int, latent_dim: int, latent: bool,
+    query_tile: int, hierarchy: MemoryHierarchySpec, topk: str | None,
+    q_local: str, rotary_local: str, q_dcp: str, rotary_dcp: str,
+    store: str | None, long_store: str | None, metadata_ready: str | None,
+    machine: Hardware | None, head_contract: HeadPadding | None,
+    offload_info: JsonObject | None,
+    unabsorbed_qk_dim: int | None = None, unabsorbed_v_dim: int | None = None,
+    interleave: int = DEFAULT_INTERLEAVE,
+    q_unabsorbed: str | None = None, kv_b_dep: str | None = None,
+    view_unabsorbed: bool = False, emit_dcp_lse: bool = False,
+) -> tuple[str, float, float]:
+    """Append one pure SSA MLA request ``LogicalOpNode`` and apply optional sharedkv/indexed lowering."""
+    del dp_width
+    plan, model = b.plan, b.model
+    req_phase = b.common["phase"]
+    (node,), kv_hbm_component, kv_mte2_component = build_mla_request_logical(
+        rec, grp_views, grp_dsa, eff_cp, worst_pairs_r, worst_sweeps_r, kv_row_b,
+        prefix=b.prefix, plan=plan, model=model, stage=b.common["stage"], layer=b.common["layer"],
+        requests=b.common["requests"], phase=req_phase, mode=b.placement["phase"],
+        parallel=parallel, quant=quant, local_heads=local_heads, dcp_heads=dcp_heads,
+        qk_dim=qk_dim, latent_dim=latent_dim, latent=latent, query_tile=query_tile,
+        hierarchy=hierarchy, topk=topk, q_local=q_local, rotary_local=rotary_local,
+        q_dcp=q_dcp, rotary_dcp=rotary_dcp, store=store, long_store=long_store,
+        metadata_ready=metadata_ready, machine=machine, head_contract=head_contract,
+        offload_info=offload_info, unabsorbed_qk_dim=unabsorbed_qk_dim,
+        unabsorbed_v_dim=unabsorbed_v_dim, interleave=interleave, q_unabsorbed=q_unabsorbed,
+        kv_b_dep=kv_b_dep, view_unabsorbed=view_unabsorbed, emit_dcp_lse=emit_dcp_lse,
+    )
+    view = rec["view"]
+    fused_sfa = offload_info.get("fused_sfa_recipe") if (offload_info and view.phase == "decode") else None
+    tp = node.execution.attention.attention_traffic_plan.value
     if (runtime and view.phase == "prefill" and topk
             and plan.cache_kind == "window_compressed"
             and plan.mla_variant == "latent_mqa"):
         sharedkv = select(runtime.kernels.get("lowerings", {}), "sharedkv_attention")
         if sharedkv:
-            lower_sharedkv: _SharedKvLowerer = sharedkv.module.lower_op
-            ops[-1] = lower_sharedkv(
-                ops[-1], selection=sharedkv, view=view, plan=plan,
-                views=grp_views, heads=attn_heads, parallel=parallel,
-                model=model, quant=quant)
+            lower_sharedkv: _SharedKvLogicalLowerer = sharedkv.module.lower_op_logical
+            node = lower_sharedkv(
+                node, selection=sharedkv, view=view, plan=plan,
+                views=grp_views, heads=tp.physical_heads.value, parallel=parallel,
+                model=model, quant=quant,
+            )
     if runtime and topk and plan.cache_kind == "dense" and not fused_sfa:
         indexed = select(runtime.kernels.get("lowerings", {}), "indexed_attention")
         if indexed:
-            lower_indexed: _IndexedAttentionLowerer = indexed.module.lower_op
-            ops[-1] = lower_indexed(
-                ops[-1], selection=indexed, view=view, views=grp_views,
-                plan=plan, parallel=parallel)
+            lower_indexed: _IndexedLogicalLowerer = indexed.module.lower_op_logical
+            node = lower_indexed(
+                node, selection=indexed, view=view, views=grp_views,
+                plan=plan, parallel=parallel,
+            )
+    last = b.add(node)
     return last, kv_hbm_component, kv_mte2_component
 
 
@@ -530,16 +549,13 @@ def _history_only_metrics(
     return hist_pairs, hist_sweeps, hist_shared, owned_rows
 
 
-def _attach_mla_dcp_metadata(
-    b: Builder, grp_outputs: Sequence[str], paired_sfa_mode: bool,
-    rank_pairs: Sequence[float], rank_sweeps: Sequence[int], worst_pairs_r: int,
-    worst_sweeps_r: int, mtp_split: bool, sparse_phase: bool,
-) -> None:
-    """Attach per-rank DCP balance and sparse straggler skew metadata."""
-    prefix: str = b.prefix
-    ops: list[OpSpec] = b.ops
-    out_set = ({prefix + ".latent_attention_batch"} if paired_sfa_mode
-               else set(grp_outputs))
+def attach_mla_dcp_metadata_logical(
+    nodes: Sequence[LogicalOpNode], *, prefix: str, grp_outputs: Sequence[str],
+    paired_sfa_mode: bool, rank_pairs: Sequence[float], rank_sweeps: Sequence[int],
+    worst_pairs_r: int, worst_sweeps_r: int, mtp_split: bool, sparse_phase: bool,
+) -> tuple[LogicalOpNode, ...]:
+    """Attach per-rank DCP balance and sparse straggler skew metadata on pure SSA ``LogicalOpNode``s."""
+    out_set = ({prefix + ".latent_attention_batch"} if paired_sfa_mode else set(grp_outputs))
     eff_cp = len(rank_pairs)
     balanced = sum(rank_pairs) / float(eff_cp) if eff_cp > 0 else 0.0
     cp_sparse_imb = (
@@ -547,24 +563,27 @@ def _attach_mla_dcp_metadata(
         if (sparse_phase and balanced > 0.0)
         else 1.0
     )
-    for idx_op, op_item in enumerate(ops):
-        if op_item.op_id not in out_set:
+    updated: list[LogicalOpNode] = []
+    for node in nodes:
+        if node.op_id not in out_set:
+            updated.append(node)
             continue
-        evidence = op_item.provenance.with_entry("cp_per_rank_pairs", str(tuple(rank_pairs))).with_entry(
+        evidence = node.provenance.with_entry("cp_per_rank_pairs", str(tuple(rank_pairs))).with_entry(
             "cp_per_rank_sweeps", str(tuple(rank_sweeps)),
         ).with_entry("cp_bottleneck_pairs_rank", str(worst_pairs_r)).with_entry(
             "cp_bottleneck_sweeps_rank", str(worst_sweeps_r),
         )
         if sparse_phase:
             evidence = evidence.with_entry("cp_sparse_imbalance", str(cp_sparse_imb))
-        ops[idx_op] = replace(
-            op_item,
+        updated.append(replace(
+            node,
             provenance=evidence,
             sharding=replace(
-                op_item.sharding, dcp_degree=Slot.of(eff_cp),
+                node.sharding, dcp_degree=Slot.of(eff_cp),
                 gather_position=Slot.of("after_attention" if mtp_split else "unified"),
             ),
-        )
+        ))
+    return tuple(updated)
 
 
 def _mla_view_kv_row_bytes(model: ModelSpec, plan: LayerPlan, view_phase: str) -> int:

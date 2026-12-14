@@ -42,6 +42,7 @@ from mindie_agent.contracts.cann_abi import (
     parse_cann_version,
 )
 from mindie_agent.sim.ir.bindings import (
+    DeclaredLaunchPort,
     DeclaredLaunchPortContract,
     parse_declared_launch_port,
     parse_soc_arch,
@@ -612,6 +613,31 @@ def resolve_entry_core_type(
     return Slot.of(selected) if selected else EMPTY_SLOT
 
 
+_GDN_PACKED_VIEW_ROLES = frozenset({"query", "key", "value", "beta", "g"})
+
+
+def _gdn_launch_ports(
+    abi_id: str,
+    operands: tuple[OperandPortSig, ...],
+) -> Slot[DeclaredLaunchPortContract]:
+    if not operands or abi_id != cann_symbols.RecurrentGatedDeltaRuleV2:
+        return EMPTY_SLOT
+    ins = tuple(
+        DeclaredLaunchPort(
+            port.role or f"in{idx}",
+            "",
+            "ND",
+            f"@{idx}_packed" if port.role in _GDN_PACKED_VIEW_ROLES else f"@{idx}",
+        )
+        for idx, port in enumerate(operands)
+    )
+    outs = (
+        DeclaredLaunchPort("out", "", "ND", "@0"),
+        DeclaredLaunchPort("state", "", "ND", "@ref:state"),
+    )
+    return Slot.of(DeclaredLaunchPortContract(ins, outs))
+
+
 def resolve_entry_launch_ports(
     entry: ProbedAbiEntry, operands: tuple[OperandPortSig, ...] = (), outputs: tuple[OperandPortSig, ...] = (),
 ) -> Slot[DeclaredLaunchPortContract]:
@@ -620,6 +646,10 @@ def resolve_entry_launch_ports(
         matched = next((entry.tuple_launch_ports[i] for i, s in enumerate(entry.dtype_tuple) if _matches_port_row(s, operands) and _matches_port_row(entry.allowed_output_tuples[i], outputs)), EMPTY_SLOT)
         if matched.present:
             return matched
+    if not entry.launch_ports.present:
+        gdn_lp = _gdn_launch_ports(entry.abi_id, operands)
+        if gdn_lp.present:
+            return gdn_lp
     return entry.launch_ports
 
 
@@ -722,7 +752,9 @@ def _extract_mkn(query: AbiQueryKey) -> tuple[int, int, int]:
 
 _ALLGATHER_MM_IDS = frozenset({cann_symbols.AllGatherMatmulV2, cann_symbols.AllGatherMatmul})
 _MMRS_IDS = frozenset({cann_symbols.MatmulReduceScatterV2, cann_symbols.MatmulReduceScatter})
-_BATCH_3D_MM_IDS = frozenset({"torch_npu.npu_transpose_batchmatmul", cann_symbols.TransposeBatchMatMul})
+_BATCH_3D_MM_IDS = frozenset({
+    "torch_npu.npu_transpose_batchmatmul", cann_symbols.TransposeBatchMatMul, cann_symbols.TransposeQuantBatchMatMul,
+})
 _STRICT_2D_MATMUL_ROLES = frozenset({"collective_gemm"})
 _NO_TRANSA_ROLES = frozenset({"collective_gemm", "moe_grouped_matmul", "catlass_template"})
 _RANK_2D = 2
@@ -820,6 +852,18 @@ def _check_transpose_batch_matmul_equations(
         return Slot.of(f"rejected_shape_or_align:tbmm_batch_mismatch:a_b={a_b}!=b_b={b_b}")
     if a_k != b_k:
         return Slot.of(f"rejected_shape_or_align:matmul_k_mismatch:a_k={a_k}!=b_k={b_k}")
+    if entry.abi_id == cann_symbols.TransposeQuantBatchMatMul:
+        # ops-nn CheckPermValid / CheckScalex{1,2}Valid. MX scales pair
+        # consecutive 32-element K groups. Their B axis follows each input.
+        if px1 != _DEFAULT_PERM_Y or px2 not in {_DEFAULT_PERM_X, _TRANSPOSED_PERM_X} or py != _DEFAULT_PERM_Y:
+            return Slot.of(f"rejected_shape_or_align:tqbmm_perm_invalid:{px1},{px2},{py}")
+        groups, remainder = divmod(a_k, _MX_BLOCK_SIZE * _MX_SCALE_ALIGN)
+        if remainder or split != 1 or query.has_bias:
+            return Slot.of(f"rejected_shape_or_align:tqbmm_mx_invalid:k={a_k},split={split},bias={query.has_bias}")
+        x2_scale = (b_b, groups, b_n, _MX_SCALE_ALIGN) if px2 == _DEFAULT_PERM_X else (b_b, b_n, groups, _MX_SCALE_ALIGN)
+        scales = tuple(p.shape for p in query.operands[2:])
+        if scales != ((a_m, a_b, groups, _MX_SCALE_ALIGN), x2_scale):
+            return Slot.of(f"rejected_shape_or_align:tqbmm_mx_scale_mismatch:{scales}")
     if split > 1 and a_b % split != 0:
         return Slot.of(f"rejected_shape_or_align:tbmm_split_indivisible:b={a_b}%split={split}")
     if not query.outputs:
@@ -966,9 +1010,11 @@ def _check_matmul_shape_equations(entry: ProbedAbiEntry, query: AbiQueryKey) -> 
 
 def _check_weight_only_int4_antiquant(_entry: ProbedAbiEntry, query: AbiQueryKey) -> Slot[str]:
     """Check weight-only antiquant (per-group INT4 or per-channel INT8) against CANN CheckParams."""
-    if len(query.operands) != 3:
+    if len(query.operands) not in {_RANK_3D, _RANK_4D}:
         return Slot.of("rejected_shape_or_align:weight_only_antiquant_requires_scale")
-    x, weight, scale = query.operands
+    x, weight, scale, *offset = query.operands
+    if offset and (offset[0].shape != scale.shape or offset[0].dtype != scale.dtype):
+        return Slot.of("rejected_shape_or_align:weight_only_antiquant_offset_shape")
     if x.transposed or len(weight.shape) != _RANK_2D:
         return Slot.of("rejected_shape_or_align:weight_only_antiquant_geometry")
     k, n = reversed(weight.shape) if weight.transposed else weight.shape
@@ -1284,6 +1330,67 @@ def _check_moe_token_permute_shapes(_entry: ProbedAbiEntry, query: AbiQueryKey) 
             or math.prod(out_tok_s[1:]) != math.prod(tok_s[1:])
             or out_tok_s[0] != expected_out):
         return Slot.of(f"rejected_shape_or_align:moe_token_permute_out_mismatch:{out_tok_s}_vs_expected={expected_out}")
+    return EMPTY_SLOT
+
+
+_FLA_GDN_DIM = 128
+_FLA_GDN_MAX_GROUP = 16
+_SHAREDKV_METADATA_WORDS = 1024
+_SHAREDKV_PAGE_MAX = 1024
+_SHAREDKV_PAGE_ALIGN = 16
+
+
+def _check_fla_gdn_shapes(_entry: ProbedAbiEntry, query: AbiQueryKey) -> Slot[str]:
+    """FLA 7b0b1b7 recurrent_gated_delta_rule_tiling.cpp, required and optional slots."""
+    shapes = {p.role: p.shape for p in query.operands}
+    q, v, state = shapes["query"], shapes["value"], shapes["state"]
+    lengths, slots = shapes["actual_seq_lengths"], shapes["ssm_state_indices"]
+    if len(q) != _RANK_3D or len(v) != _RANK_3D or len(state) != _RANK_4D or len(lengths) != 1:
+        return Slot.of("rejected_shape_or_align:fla_gdn_rank")
+    tokens, hk, width = q
+    hv, batch = v[1], lengths[0] - 1
+    if min(tokens, hk, hv, batch, state[0]) <= 0 or width != _FLA_GDN_DIM or hv % hk or hv > hk * _FLA_GDN_MAX_GROUP:
+        return Slot.of("rejected_shape_or_align:fla_gdn_geometry")
+    if shapes["key"] != q or v != (tokens, hv, width) or state[1:] != (hv, width, width) or query.outputs[0].shape != v:
+        return Slot.of("rejected_shape_or_align:fla_gdn_qkv_or_state")
+    if slots != (tokens,) and not (len(slots) == _RANK_2D and slots[0] == batch and slots[1] > 0):
+        return Slot.of("rejected_shape_or_align:fla_gdn_state_slots")
+    expected = {"g": (tokens, hv), "beta": (tokens, hv), "num_accepted_tokens": (batch,), "A_log": (hv,), "dt_bias": (hv,)}
+    for role, shape in expected.items():
+        if role in shapes and shapes[role] != shape:
+            return Slot.of(f"rejected_shape_or_align:fla_gdn_{role}")
+    return EMPTY_SLOT
+
+
+def _check_sharedkv_shapes(entry: ProbedAbiEntry, query: AbiQueryKey) -> Slot[str]:
+    """TND query and paged ND planes of the A3 vLLM-Ascend wrapper at a28bbccfd."""
+    shapes = {p.role: p.shape for p in query.operands}
+    used = shapes["seqused_kv"]
+    if len(used) != 1 or not used[0] or shapes["cu_seqlens_q"] != (used[0] + 1,):
+        return Slot.of("rejected_shape_or_align:sharedkv_request_lengths")
+    metadata = (_SHAREDKV_METADATA_WORDS,)
+    if entry.abi_id == cann_symbols.SparseAttnSharedkvMetadata:
+        if query.outputs[0].shape != metadata:
+            return Slot.of("rejected_shape_or_align:sharedkv_metadata_output")
+        return EMPTY_SLOT
+    q = shapes["q"]
+    if len(q) != _RANK_3D or min(q) <= 0 or shapes["sinks"] != (q[1],) or shapes["metadata"] != metadata:
+        return Slot.of("rejected_shape_or_align:sharedkv_query")
+    if query.outputs[0].shape != q or query.outputs[1].shape not in {(0,), (*q[:-1], 1)}:
+        return Slot.of("rejected_shape_or_align:sharedkv_returns")
+    for plane in ("ori", "cmp"):
+        if plane + "_kv" not in shapes:
+            continue
+        cache = shapes[plane + "_kv"]
+        table = shapes[plane + "_block_table"]
+        if (len(cache) != _RANK_4D or min(cache) < 1 or cache[-2:] != (1, q[-1])
+                or cache[1] > _SHAREDKV_PAGE_MAX or cache[1] % _SHAREDKV_PAGE_ALIGN
+                or len(table) != _RANK_2D or table[0] != used[0] or table[1] < 1):
+            return Slot.of(f"rejected_shape_or_align:sharedkv_{plane}_pages")
+    if "cmp_sparse_indices" in shapes:
+        indices = shapes["cmp_sparse_indices"]
+        if len(indices) != _RANK_3D or indices[:2] != (q[0], 1) or indices[2] < 1:
+            return Slot.of("rejected_shape_or_align:sharedkv_indices")
     return EMPTY_SLOT
 
 
@@ -1677,6 +1784,18 @@ def _register_builtin_abi_validators() -> None:
                 and len(q.outputs) >= _RANK_2D
             ),
             validator=_check_moe_token_permute_shapes,
+        ),
+        RegisteredAbiValidator(
+            name="fla_gdn_shapes",
+            family_key="linear_attention",
+            predicate=lambda e, _q: e.abi_id == cann_symbols.RecurrentGatedDeltaRuleV2,
+            validator=_check_fla_gdn_shapes,
+        ),
+        RegisteredAbiValidator(
+            name="sharedkv_shapes",
+            family_key="sharedkv",
+            predicate=lambda e, _q: e.abi_id in {cann_symbols.SparseAttnSharedkv, cann_symbols.SparseAttnSharedkvMetadata},
+            validator=_check_sharedkv_shapes,
         ),
         RegisteredAbiValidator(
             name="text_gated_residual_shapes",

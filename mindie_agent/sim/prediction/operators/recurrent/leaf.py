@@ -12,15 +12,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from itertools import pairwise
 from math import ceil
-from types import MappingProxyType
 from typing import Final, Literal, Protocol
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.abi_signatures import lookup_abi_signature
+from mindie_agent.contracts.ir.hardware import hbm_service_time
 from mindie_agent.sim.ir import ResolvedHardwareEnv, StageRole
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
 from mindie_agent.sim.ir.leaf_linkage import (
@@ -37,19 +36,20 @@ from mindie_agent.sim.ir.leaf_program import (
     LeafStageSpec,
     MemoryFootprintDelta,
     PipeCapTerm,
-    PipeName,
     PipePlacement,
     PipeWorkTerm,
     ResourceWorkTerms,
     SyncEdge,
 )
 from mindie_agent.sim.ir.leaf_specs import (
+    GDN_DECODE_VECTOR_LANE_ALIGNMENT,
     KDA_NATIVE_DECODE_DIM,
     CacheCommitKernelSpec,
     KdaCallerAbi,
     RecurrentKernelSpec,
     RecurrentStateTransfer,
     VectorNormKernelSpec,
+    gdn_decode_token_vector_ops,
 )
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
@@ -68,26 +68,27 @@ from mindie_agent.sim.prediction.operators.triton import (
     evaluate_triton_program,
     triton_program_for_op,
 )
-from mindie_agent.sim.schema.common import dtype_bytes
+from mindie_agent.sim.schema.common import align_up
 from mindie_agent.sim.schema.workload import RequestView
 
+from .gdn_kernels import (
+    GDN_STANDALONE_IMPLEMENTATIONS,
+    active_rows,
+    copy_stage,
+    copy_work,
+    decode_waves,
+    gdn_decode_waves,
+    gdn_standalone_work,
+    supply_bytes,
+)
+
 _FP32_RECORD_BYTES: Final = 4
-_BF16_BYTES: Final = 2
-_FLOPS_PER_MAC: Final = 2
-_QK_INPUT_COUNT: Final = 2
-_GDN_HUPDATE_K_SLICE: Final = 64
-_GDN_HUPDATE_K_SLICES: Final = 2
-_GDN_PREFIX_STATE_READS: Final = 6
-_GDN_PREFIX_STATE_WRITES: Final = 4
-_MX_GROUP_ELEMENTS: Final = 32
 _QK_L2NORM_OPS_PER_ELEMENT: Final = 5
 _RECURRENT_DECODE_OPS_PER_STATE_ELEMENT: Final = 7
 _KDA_KEY_REPLAY_OPS_PER_ELEMENT: Final = 9
 
 ASYNC_COMMIT_STREAM: Final = "recover_ssm_commit_aux"
 COMMIT_INTENT_STAGE: Final = "commit_intent"
-_GDN_STANDALONE_IMPLEMENTATIONS = frozenset({"gdn_recurrent_output", "pcp_gdn_hupdate", "pcp_gdn_prefix_scan"})
-_GDN_CUBE_PRECISION: Final[Mapping[str, ComputePrecision]] = MappingProxyType({"fp16": "fp16", "float16": "fp16", "bf16": "bf16", "bfloat16": "bf16"})
 _RECURRENT_TRITON_IDS = frozenset(kernel.value for kernel in RECURRENT_TRITON_KERNELS)
 
 KDA_RECOVER_SSM_VERIFY: Final = "_kda_recoverssm_verify_kernel"
@@ -119,34 +120,14 @@ def is_recover_ssm_verify_view(view: RequestView) -> bool:
     return view.phase == "decode" and view.q_len > 1 and not view.padding
 
 
-def _supply_bytes(elements: int, dtype: str) -> int:
-    """Packed MX storage includes the scale byte of each whole 32-element block."""
-    if dtype in {"mxfp4", "mx_fp4", "mxfp4_e2m1", "mxfp8", "mx_fp8", "mxfp8_e4m3"}:
-        return ceil(elements / _MX_GROUP_ELEMENTS) * round(_MX_GROUP_ELEMENTS * dtype_bytes(dtype))
-    if dtype == "w8a8":
-        dtype = "int8"
-    return ceil(elements * dtype_bytes(dtype))
-
-
-def _copy_work(read: float, write: float) -> ResourceWorkTerms:
-    return ResourceWorkTerms(mte2_aiv_bytes=read, mte3_bytes=write,
-                             hbm_read_bytes=read, hbm_write_bytes=write)
-
-
 def _vector(ops: int, *, read: int = 0, write: int = 0) -> ResourceWorkTerms:
-    return replace(_copy_work(read, write), aiv_ops_by_dtype=(("fp32", ops),) if ops else ())
+    return replace(copy_work(read, write), aiv_ops_by_dtype=(("fp32", ops),) if ops else ())
 
 
 def _cube(precision: ComputePrecision, flops: int, read: int, result: int) -> ResourceWorkTerms:
     return ResourceWorkTerms(aic_flops=((precision, flops),), mte1_bytes=read,
                              mte2_aic_bytes=read, hbm_read_bytes=read,
                              fixpipe_bytes=result, hbm_write_bytes=result)
-
-
-def _active_rows(spec: RecurrentKernelSpec, initial: bool) -> tuple[tuple[int, bool], ...]:
-    slots = tuple((i.value if i.present else None) for i in spec.cache_indices) or (None,) * len(spec.lengths)
-    initialized = spec.has_initial_state or (initial,) * len(spec.lengths)
-    return tuple((n, w) for n, s, w in zip(spec.lengths, slots, initialized, strict=True) if n > 0 and (s is None or s >= 0))
 
 
 def _state_copy_work(spec: CacheCommitKernelSpec) -> tuple[LeafStageSpec, ...]:
@@ -158,7 +139,7 @@ def _state_copy_work(spec: CacheCommitKernelSpec) -> tuple[LeafStageSpec, ...]:
     # The post-accept caller resolves the block crossing and supplies the selected
     # row size, including the surviving convolution history if it shares this copy.
     size = spec.slot_count * spec.row_bytes
-    return (LeafStageSpec("aligned_state_copy", _copy_work(size, size)),)
+    return (LeafStageSpec("aligned_state_copy", copy_work(size, size)),)
 
 
 def _decode(spec: RecurrentKernelSpec, *, records: bool = False) -> tuple[LeafStageSpec, ...]:
@@ -177,34 +158,48 @@ def _decode(spec: RecurrentKernelSpec, *, records: bool = False) -> tuple[LeafSt
         gate_width = dk
     else:
         raise ValueError("recurrent_decode_geometry_missing")
-    rows = _active_rows(spec, warm)
+    native_gdn_decode = gdn is not None and not records
+    rows = active_rows(spec, True if native_gdn_decode else warm)
     tokens = sum(length for length, _ in rows)
     if not tokens:
         return ()
     state_elements = heads * dk * dv
-    state_bytes = _supply_bytes(state_elements, spec.state_dtype)
-    read = _supply_bytes(tokens * ((key_heads + query_heads) * dk + heads * dv), spec.dtype)
-    read += _supply_bytes(tokens * heads * gate_width, gate) + _supply_bytes(tokens * heads, beta)
-    read += sum(is_warm for _, is_warm in rows) * state_bytes
-    write = _supply_bytes(tokens * heads * dv, spec.dtype)
+    state_bytes = supply_bytes(state_elements, spec.state_dtype)
+    read = supply_bytes(tokens * ((key_heads + query_heads) * dk + heads * dv), spec.dtype)
+    read += supply_bytes(tokens * heads * gate_width, gate) + supply_bytes(tokens * heads, beta)
+    read += (len(rows) if native_gdn_decode else sum(is_warm for _, is_warm in rows)) * state_bytes
+    write = supply_bytes(tokens * heads * dv, spec.dtype)
     parameters = (spec.recover_ssm.value if spec.recover_ssm.present else None)
     if records and parameters is not None:
         if len(rows) > parameters.max_num_seqs:
             raise ValueError("recover_ssm_verify_exceeds_record_capacity")
         per_token = parameters.record_bytes_per_token or heads * (
             _FP32_RECORD_BYTES * (dk + dv + 1) if gdn is not None else
-            _FP32_RECORD_BYTES * dv + _supply_bytes(2 * dk, parameters.kg_dtype)
+            _FP32_RECORD_BYTES * dv + supply_bytes(2 * dk, parameters.kg_dtype)
         )
         write += (tokens if gdn is not None else tokens - len(rows)) * per_token
+    elif native_gdn_decode:
+        # Native RecurrentGatedDeltaRule always loads initial state once per
+        # sequence and writes updated state for every token regardless of
+        # speculative metadata.
+        write += tokens * state_bytes
     elif save:
         # The ordinary speculative kernel publishes one state slot per verified
         # token. Non-speculative decode publishes one terminal state per request.
         write += (tokens if spec.speculative.present else len(rows)) * state_bytes
     # State decay, K dot, rank-one correction, then Q dot. The two dots and
     # rank-one update each issue a multiply-add per state element.
-    ops = (kda.reference_decode_work(tokens) if kda is not None else
-           tokens * (_RECURRENT_DECODE_OPS_PER_STATE_ELEMENT * state_elements + 2 * heads * dv)
-           + spec.gdn_decode_preprocess_work())
+    if kda is not None:
+        ops = kda.reference_decode_work(tokens)
+    elif native_gdn_decode:
+        aligned_k = align_up(dk, GDN_DECODE_VECTOR_LANE_ALIGNMENT)
+        aligned_v = align_up(dv, GDN_DECODE_VECTOR_LANE_ALIGNMENT)
+        ops = tokens * heads * gdn_decode_token_vector_ops(aligned_k, aligned_v, dv) + spec.gdn_decode_preprocess_work()
+    else:
+        ops = (
+            tokens * (_RECURRENT_DECODE_OPS_PER_STATE_ELEMENT * state_elements + 2 * heads * dv)
+            + spec.gdn_decode_preprocess_work()
+        )
     return (LeafStageSpec(
         "verify_records" if records else "recurrent_update", _vector(ops, read=read, write=write),
         stage_role=StageRole.RECURRENT_VERIFY if records else StageRole.RECURRENT_STEP,
@@ -224,7 +219,7 @@ def _recover_commit(spec: RecurrentKernelSpec) -> tuple[LeafStageSpec, ...]:
         key_ops = 2
     elif kda is not None:
         heads, dk, dv = kda.heads, kda.dk, kda.dv
-        per_head = _FP32_RECORD_BYTES * dv + _supply_bytes(2 * dk, parameters.kg_dtype)
+        per_head = _FP32_RECORD_BYTES * dv + supply_bytes(2 * dk, parameters.kg_dtype)
         key_ops = _KDA_KEY_REPLAY_OPS_PER_ELEMENT
     else:
         raise ValueError("recover_ssm_commit_geometry_missing")
@@ -236,7 +231,7 @@ def _recover_commit(spec: RecurrentKernelSpec) -> tuple[LeafStageSpec, ...]:
     if not tokens:
         return ()
     elements = heads * dk * dv
-    size = parameters.num_layers * len(lengths) * _supply_bytes(elements, spec.state_dtype)
+    size = parameters.num_layers * len(lengths) * supply_bytes(elements, spec.state_dtype)
     records = parameters.num_layers * tokens * (parameters.record_bytes_per_token or heads * per_head)
     ops = spec.recover_commit_work() + parameters.num_layers * tokens * heads * dk * key_ops
     return (LeafStageSpec(
@@ -256,7 +251,7 @@ def _prefill(spec: RecurrentKernelSpec, hw: ResolvedHardwareEnv, rank: int) -> t
         bt = kda.chunk_size
     else:
         raise ValueError("recurrent_prefill_geometry_missing")
-    rows = _active_rows(spec, warm)
+    rows = active_rows(spec, warm)
     tokens = sum(length for length, _ in rows)
     if not tokens:
         return ()
@@ -269,21 +264,21 @@ def _prefill(spec: RecurrentKernelSpec, hw: ResolvedHardwareEnv, rank: int) -> t
         precision = "fp16"
     keys = tokens * (key_heads + query_heads) * dk
     values = tokens * heads * dv
-    state_size = _supply_bytes(heads * dk * dv, spec.state_dtype)
+    state_size = supply_bytes(heads * dk * dv, spec.state_dtype)
     initial_size = sum(is_warm for _, is_warm in rows) * state_size
     final_size = len(rows) * state_size if save else 0
     stages = []
     if gdn is not None and gdn.qkvz_ba_reshape:
-        packed = _supply_bytes(keys + 2 * values + 2 * tokens * heads, dtype)
-        stages.append(LeafStageSpec("qkvz_ba_split_reshape", _copy_work(packed, packed)))
+        packed = supply_bytes(keys + 2 * values + 2 * tokens * heads, dtype)
+        stages.append(LeafStageSpec("qkvz_ba_split_reshape", copy_work(packed, packed)))
     external_norm = spec.variant == "gdn_prefill_chunk64" and hw.soc_arch in {"A2", "A3"}
     if external_norm:
-        qk_bytes = _supply_bytes(keys, dtype)
+        qk_bytes = supply_bytes(keys, dtype)
         stages.append(LeafStageSpec("external_qk_l2norm", _vector(_QK_L2NORM_OPS_PER_ELEMENT * keys, read=qk_bytes, write=qk_bytes)))
         if initial_size:
-            stages.append(LeafStageSpec("initial_kv_state_transpose", _copy_work(initial_size, initial_size)))
+            stages.append(LeafStageSpec("initial_kv_state_transpose", copy_work(initial_size, initial_size)))
     if kda is not None and kda.caller_variant == KdaCallerAbi.PREPROCESSED_FP32.value and initial_size:
-        stages.append(LeafStageSpec("gather_selected_rows", _copy_work(initial_size, initial_size)))
+        stages.append(LeafStageSpec("gather_selected_rows", copy_work(initial_size, initial_size)))
     if kda is not None and kda.use_qk_l2norm_in_kernel:
         stages.append(LeafStageSpec("in_kernel_qk_l2norm", _vector(_QK_L2NORM_OPS_PER_ELEMENT * keys)))
     # M and N are both BT on the issued dot, including a ragged final tile.
@@ -294,15 +289,15 @@ def _prefill(spec: RecurrentKernelSpec, hw: ResolvedHardwareEnv, rank: int) -> t
     fixpipe_setup_ns_band = hw.primitive_band("P03_fixpipe", "setup_ns")
     fixpipe_setup_ns = fixpipe_setup_ns_band.value if fixpipe_setup_ns_band.found else None
     stages.append(LeafStageSpec("chunk_scores", _cube(precision, 2 * products * issued_pairs * dk,
-                                                      _supply_bytes(keys, dtype), score_bytes),
+                                                      supply_bytes(keys, dtype), score_bytes),
                                 latency_ms=(fixpipe_setup_ns or 0.0) / 1e6))
     wy_elements = tokens * heads * (dk + dv)
-    wy_bytes = _supply_bytes(wy_elements, precision)
+    wy_bytes = supply_bytes(wy_elements, precision)
     stages.append(LeafStageSpec("wy_transform", _cube(precision, 2 * issued_pairs * (dk + dv),
-                                                       score_bytes + _supply_bytes(wy_elements, dtype), wy_bytes)))
+                                                       score_bytes + supply_bytes(wy_elements, dtype), wy_bytes)))
     stages.append(LeafStageSpec("chunk_state_update", _vector(tokens * heads * dk * dv,
                                                                read=initial_size + wy_bytes, write=final_size)))
-    out_bytes = _supply_bytes(values, dtype)
+    out_bytes = supply_bytes(values, dtype)
     output_inputs = wy_bytes + score_bytes
     arch = (hw.microarch.value if hw.microarch.present else None)
     # The WY and score producers precede this read. Bound the complete working
@@ -320,9 +315,9 @@ def _prefill(spec: RecurrentKernelSpec, hw: ResolvedHardwareEnv, rank: int) -> t
         output_work = _cube(precision, 2 * issued_pairs * dv, output_inputs, out_bytes)
     stages.append(LeafStageSpec("chunk_output", output_work))
     if external_norm and final_size:
-        stages.append(LeafStageSpec("final_kv_state_transpose", _copy_work(final_size, final_size)))
+        stages.append(LeafStageSpec("final_kv_state_transpose", copy_work(final_size, final_size)))
     if kda is not None and kda.caller_variant == KdaCallerAbi.PREPROCESSED_FP32.value and final_size:
-        stages.append(LeafStageSpec("scatter_selected_rows", _copy_work(final_size, final_size)))
+        stages.append(LeafStageSpec("scatter_selected_rows", copy_work(final_size, final_size)))
     return tuple(stages)
 
 
@@ -340,55 +335,6 @@ def _sum_work(stages: tuple[LeafStageSpec, ...]) -> ResourceWorkTerms:
     )
 
 
-def _gdn_standalone_work(op: PhysicalKernelOp, spec: RecurrentKernelSpec, implementation: str) -> ResourceWorkTerms:
-    """Derive standalone GDN/PCP recurrence work strictly from typed RecurrentKernelSpec and ports."""
-    if not spec.gdn.present:
-        raise ValueError("gdn_kernel_requires_gdn_params")
-    g, lengths = spec.gdn.value, spec.lengths
-    rows, chunk = sum(lengths), g.chunk_size
-    chunks = sum(ceil(q / chunk) for q in lengths)
-    if implementation == "pcp_gdn_hupdate":
-        phi_bytes = len(lengths) * g.hv * g.dk * g.dk * _FP32_RECORD_BYTES
-        kt, ks = _GDN_HUPDATE_K_SLICE, _GDN_HUPDATE_K_SLICES
-        pairs = chunks * g.hv * (ks * kt) ** 2
-        act_flops, fp32_flops = _FLOPS_PER_MAC * pairs * chunk, _FLOPS_PER_MAC * pairs * ks * kt
-        vec_ops = chunks * g.hv * (chunk * (_QK_INPUT_COUNT + ks * kt) + (_QK_INPUT_COUNT * ks * ks + ks) * kt * kt)
-        read = g.hv * (chunks * g.dk * g.dk * _FP32_RECORD_BYTES + rows * (_QK_INPUT_COUNT * g.dk * _BF16_BYTES + _FP32_RECORD_BYTES))
-        write = phi_bytes + chunks * g.hv * g.dk * g.dk * _FP32_RECORD_BYTES
-        aic: tuple[tuple[ComputePrecision, float], ...] = (("bf16", float(act_flops)), ("fp32", float(fp32_flops))) if chunks else ()
-    elif implementation == "pcp_gdn_prefix_scan":
-        out_s = (op.output_ports[0].logical_shape if op.output_ports and op.output_ports[0].logical_shape
-                 else op.outputs[0].logical_shape if op.outputs and op.outputs[0].logical_shape else ())
-        in_s = (op.input_ports[0].logical_shape if op.input_ports and op.input_ports[0].logical_shape
-                else op.inputs[0].logical_shape if op.inputs and op.inputs[0].logical_shape else ())
-        if not (out_s or in_s):
-            raise ValueError("pcp_gdn_prefix_scan_requires_peer_port_shape")
-        peers = out_s[0] if out_s else max(0, in_s[0] - 1)
-        phi_bytes = len(lengths) * g.hv * g.dk * g.dk * _FP32_RECORD_BYTES
-        state_bytes = len(lengths) * g.hv * g.dk * g.dv * _FP32_RECORD_BYTES
-        work = peers * len(lengths) * g.hv * g.dk * g.dv
-        aic = (("fp32", float(_FLOPS_PER_MAC * work * g.dk)),) if work else ()
-        vec_ops = _QK_INPUT_COUNT * work
-        read = (1 + peers * _GDN_PREFIX_STATE_READS) * state_bytes + peers * phi_bytes
-        write = (1 + peers * _GDN_PREFIX_STATE_WRITES) * state_bytes
-    else:
-        state_elems = g.hv * g.dk * g.dv
-        state_bytes = round(state_elems * dtype_bytes(spec.state_dtype))
-        pairs = sum((q // chunk) * chunk * chunk + (q % chunk) ** 2 for q in lengths)
-        flops = _FLOPS_PER_MAC * (rows * state_elems + pairs * g.hv * (g.dk + g.dv))
-        precision: ComputePrecision | None = _GDN_CUBE_PRECISION.get(spec.dtype)
-        if precision is None:
-            raise ValueError(f"unsupported_gdn_standalone_dtype:{spec.dtype}")
-        aic = ((precision, float(flops)),) if flops else ()
-        vec_ops = pairs * g.hv
-        read = chunks * state_bytes + rows * (_QK_INPUT_COUNT * g.dk + g.dv) * g.hv * _BF16_BYTES
-        write = rows * g.hv * g.dv * _BF16_BYTES
-    return ResourceWorkTerms(
-        aic_flops=aic, aiv_ops_by_dtype=(("fp32", float(vec_ops)),) if vec_ops else (),
-        mte2_aiv_bytes=float(read), mte3_bytes=float(write), hbm_read_bytes=float(read), hbm_write_bytes=float(write),
-    )
-
-
 @dataclass(frozen=True, slots=True)
 class RecurrentLeaf:
     """Execute recurrence and state commits with per-owner placement and fabric bindings."""
@@ -398,8 +344,8 @@ class RecurrentLeaf:
         spec = op.spec
         stages: tuple[LeafStageSpec, ...]
         match spec:
-            case RecurrentKernelSpec() if abi.implementation_id in _GDN_STANDALONE_IMPLEMENTATIONS:
-                work = _gdn_standalone_work(op, spec, abi.implementation_id)
+            case RecurrentKernelSpec() if abi.implementation_id in GDN_STANDALONE_IMPLEMENTATIONS:
+                work = gdn_standalone_work(op, spec, abi.implementation_id)
                 stages = (LeafStageSpec(abi.implementation_id, work),)
             case CacheCommitKernelSpec():
                 stages = _state_copy_work(spec)
@@ -434,7 +380,7 @@ class RecurrentLeaf:
         alpha = arch.hbm_rw_alpha if arch else 1.0
         hbm_r_us = work.hbm_read_bytes / (read_rate * 1000)
         hbm_w_us = work.hbm_write_bytes / (write_rate * 1000)
-        hbm_cut = max(hbm_r_us + alpha * hbm_w_us, hbm_w_us + alpha * hbm_r_us)
+        hbm_cut = hbm_service_time(hbm_r_us, hbm_w_us, alpha)
         wire_cut = 0.0
         if work.hccl_bytes and op.hccl_group.present and op.hccl_group.value.effective_rank_peak_gbps:
             wire_cut = work.hccl_bytes / (op.hccl_group.value.effective_rank_peak_gbps * 1000)
@@ -514,8 +460,32 @@ class RecurrentLeaf:
                                              hbm_write_bytes=int(work.hbm_write_bytes),
                                              l2_miss_bytes=int(work.total_hbm_bytes)),
                     )
+                elif (stage.stage_role is StageRole.RECURRENT_STEP
+                      and spec.variant == "gdn_decode" and spec.gdn.present):
+                    gdn_stages, ub_peak = gdn_decode_waves(spec, stage, units, hw)
+                    stage_list.extend(gdn_stages)
+                    memory = program.memory_delta
+                    work = _sum_work(gdn_stages)
+                    elapsed_compute = work.vector_time_us(dict(hw.vector_peaks_tflops))
+                    r = work.hbm_read_bytes / (hw.microarch.value.hbm_read_gbps * 1000)
+                    w = work.hbm_write_bytes / (hw.microarch.value.hbm_write_gbps * 1000)
+                    elapsed_hbm = hbm_service_time(r, w, hw.microarch.value.hbm_rw_alpha)
+                    bound = program.lineage.theoretical_bound
+                    bound = replace(bound, compute_floor_us=elapsed_compute, hbm_floor_us=elapsed_hbm,
+                                    l_star_us=max(elapsed_compute, elapsed_hbm, bound.link_floor_us))
+                    program = replace(
+                        program, total_work=replace(
+                            work, hccl_bytes=program.total_work.hccl_bytes,
+                            extended=work.extended + program.total_work.extended,
+                        ),
+                        lineage=replace(program.lineage, theoretical_bound=bound),
+                        memory_delta=replace(memory, ub_peak_bytes=max(memory.ub_peak_bytes, ub_peak),
+                                             hbm_read_bytes=round(work.hbm_read_bytes),
+                                             hbm_write_bytes=round(work.hbm_write_bytes),
+                                             l2_miss_bytes=round(work.total_hbm_bytes)),
+                    )
                 else:
-                    stage_list.extend(_decode_waves(
+                    stage_list.extend(decode_waves(
                         spec, stage, units, hw, records=(stage.stage_role is StageRole.RECURRENT_VERIFY),
                     ))
             else:
@@ -575,91 +545,6 @@ _KDA_MTE3_STARTUP_CYCLES = 40
 _KDA_INPUT_DMA_COUNT = 5
 
 
-def _copy_stage(name: str, work: ResourceWorkTerms, pipe: PipeName, owners: tuple[int, ...]) -> LeafStageSpec:
-    return LeafStageSpec(name, work, placement=(PipePlacement(pipe, owners),))
-
-
-def _decode_waves(
-    spec: RecurrentKernelSpec, stage: LeafStageSpec, units: tuple[int, ...], hw: ResolvedHardwareEnv,
-    *, records: bool = False,
-) -> tuple[LeafStageSpec, ...]:
-    """Place one head task per AIV and retain each ragged cohort's service width."""
-    replay = spec.variant == "recover_ssm_commit"
-    if spec.gdn.present:
-        heads, dk, dv = spec.gdn.value.hv, spec.gdn.value.dk, spec.gdn.value.dv
-        warm, save = spec.gdn.value.use_initial_state, spec.gdn.value.output_final_state
-    elif spec.kda.present:
-        heads, dk, dv = spec.kda.value.heads, spec.kda.value.dk, spec.kda.value.dv
-        warm, save = spec.kda.value.has_initial_state, spec.kda.value.inplace_final_state
-    else:
-        raise ValueError("recurrent_decode_geometry_missing")
-    rows = _active_rows(spec, warm or replay)
-    if replay:
-        rows = tuple((length, True) for length, _ in rows)
-    head_tokens = heads * sum(length for length, _ in rows)
-    state_per_head = _supply_bytes(heads * dk * dv, spec.state_dtype) / heads
-    input_state = heads * sum(initial for _, initial in rows) * state_per_head
-    checkpoint_per_token = save and spec.speculative.present and not (records or replay)
-    terminal_state = replay or (save and not records and not checkpoint_per_token)
-    terminal_write = len(rows) * heads * state_per_head if terminal_state else 0
-    input_per_token = (stage.work.hbm_read_bytes - input_state) / head_tokens
-    kda_records = records and spec.kda.present
-    terminal_output = _supply_bytes(dv, spec.dtype) if kda_records else 0
-    output_rows = head_tokens - len(rows) * heads if kda_records else head_tokens
-    output_bytes = stage.work.hbm_write_bytes - terminal_write - len(rows) * heads * terminal_output
-    output_per_token = output_bytes / output_rows if output_rows else 0
-    # Replay scales the initial state once before applying the accepted prefix.
-    replay_init_ops = 2 * dk * dv if replay else 0
-    ops_per_token = (stage.work.total_aiv_ops - len(rows) * heads * replay_init_ops) / head_tokens
-    arch22_kda = hw.soc_arch == "A3" and spec.variant == "kda_recurrent_decode" and spec.kda.present
-    alu_rate = hw.primitive_band("P07_vec_alu", "vec_alu_ops_per_s_per_aiv").value_or(0.0) if arch22_kda else 0.0
-    reduce_rate = hw.primitive_band("P09_vec_reduce_cast", "vec_reduce_ops_per_s_per_aiv").value_or(0.0) if arch22_kda else 0.0
-    load_rate = hw.primitive_band("P01_datacopy", "mte2_aiv_hit_bytes_per_s_per_core").value_or(0.0) if arch22_kda else 0.0
-    store_rate = hw.primitive_band("P04_mte3_store", "mte3_store_bytes_per_s_per_aiv").value_or(0.0) if arch22_kda else 0.0
-
-    def state_transfer(name: str, direction: Literal["read", "write"], owners: tuple[int, ...]) -> LeafStageSpec:
-        amount = len(owners) * state_per_head
-        reading = direction == "read"
-        pipe: PipeName = "mte2_aiv" if reading else "mte3"
-        rate = load_rate if reading else store_rate
-        copy = _copy_stage(name, _copy_work(amount, 0) if reading else _copy_work(0, amount), pipe, owners)
-        return replace(copy, caps=(PipeCapTerm(pipe, rate / 1000, "per_aiv"),)) if rate else copy
-
-    stages = []
-    aiv_count = len(units)
-    for start in range(0, len(rows) * heads, aiv_count):
-        no = start // aiv_count
-        wave = tuple(rows[task // heads] for task in range(start, min(start + aiv_count, len(rows) * heads)))
-        owners = units[:len(wave)]
-        warm_owners = tuple(owner for owner, (_, initial) in zip(owners, wave, strict=True) if initial)
-        if warm_owners:
-            stages.append(state_transfer(f"{stage.stage_id}.{no}.state_load", "read", warm_owners))
-        previous = 0
-        for end in sorted({length for length, _ in wave}):
-            active = tuple(owner for owner, (length, _) in zip(owners, wave, strict=True) if length > previous)
-            tokens = (end - previous) * len(active)
-            prefix = f"{stage.stage_id}.{no}.{previous}"
-            stages.append(_copy_stage(f"{prefix}.input", _copy_work(tokens * input_per_token, 0), "mte2_aiv", active))
-            ops = tokens * ops_per_token + (len(active) * replay_init_ops if previous == 0 else 0)
-            caps: tuple[PipeCapTerm, ...] = ()
-            if alu_rate > 0 and reduce_rate > 0:
-                dot_reductions = 2 * tokens * dv * (dk - 1)
-                service_s = (ops - dot_reductions) / alu_rate + dot_reductions / reduce_rate
-                caps = (PipeCapTerm("aiv", ops * len(active) / (service_s * 1000)),)
-            stages.append(LeafStageSpec(
-                f"{prefix}.update", ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", ops),)),
-                caps=caps, placement=(PipePlacement("aiv", active),),
-            ))
-            final_rows = sum(length == end for length, _ in wave) if kda_records else 0
-            output = (tokens - final_rows) * output_per_token + final_rows * terminal_output
-            if output:
-                stages.append(_copy_stage(f"{prefix}.output", _copy_work(0, output), "mte3", active))
-            previous = end
-        if terminal_state:
-            stages.append(state_transfer(f"{stage.stage_id}.{no}.checkpoint", "write", owners))
-    return tuple(stages)
-
-
 def _native_kda_decode(
     op: PhysicalKernelOp, hw: ResolvedHardwareEnv, units: tuple[int, ...],
 ) -> tuple[tuple[LeafStageSpec, ...], tuple[SyncEdge, ...]]:
@@ -668,11 +553,11 @@ def _native_kda_decode(
     if not isinstance(spec, RecurrentKernelSpec):
         raise ValueError("recurrent_decode_geometry_missing")
     p = spec.kda.value
-    requests = _active_rows(spec, p.has_initial_state)
-    state = _supply_bytes(p.dk * p.dv, spec.state_dtype)
-    act = _supply_bytes(1, spec.dtype)
-    beta = _supply_bytes(1, p.beta_dtype)
-    gate = _supply_bytes(1, p.gate_dtype)
+    requests = active_rows(spec, p.has_initial_state)
+    state = supply_bytes(p.dk * p.dv, spec.state_dtype)
+    act = supply_bytes(1, spec.dtype)
+    beta = supply_bytes(1, p.beta_dtype)
+    gate = supply_bytes(1, p.gate_dtype)
     indexed = bool(spec.speculative.present or any(
         port.port_name == "ssm_state_indices" for port in op.input_ports
     ))
@@ -685,7 +570,6 @@ def _native_kda_decode(
     store_rate = store_rate_band.value if store_rate_band.found else None
     vector_rate_band = hw.primitive_band("P07_vec_alu", "vec_alu_ops_per_s_per_aiv")
     vector_rate = vector_rate_band.value if vector_rate_band.found else None
-    envelope = (hw.dispatch_envelope.value if hw.dispatch_envelope.present else None)
     arch = hw.microarch.value
     cycle_ms = 1000 / arch.nominal_clock_hz if arch.nominal_clock_hz else 0.0
     cold_read_ms = _KDA_DRAM_READ_CYCLES * cycle_ms
@@ -702,16 +586,16 @@ def _native_kda_decode(
         predict_issues = _KDA_K_FIRST_PREDICT_ISSUES
         update_issues = _KDA_K_FIRST_UPDATE_ISSUES + _KDA_K_FIRST_CAST_ISSUES * low_precision_state
     coefficient_ops, predict_ops, update_ops = p.native_decode_step_work()
-    stages = [LeafStageSpec("kda_dispatch", latency_ms=envelope.aiv_first_issue_ms, keep_empty=True, stage_role=StageRole.LAUNCH)] if envelope else []
+    stages: list[LeafStageSpec] = []
     edges: list[SyncEdge] = []
 
     def copy(
         name: str, amount: int, pipe: Literal["mte2_aiv", "mte3"], owners: tuple[int, ...],
         rate: float | None, latency_ms: float,
     ) -> LeafStageSpec:
-        work = _copy_work(amount, 0) if pipe == "mte2_aiv" else _copy_work(0, amount)
+        work = copy_work(amount, 0) if pipe == "mte2_aiv" else copy_work(0, amount)
         caps = (PipeCapTerm(pipe, rate * len(owners) / 1000),) if rate else ()
-        return replace(_copy_stage(name, work, pipe, owners), caps=caps, latency_ms=latency_ms)
+        return replace(copy_stage(name, work, pipe, owners), caps=caps, latency_ms=latency_ms)
 
     def vector(name: str, work: ResourceWorkTerms, owners: tuple[int, ...]) -> LeafStageSpec:
         placement = (PipePlacement("aiv", owners), *(PipePlacement(term.pipe, owners) for term in work.extended))
@@ -745,7 +629,7 @@ def _native_kda_decode(
             edges.extend(SyncEdge(source, load.stage_id) for source in ready)
             stages.append(load)
             ready = (load.stage_id,)
-        aux = (p.has_a_log + p.dk * p.has_dt_bias) * _supply_bytes(1, "fp32") if p.use_gate_in_kernel else 0
+        aux = (p.has_a_log + p.dk * p.has_dt_bias) * supply_bytes(1, "fp32") if p.use_gate_in_kernel else 0
         if aux:
             load = copy(f"{prefix}.gate_parameters", len(owners) * aux, "mte2_aiv", owners, load_rate,
                         load_issue_ms + cold_read_ms + mutex)
@@ -820,8 +704,8 @@ def _native_kda_decode(
 
 
 def _native_kda_ub_bytes() -> int:
-    fp32 = _supply_bytes(1, "fp32")
-    bf16 = _supply_bytes(1, "bf16")
+    fp32 = supply_bytes(1, "fp32")
+    bf16 = supply_bytes(1, "bf16")
     window_elems = _KDA_INPUT_WINDOW * KDA_NATIVE_DECODE_DIM
     state = _KDA_STATE_BANKS * KDA_NATIVE_DECODE_DIM**2 * fp32
     inputs = 2 * (window_elems * (_KDA_ACTIVATION_QUEUES * bf16 + fp32)
@@ -843,12 +727,12 @@ def _state_transfers(
         raise ValueError(f"recurrent_state_transfer_requires_fabric_tier:{group.fabric_tier}")
     rank = op.occurrence_key[2]
     route = resolve_fabric_route(hw, group, local_die=rank)
-    tier_name = route.tier.tier
+    tier_name: str = route.tier.tier
     tx_flows: list[DirectedPeerFlow] = []
     rx_flows: list[DirectedPeerFlow] = []
     for item in transfers:
         route_key, port = item.route, item.port
-        if (route_key.src_die == route_key.dst_die or route_key.fabric_tier != tier_name
+        if (route_key.src_die == route_key.dst_die or str(route_key.fabric_tier) != tier_name
                 or route_key.src_die not in group.ranks or route_key.dst_die not in group.ranks
                 or type(item.byte_count) is not int or item.byte_count <= 0
                 or route_key.port_or_rail_id != port.port_or_rail_id):
@@ -887,6 +771,6 @@ RECURRENT_DESCRIPTOR = LeafKernelDescriptor(
         cann_symbols.ChunkGatedDeltaRule, cann_symbols.RecurrentGatedDeltaRule, "ChunkKdaFwd", "RecurrentKda",
         "triton_chunk_kda", "_commit_gdn_state_kernel", "_gdn_recoverssm_verify_kernel", KDA_RECOVER_SSM_VERIFY,
         "gdn_recoverssm_commit", "gdn_recoverssm_verify", "kda_recoverssm_commit", "kda_recoverssm_verify", "ssm_state_commit",
-    }) | _GDN_STANDALONE_IMPLEMENTATIONS | _RECURRENT_TRITON_IDS,
+    }) | GDN_STANDALONE_IMPLEMENTATIONS | _RECURRENT_TRITON_IDS,
     kernel=RecurrentLeaf(), declared_feature_flags=TRITON_BUFFER_FEATURE_FLAGS, supports_periodic_waves=True,
 )

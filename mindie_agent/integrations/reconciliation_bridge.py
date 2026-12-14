@@ -817,7 +817,12 @@ def install_reconciliation_runtime() -> Callable[[Namespace], dict[str, object]]
                     if padded_decode_batch is not None else case.runtime.decode_cudagraph_capture_request_sizes,
                 )
                 if metadata.spec_method in {"dflash", "dflash2", "dspark"}:
-                    runtime = replace(runtime, metadata=(*runtime.metadata, ("draft_capture_bucket", queries)))
+                    runtime = replace(
+                        runtime,
+                        speculative_input=replace(
+                            runtime.speculative_input, draft_capture_bucket=Slot.of(queries),
+                        ),
+                    )
                 case = replace(case, runtime=runtime)
             elif capture_mode == "aclgraph_piecewise" and (geometry is not None or padded_decode_batch is not None):
                 case = replace(case, runtime=replace(case.runtime, piecewise_capture_keys=(queries,)))

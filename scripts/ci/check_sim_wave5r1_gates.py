@@ -46,10 +46,9 @@ MCP = "mindie_agent/mcp/"
 EVALUATOR = SIM + "hub/evaluator.py"
 PHYSICAL_PLAN = SIM + "ir/physical_plan.py"
 SPINE = SIM + "hub/spine.py"
-ORACLE = SIM + "rewrite/oracle.py"
 SURFACES = (SIM + "export/xlsx_summary.py", SIM + "public/reporting.py")
-SURFACE_DIRS = (*(SIM + part + "/" for part in ("cli", "public", "export", "optimization")), MCP)
-PURE_DIRS = tuple(SIM + part + "/" for part in ("ir", "hub", "rewrite", "prediction"))
+SURFACE_DIRS = (*(SIM + part + "/" for part in ("cli", "public", "export", "modeling")), MCP)
+PURE_DIRS = tuple(SIM + part + "/" for part in ("ir", "hub", "modeling", "prediction"))
 REPLAY_METADATA = frozenset({"_PROJECTIONS", "plan_projection_metadata"})
 RECEIPTS = frozenset({"EvaluatedOriginReceipt", "VerifiedLogicalProgram"})
 SEALS = frozenset({"plan_sha256", "physical_plan_sha256", "receipt_sha256"})
@@ -367,14 +366,7 @@ def single_receipt(source: Source):
             )
         ):
             yield source.issue(SINGLE_RECEIPT, node, "replacement of receipt evidence or a sealed digest")
-        if source.calls(node, "_report") and (
-            source.path.startswith(SIM + "optimization/") or (
-                source.path == ORACLE and any(
-                    isinstance(parent, FUNCTION) and parent.name == "finalize_plan"
-                    for parent in ancestors(source, node)
-                )
-            )
-        ):
+        if source.calls(node, "_report") and source.path.startswith(SIM + "modeling/"):
             yield source.issue(SINGLE_RECEIPT, node, "parallel pricing through _report")
 
 

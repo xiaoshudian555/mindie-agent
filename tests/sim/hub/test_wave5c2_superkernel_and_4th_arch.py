@@ -54,7 +54,6 @@ from mindie_agent.sim.reconciliation.projection import project_expected_kernel
 from mindie_agent.sim.schema.abi import AbiCatalogSnapshot, AbiQueryKey, AbiShapeConstraints
 from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
 from mindie_agent.sim.schema.step import StepRequest
-from mindie_agent.sim.templates.contracts import UbAdmissionReceipt
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
@@ -140,7 +139,7 @@ def test_verified_superkernel_runs_a_single_occurrence_with_terminal_dcci(region
     for selectors in ((".*",), ()):
         declaration = replace(region, dcci_after_kernel_end=Slot.of(selectors))
         abi = resolver.resolve_superkernel(region=declaration, core_type=core, hw=hw, snapshot=snapshot, query=query)
-        op = replace(ordinary, family=SUPERKERNEL_FAMILY, abi_binding=abi)
+        op = replace(ordinary, family=SUPERKERNEL_FAMILY, abi_binding=abi, region_members=(ordinary,))
         region_program = seal_superkernel_region(
             op, hw, (phase,), dcci_writeback_bytes=Slot.of(64) if selectors else EMPTY_SLOT,
         )
@@ -326,8 +325,6 @@ def test_fourth_arch_grounds_symbols_and_compiles_through_public_entry_point():
         routed_receipt = evaluate_physical_plan(routed_plan)
         assert any(row.family == "grouped_gemm" and row.aclnn_symbol == "aclnnGroupedMatmulV4"
                    for row in routed_receipt.kernels)
-        ub = UbAdmissionReceipt("w10-region", _FOURTH_ARCH, "tier1_shipping_abi", "resident_1pass", 64, 128, True)
-        assert ub.soc_arch == _FOURTH_ARCH
     finally:
         unregister_abi_snapshot(_FOURTH_ARCH)
     assert resolve_operator_kernel_binding(

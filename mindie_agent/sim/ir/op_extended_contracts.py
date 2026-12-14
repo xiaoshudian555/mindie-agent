@@ -223,7 +223,6 @@ class MatrixExecutionDeclaration:
 
 @dataclass(frozen=True, slots=True)
 class Mc2RoutingDeclaration:
-    """Rank-local dispatch or combine protocol inputs and directed peer payloads."""
     width: Slot[int] = EMPTY_SLOT
     experts: Slot[int] = EMPTY_SLOT
     ep: Slot[int] = EMPTY_SLOT
@@ -247,6 +246,7 @@ class Mc2RoutingDeclaration:
     uniform_payload_bytes: Slot[float] = EMPTY_SLOT
     kind: Slot[Literal["dispatch", "combine"]] = EMPTY_SLOT
     dispatch_quant: Slot[Literal["none", "mx", "per_token_int8"]] = EMPTY_SLOT
+    comm_quant_mode: Slot[int] = EMPTY_SLOT
     route_matrix: tuple[tuple[int, ...], ...] = ()
     route_matrix_bytes: tuple[tuple[float, ...], ...] = ()
     source_token_mask: Slot[tuple[int, ...]] = EMPTY_SLOT
@@ -260,7 +260,8 @@ class Mc2RoutingDeclaration:
             "payload_basis": encode(self.payload_basis), "moe_expected_pairing": encode(self.moe_expected_pairing),
             "source_assignments": encode(self.source_assignments), "received_assignments": encode(self.received_assignments),
             "source_tokens": encode(self.source_tokens), "valid_source_tokens": encode(self.valid_source_tokens),
-            "uniform_payload_bytes": encode(self.uniform_payload_bytes), "kind": encode(self.kind), "dispatch_quant": encode(self.dispatch_quant),
+            "uniform_payload_bytes": encode(self.uniform_payload_bytes), "kind": encode(self.kind),
+            "dispatch_quant": encode(self.dispatch_quant), "comm_quant_mode": encode(self.comm_quant_mode),
             "route_matrix": encode(self.route_matrix), "route_matrix_bytes": encode(self.route_matrix_bytes), "source_token_mask": encode(self.source_token_mask),
         }
 

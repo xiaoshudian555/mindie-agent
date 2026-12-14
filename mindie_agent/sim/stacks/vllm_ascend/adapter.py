@@ -77,7 +77,10 @@ from mindie_agent.sim.hub.abi_resolver import (
     resolve_abi_registry,
 )
 from mindie_agent.sim.hub.feature_resolver import model_uses_sfa_sparse
-from mindie_agent.sim.hub.hardware_env import primitive_calibration_target
+from mindie_agent.sim.hub.hardware_env import (
+    decode_hccl_expansion_mode,
+    primitive_calibration_target,
+)
 from mindie_agent.sim.ir.comm_group_algebra import validate_fine_grained_tp_groups
 from mindie_agent.sim.ir.feature_plan import EngineFeatureEssenceIR
 from mindie_agent.sim.ir.stack_protocol import EMPTY_LAUNCH_RUNTIME, LaunchPlan, LaunchRuntimeByRole
@@ -87,9 +90,14 @@ from mindie_agent.sim.primitives.loader import (
     bind_loaded_primitive_table,
     bind_primitive_table,
 )
-from mindie_agent.sim.schema.case import ProviderPackageDeclaration, Software
+from mindie_agent.sim.schema.case import (
+    ProviderPackageDeclaration,
+    RuntimeShardingOverrides,
+    RuntimeSpeculativeInput,
+    Software,
+)
 from mindie_agent.sim.schema.checkpoint import CheckpointQuantMap
-from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.common import ModelingError, UnsupportedDcpError, dtype_bytes
 from mindie_agent.sim.schema.datapath import datapath_for_die
 from mindie_agent.sim.schema.hardware import Hardware
 from mindie_agent.sim.schema.json_wire import (
@@ -161,8 +169,10 @@ from .capability_catalog import (
 from .checkpoint_registry import (
     QWEN4_EXP_ARCHITECTURES,
     QWEN4_EXP_MODEL_TYPES,
+    RC1_UNPREFIXED_EMBEDDING_ARCHITECTURES,
 )
 from .config_solver import (
+    DCP_REJECTION_REASON,
     AscendConfigContext,
     AscendConfigEnvironment,
     AscendModelFacts,
@@ -185,7 +195,6 @@ from .profiles import (
     FUSED_MC2_DISABLED,
     FUSED_MC2_MEGAMOE_ROUTED,
     VLLM_ASCEND_STACK_ID,
-    _model_label,
     default_checkpoint_repo,
     extract_model_capabilities,
     gqa_c8_quantization,
@@ -569,7 +578,7 @@ def _solve_additional_config(
             supports_mla=model.mla.present or model.attention == "mla" or any(layer.attention == "mla" for layer in model.layer_plans),
             sparse_index_topk=topk or None,
             sfa_sparse=model_uses_sfa_sparse(model),
-            paired_sfa=_model_label(model.metadata, "cache_allocator") == "paired_sfa",
+            paired_sfa=model.cache_policy.cache_allocator == "paired_sfa",
             compressed_index=any(layer.compress_ratio > 0 for layer in model.layer_plans),
             kpool_indexer=any(layer.index_kpool > 1 for layer in model.layer_plans),
             kv_heads=model.num_kv_heads,
@@ -623,7 +632,10 @@ def _solve_additional_config(
     if isinstance(result, ConfigCapabilityGap):
         raise ModelingError(f"ascend_config_capability_gap:{result.stage}:{result.package}:{result.detail}")
     if isinstance(result, RejectedConfigError):
-        raise ModelingError(f"ascend_config_rejected:{result.stage}:{result.error_type}:{result.detail}")
+        reason = f"ascend_config_rejected:{result.stage}:{result.error_type}:{result.detail}"
+        if result.detail == DCP_REJECTION_REASON:
+            raise UnsupportedDcpError(reason)
+        raise ModelingError(reason)
     return result
 
 
@@ -1265,7 +1277,12 @@ def _mla_preprocess_mode(
         )
         prolog |= weight_quant in {"bf16", "bfloat16"} and is_consumer and not is_int8_kv
         prolog &= plan.mla_do_rope or pcp <= 1
-        mlapo = plan.mla_do_rope and weight_quant == "w8a8" and enable_mlapo and not is_int8_kv
+        # The sparse static path calls csrc/mla_preprocess, not the dense
+        # cann_ops_transformer prolog. build_aclnn.sh omits it for Ascend950.
+        mlapo = (
+            hw == "A3" and plan.mla_do_rope and plan.qk_rope_head_dim == 64
+            and weight_quant == "w8a8" and enable_mlapo and not is_int8_kv
+        )
     else:
         prolog = strided and not fa_quant and pcp <= 1
         mlapo = (fa_quant or enable_mlapo) and not strided and pcp <= 1 and phase in {"decode", "draft"}
@@ -1914,7 +1931,7 @@ _MQSMLA_ROPE_DIM = 64
 
 
 def _model_uses_mqsmla_dsl_formats(model: ModelSpec, *, requested_kv_dtype: str = "") -> bool:
-    if not is_wire_null(_fact_value(model.metadata, "cache_representations")):
+    if model.cache_policy.cache_representations:
         window, compressed = (cache_format(model, region) for region in ("window", "compressed_kv"))
         return (window, compressed) == _MQSMLA_DSL_FORMATS
     if requested_kv_dtype.strip().lower() in {"bf16", "bfloat16"}:
@@ -1970,7 +1987,7 @@ def _select_mqsmla_binding(
     else:
         req_kv = _option_text(eff_opts, "kv_cache_dtype") if eff_opts is not None else ""
         is_bf16_kv = req_kv.strip().lower() in {"bf16", "bfloat16"} or (
-            is_wire_null(_fact_value(model.metadata, "cache_representations"))
+            not model.cache_policy.cache_representations
             and str(model.kv_dtype or "").strip().lower() in {"bf16", "bfloat16"}
         ) or (window == _MQSMLA_BF16_FORMAT and compressed == _MQSMLA_BF16_FORMAT)
         if is_weighted_pool and is_bf16_kv:
@@ -1981,7 +1998,7 @@ def _select_mqsmla_binding(
             if is_bf16_kv:
                 return EMPTY_SLOT
             if (
-                not is_wire_null(_fact_value(model.metadata, "cache_representations"))
+                model.cache_policy.cache_representations
                 and is_wire_null(_packed_scale_type(window, compressed))
                 and (window, compressed) != _MQSMLA_DSL_FORMATS
             ):
@@ -2270,7 +2287,7 @@ def _resolve_kv_and_index_block_sizes(
         else wire_integer(profile, "invalid_kv_block_size") if profile and not is_wire_null(profile)
         else DEFAULT_KV_BLOCK_SIZE
     )
-    if _model_label(model.metadata, "cache_allocator") == "paired_sfa" and (
+    if model.cache_policy.cache_allocator == "paired_sfa" and (
         is_wire_null(declared) or resolved_kv_block == VLLM_ASCEND_INDEX_KERNEL_BLOCK_SIZE
     ):
         from mindie_agent.sim.catalog.paired_sfa import minimum_block_size
@@ -2279,8 +2296,10 @@ def _resolve_kv_and_index_block_sizes(
             model,
             proposals=eff_k,
             runtime=Slot.of(Software(
-                parallel=parallel, recover_ssm=recover_ssm,
-                metadata=tuple(requested_options.items()),
+                parallel=parallel,
+                recover_ssm=recover_ssm,
+                sharding_overrides=RuntimeShardingOverrides.from_mapping(requested_options),
+                speculative_input=RuntimeSpeculativeInput.from_mapping(requested_options),
             )),
             kernel_block_size=Slot.of(VLLM_ASCEND_INDEX_KERNEL_BLOCK_SIZE),
             base_block_size=resolved_kv_block,
@@ -2553,7 +2572,7 @@ class VllmAscendStackAdapter:
             _option_text(requested_options, "kv_cache_dtype", _option_text(tut_flags, "kv_cache_dtype")),
             hw,
         )
-        sfa_sparse = model_uses_sfa_sparse(model) or _model_label(model.metadata, "cache_allocator") == "paired_sfa"
+        sfa_sparse = model_uses_sfa_sparse(model) or model.cache_policy.cache_allocator == "paired_sfa"
         if (parallel.cp > 1 and sfa_sparse
                 and requested_options.get("enable_sfa_dcp_sharded_indexer") is False and parallel.cp not in {
             parallel.pcp, parallel.tp * parallel.pcp,
@@ -2614,10 +2633,13 @@ class VllmAscendStackAdapter:
         capture_rule, pd_mode, pd_transport = _resolve_capture_and_pd_options(
             requested_options, track=track, role_norm=role_norm, eff_k=eff_k, draft_eager=draft_eager,
         )
-        raw_config = requested_options.get("additional_config")
-        raw_additional = JsonNull.NULL if raw_config is None else raw_config
-        explicit_additional = not is_wire_null(raw_additional)
-        additional: JsonObject = wire_mapping(raw_additional, "additional_config") if explicit_additional else {}
+        additional: JsonObject = {}
+        explicit_additional = False
+        for extra_key in ("stack_extra_config", "additional_config"):
+            raw_entry = requested_options.get(extra_key)
+            if raw_entry is not None and not is_wire_null(raw_entry):
+                explicit_additional = True
+                additional.update(wire_mapping(raw_entry, extra_key))
         if not explicit_sp.present and (
             additional.get("enable_flashcomm1") is True
             or _option_text(launch_env, "VLLM_ASCEND_ENABLE_FLASHCOMM1").strip().lower() in {"1", "true"}
@@ -2774,17 +2796,30 @@ class VllmAscendStackAdapter:
             hardware, model, track=track, eff_mso=eff_mso, has_comm=has_comm,
         )
         coll_dict = shipping_collective_policy(hw, role=Slot.of(role_norm), model=Slot.of(model)).value_or({})
-        expansion = _option_text(requested_options, "hccl_op_expansion_mode") or _option_text(launch_env, "HCCL_OP_EXPANSION_MODE")
-        mode = str(expansion).strip().upper()
-        if mode not in {"", "UNSPECIFIED"}:
-            if mode == "AICPU":
-                mode = "AI_CPU"
+        raw_expansion: str | int | None = None
+        for src_map, key in (
+            (requested_options, "hccl_op_expansion_mode"),
+            (requested_options, "hcclOpExpansionMode"),
+            (launch_env, "HCCL_OP_EXPANSION_MODE"),
+            (launch_env, "hcclOpExpansionMode"),
+        ):
+            cand = src_map.get(key)
+            if isinstance(cand, (str, int)) and not isinstance(cand, bool) and str(cand).strip():
+                raw_expansion = cand
+                break
+        if raw_expansion is not None and str(raw_expansion).strip().upper() not in {"", "UNSPECIFIED", "0"}:
+            mode, forced_only = decode_hccl_expansion_mode(raw_expansion, hw)
             if (hw, mode) != ("a2", "HOST_TS"):
                 mode = parse_runtime_env_semantics(
                     {"HCCL_OP_EXPANSION_MODE": mode}, soc_arch=hw,
                 ).hccl_op_expansion_mode
-            coll_dict.update(process_env_mode=mode, executor=mode.lower(),
-                             oneshot_active=mode in {"AIV", "CCU_SCHED", "CCU_MS"})
+            coll_dict.update(
+                process_env_mode=mode,
+                executor=mode.lower(),
+                oneshot_active=mode in {"AIV", "CCU_SCHED", "CCU_MS"},
+                provenance="env_explicit",
+                forced_only=forced_only,
+            )
         resolved_kv_block, resolved_idx_kblock = _resolve_kv_and_index_block_sizes(
             model,
             parallel,
@@ -2887,6 +2922,15 @@ class VllmAscendStackAdapter:
                     **({"g_proj_tp": fine.gproj_tensor_parallel_size}
                        if _SCOPED_TP_FIELDS["g_proj_tp"] in fine_input else {}),
                 }
+                # The configured DP group is still created. A constructor that
+                # omits prefix does not enter the token-exchange path in
+                # _resolve_vocab_parallel_plan, so just the base TP axis remains.
+                if fine.embedding_tensor_parallel_size > 1 and stack_revision == StackReleasePin.ASCEND_V0340RC1.value:
+                    architectures = _fact_value(model.catalog_facts, "architectures")
+                    if isinstance(architectures, (tuple, list)) and any(
+                        isinstance(name, str) and name in RC1_UNPREFIXED_EMBEDDING_ARCHITECTURES for name in architectures
+                    ):
+                        scoped_widths["embedding_tp"] = 1
                 effective_mechanisms.append(("scoped_tp_config", project_json(scoped_widths)))
                 placements: JsonObject = {
                     _SCOPED_LINEAR_ROLES[key].value: width for key, width in scoped_widths.items()
@@ -2941,7 +2985,7 @@ class VllmAscendStackAdapter:
                 ("mla.g", "g_proj"), ("mla.o", "o_proj"),
                 ("indexer.wk", "indexer.wk"), ("indexer.weights", "indexer.weights_proj"),
             )
-            paired_sfa = any(key == "cache_allocator" and value == "paired_sfa" for key, value in model.metadata)
+            paired_sfa = model.cache_policy.cache_allocator == "paired_sfa"
             mxfp_preset = checkpoint.model_quant_type in _SYNTHETIC_MXFP_PRESETS
             ignored = list(checkpoint.ignored_modules)
             for layer in model.layer_plans:

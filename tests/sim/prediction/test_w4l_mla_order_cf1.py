@@ -13,16 +13,24 @@ from __future__ import annotations
 from collections import Counter
 
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.public.sdk import compose_case, evaluate_step
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
+from mindie_agent.sim.public.api_support import compile_origin_step
+from mindie_agent.sim.public.sdk import compose_case
+from mindie_agent.sim.public.values import DeclarationValue
 from mindie_agent.sim.schema.step import StepRequest
 
 
-def _eval_plan(model: str, sku: str, options: dict[str, object], *, sequences: int = 4):
+def _eval_plan(
+    model: str, sku: str, options: dict[str, DeclarationValue], *, sequences: int = 4,
+) -> PhysicalKernelPlan:
     mode = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
     case = compose_case(model, sku, options={**options, "admission_mode": mode})
-    ev = evaluate_step(case, StepRequest(phase="decode", tokens=1, sequences=sequences, context=4096, scope="model", admission_mode=mode))
-    ev.physical_plan.validate_executable_abis()
-    return ev.physical_plan
+    request = StepRequest(
+        phase="decode", tokens=1, sequences=sequences, context=4096, scope="model", admission_mode=mode,
+    )
+    _, _, _, plan = compile_origin_step(case, request)
+    plan.validate_executable_abis()
+    return plan
 
 
 def test_mla_sibling_order_and_c8kv_rotary_split() -> None:

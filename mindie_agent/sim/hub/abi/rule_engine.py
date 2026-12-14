@@ -12,9 +12,9 @@
 
 [Role]
   Evaluate strongly typed ``AbiRule`` phases (``pre_observed``, ``post_observed``,
-  ``temp_legacy``, ``families``, ``moe``, ``grouped_moe``, ``qfa``, ``mla``,
-  ``gdn_prefill``), ``ideal_rules``, and ``kernel_expansion_rules`` over typed
-  ``AbiFactView`` traits, plus collective quant-mode binding and pin selection.
+  ``families``, ``moe``, ``grouped_moe``, ``qfa``, ``mla``, ``gdn_prefill``),
+  ``ideal_rules``, and ``kernel_expansion_rules`` over typed ``AbiFactView``
+  traits, plus collective quant-mode binding and pin selection.
 [Invariants]
   Strictly Layer 3 acyclic; total static typing (zero ``Any``/``cast``/``getattr``);
   zero imperative family branching ladders in Python; deterministic precedence.
@@ -356,8 +356,6 @@ _FACT_GETTERS: Mapping[str, Callable[[AbiFactView], FactValue]] = MappingProxyTy
     "activation_group_size": lambda fv: fv.call.source.activation_group_size.value_or(0),
     "activation_group_lt_out_last": lambda fv: bool(fv.query and fv.query.outputs and fv.query.outputs[0].shape and 0 < fv.call.source.activation_group_size.value_or(0) < fv.query.outputs[0].shape[-1]),
     "region_summary_phase": lambda fv: "verify" if fv.call.op.role == "verify" else "decode" if fv.call.decode else "prefill",
-    "temp_legacy_tag": lambda fv: fv.call.legacy_tag,
-    "temp_legacy_recurrent_tag": lambda fv: fv.call.legacy_tag.removeprefix("vllm_"),
     "has_query": lambda fv: fv.query is not None,
     "q_abi_id": lambda fv: fv.query.abi_id if fv.query else "",
     "q_motif": lambda fv: fv.query.graph_motif if fv.query else "",
@@ -457,16 +455,8 @@ def _delegate_mc2_protocol(fv: AbiFactView) -> CandidateOutcome | None:
     return None
 
 
-def _delegate_legacy_recurrent(fv: AbiFactView) -> CandidateOutcome | None:
-    tag = str(fv.get("temp_legacy_recurrent_tag"))
-    aliases = fv._spec.legacy_recurrent_aliases
-    stage = aliases[tag] if tag in aliases else fv.call.legacy_tag.rstrip("0123456789")
-    return _select_recurrent_stage(fv, stage)
-
-
 _DELEGATES: Mapping[str, Callable[[AbiFactView], CandidateOutcome | None]] = MappingProxyType({
     "mc2_protocol": _delegate_mc2_protocol,
-    "legacy_recurrent_stage": _delegate_legacy_recurrent,
     "kind_recurrent_stage": lambda fv: _select_recurrent_stage(fv, fv._kind.rstrip("0123456789")),
     "wy_transform_stage": lambda fv: _select_recurrent_stage(fv, "wy_transform"),
     "chunk_products_stage": lambda fv: _select_recurrent_stage(fv, "chunk_products"),
@@ -510,8 +500,7 @@ def select_candidates(
 ) -> CandidateOutcome:
     """Evaluate ordered declarative ABI candidate rules for one logical operator call."""
     fv = AbiFactView(call, query_binding.value if query_binding.present else None, spec)
-    phases = ("pre_observed", "post_observed", "temp_legacy", "families") if call.legacy_tag else ("pre_observed", "post_observed", "families")
-    for phase in phases:
+    for phase in ("pre_observed", "post_observed", "families"):
         by_kind, fallback = spec.indexed_rules[phase]
         hit = by_kind.get(fv._kind)
         if (result := _run_rule_list(hit if hit is not None else fallback, fv)) is not None:

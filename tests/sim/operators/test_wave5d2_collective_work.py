@@ -51,7 +51,11 @@ def test_ccu_allreduce_from_vector_norm_spec_has_no_aiv_floor():
         _standalone(hw, "allreduce", "HcclAllReduce", spec, ranks=2), DefaultLeafFamilyRegistry(),
     )
     leaf = CollectiveLeaf().build_program(op, hw)
-    assert leaf.total_work.total_aiv_ops == 16
+    # Each rank owns half of the 32-element reduction. CCU accounts for
+    # that arithmetic independently of AIV work and vector throughput.
+    assert sum(term.amount * runs for stage, runs in leaf.stage_runs() for term in stage.deliveries
+               if term.counter_id == "hccl_reduce_elements") == spec.width // 2
+    assert leaf.total_work.total_aiv_ops == 0
     assert all(stage.work.total_aiv_ops == 0 for stage, _ in leaf.stage_runs())
     row = _check_single_kernel_step(hw, op)
     assert row.vec_mfu == 0

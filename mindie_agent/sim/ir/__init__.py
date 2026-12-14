@@ -48,7 +48,6 @@ from .bindings import (
     parse_weight_format,
 )
 from .ceiling_ir import DualBoundCertificate as DualBoundCertificate
-from .ceiling_ir import PlanOptimizerCallback as PlanOptimizerCallback
 from .conservation import (
     BitAffineIndexMap,
     CommunicatorId,
@@ -507,7 +506,6 @@ __all__ = (
     "CacheOwnershipSpec",
     "DualBoundCertificate",
     "OpRef",
-    "PlanOptimizerCallback",
     "PortRef",
     "SlaRampSeries",
     "StepPlan",

@@ -17,10 +17,9 @@ from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, S
 from dataclasses import dataclass, replace
 from functools import partial
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Protocol, TypedDict, Unpack
+from typing import TYPE_CHECKING
 
 from mindie_agent.contracts.stage_e_admission import StackReleasePin
-from mindie_agent.sim.catalog.ops import vector_op
 from mindie_agent.sim.compose.bindings import binding_origin
 from mindie_agent.sim.ir import (
     ResolvedFeaturePlan,
@@ -29,11 +28,16 @@ from mindie_agent.sim.ir import (
     op_execution_contracts,
     op_extended_contracts,
 )
-from mindie_agent.sim.ir.bindings import NodeId, PortName, domain_id_text, parse_dtype_code
-from mindie_agent.sim.ir.domain_types import SymbolName, dtype_flop_entries
+from mindie_agent.sim.ir.bindings import (
+    DTypeCode,
+    NodeId,
+    PortName,
+    domain_id_text,
+    parse_dtype_code,
+)
+from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.feature_plan import CaptureSegmentKey
 from mindie_agent.sim.ir.graph_rewriter import PortRef, SubgraphRewriteSession
-from mindie_agent.sim.ir.leaf_specs import group_quant_work
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_domain_contracts import LogicalOpAttributes
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
@@ -41,52 +45,25 @@ from mindie_agent.sim.prediction import fusion_regions as fr
 from mindie_agent.sim.prediction.frontend import moe_ffn_rewrite as mfr
 from mindie_agent.sim.prediction.frontend import norm_quant_rewrite as nqr
 from mindie_agent.sim.prediction.frontend.mla_resource_fusion import _capture_segment_key_logical
-from mindie_agent.sim.prediction.frontend.shared_expert_builders import lower_shared_experts
+from mindie_agent.sim.prediction.frontend.shared_expert_builders import lower_shared_experts_logical
 from mindie_agent.sim.prediction.lowering import is_raw_eager
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.hardware import Hardware
-from mindie_agent.sim.schema.json_codec import FrozenJsonMapping, declared_field
+from mindie_agent.sim.schema.json_codec import FrozenJsonMapping
 from mindie_agent.sim.schema.json_wire import JsonValue
-from mindie_agent.sim.schema.operators import OpSpec, replace_input_ports
 from mindie_agent.sim.schema.stack import STACK_HOOKS, StackValue
 
 from . import rewrite_mhc_rules as mhc
-from .sharding import ffn_rules
-from .sharding.local_tp import tp_mc2_overlap_fusion
+from .sharding.local_tp import tp_mc2_overlap_fusion_logical
 
 if TYPE_CHECKING:
     from .frontend.software_bindings import Selection
 
-    class _ApplyMatrixWrapper(Protocol):
-        def __call__(
-            self, ops: Sequence[OpSpec], implementation: str, options: _MatrixWrapperOptions,
-            runtime: Software, /, *, local_tokens: int | None,
-        ) -> tuple[OpSpec, ...]: ...
-
-    class _ApplyMxMatrix(Protocol):
-        def __call__(
-            self, ops: Sequence[OpSpec], selection: Selection, /, *, local_tokens: int | None,
-        ) -> tuple[OpSpec, ...]: ...
-
 
 CaptureAssignment = tuple[bool | None, CaptureSegmentKey | None]
 CaptureState = dict[str, CaptureAssignment]
-_LoweringPass = Callable[[Sequence[OpSpec], str], Sequence[OpSpec]]
 _LogicalPass = Callable[[Sequence[LogicalOpNode], str], Sequence[LogicalOpNode]]
-_PostPassHook = Callable[[tuple[LogicalOpNode, ...], str, bool, bool], tuple[LogicalOpNode, ...]]
-_BeforeMoeHook = Callable[[tuple[LogicalOpNode, ...]], tuple[LogicalOpNode, ...]]
-_AfterPassesHook = Callable[[tuple[LogicalOpNode, ...], bool], tuple[LogicalOpNode, ...]]
-
-
-class _LoweringOptions(TypedDict, total=False):
-    passes: Mapping[str, _LoweringPass] | None
-    resource_fusion: bool
-    local_tokens: int | None
-    skip_passes: Collection[str]
-    preactivated: bool
-    machine: Hardware | Mapping[str, StackValue] | None
-    feature_plan: ResolvedFeaturePlan | None
 
 
 TORCH_COMPILE_PASSES = frozenset({"norm_quant", "activation_quant", "gmm_swiglu_quant", "moe_tail_residual"})
@@ -107,7 +84,6 @@ _SCALE_PORTS = frozenset({"activation_scales", "scale"})
 _NON_ACTIVATION_PORTS = frozenset({"activation_scales", "scale", "group_list"})
 _ROUTING_OUTPUT_PORTS = frozenset({"weights", "probs", "ids", "expert_idx", "inverse_indices", "group_list"})
 NO_WORK, LOCAL_REDUCTION_SHARDS, COMPLETE_LOCAL_REDUCTION = 0, 1, "complete_local"
-NO_PORTS: Mapping[str, str] = MappingProxyType({})
 
 
 class _MatrixWrapperOptions:
@@ -166,12 +142,13 @@ def _rewrite_outside_native_groups_logical(
     rebuilt = [fr.lookup_or(t_by_id, n.op_id, n) for n in nodes if n.op_id in t_by_id or n.op_id in excluded]
     seen = {n.op_id for n in rebuilt}
     rebuilt.extend(n for n in transformed if n.op_id not in seen)
-    aliased = [
-        replace(n, data_deps=deps, input_producers=prods) if deps != n.data_deps or prods != n.input_producers else n
-        for n in rebuilt
-        if (deps := tuple(dict.fromkeys(fr.lookup_or(rep_of, d, d) for d in n.data_deps))) is not None
-        and (prods := tuple((i, fr.lookup_or(rep_of, p, p), port) for i, p, port in n.input_producers)) is not None
-    ]
+    aliased: list[LogicalOpNode] = []
+    for n in rebuilt:
+        deps = tuple(dict.fromkeys((fr.lookup_or(rep_of, dep, dep) for dep in n.data_deps), False))
+        prods = tuple((i, fr.lookup_or(rep_of, p, p), port) for i, p, port in n.input_producers)
+        if deps != n.data_deps or prods != n.input_producers:
+            n = replace(n, data_deps=deps, input_producers=prods)
+        aliased.append(n)
     removed = {n.op_id for n in kept} - set(t_by_id)
     return tuple(nodes) if any(d in removed for n in aliased for d in n.data_deps) else tuple(aliased)
 
@@ -204,26 +181,14 @@ def _row_shape_logical(node: LogicalOpNode, shape: tuple[int, ...]) -> tuple[tup
     return shape, shape
 
 
-def _primary_output_name_logical(node: LogicalOpNode) -> str:
-    if node.ports.primary_output.present:
-        return node.ports.primary_output.value.value
-    if node.semantic_kind in {"quantize", "rmsnorm_quant", "add_rmsnorm_quant"}:
-        return "payload"
-    if node.semantic_kind in {"rmsnorm", "add_rmsnorm", "layernorm", "normalization"}:
-        return "norm"
-    return node.logical_outputs[0].name if node.logical_outputs else "output"
-
-
 def _select_node_output(node: LogicalOpNode | None, requested: str | None) -> tuple[TensorSpec | None, str]:
+    """Bind the quantizer to the actual SSA result, including a plain norm's output."""
     if node is None or not node.logical_outputs:
         return None, ""
-    if requested:
-        if (spec := fr.node_output_spec(node, requested)) is not None:
-            return spec, requested
-        if requested == (pname := _primary_output_name_logical(node)):
-            return node.logical_outputs[0], pname
-    first = node.logical_outputs[0]
-    return first, first.name if first.name != "output" else _primary_output_name_logical(node)
+    primary = node.ports.primary_output
+    port = requested or (primary.value.value if primary.present else "")
+    spec = fr.node_output_spec(node, port)
+    return (spec, spec.name) if spec is not None else (None, "")
 
 
 def _resolve_matmul_input_logical(
@@ -233,7 +198,7 @@ def _resolve_matmul_input_logical(
     if not node.data_deps and not (source_dtype or node.quant.input_format.present):
         raise ModelingError("activation_quantization_requires_typed_operand:" + node.op_id)
     grp_prod = operands.group_list_producer.value.value if operands.group_list_producer.present else ""
-    act_deps = tuple(d for d in node.data_deps if d != grp_prod)
+    act_deps = tuple(d for d in node.data_deps if d != grp_prod) or node.data_deps
     ports_by_dep: dict[str, list[str]] = {}
     for prod, port in (
         ((r.producer.value, r.port.value) for r in node.ports.input_bindings.value) if node.ports.input_bindings.present
@@ -248,8 +213,10 @@ def _resolve_matmul_input_logical(
 
     def _selected(dep_id: str) -> tuple[TensorSpec | None, str]:
         prod_n = by_id.get(dep_id)
-        dep_ports = fr.lookup_or(ports_by_dep, dep_id, ())
-        for p in (*(x for x in dep_ports if x not in _SCALE_PORTS), *dep_ports):
+        if dep_id not in ports_by_dep:
+            return _select_node_output(prod_n, None)
+        dep_ports = ports_by_dep[dep_id]
+        for p in sorted(dep_ports, key=_SCALE_PORTS.__contains__):
             if (res := _select_node_output(prod_n, p))[0] is not None:
                 return res
         return _select_node_output(prod_n, None)
@@ -277,7 +244,7 @@ def _resolve_matmul_input_logical(
     elif not joined and not payload_prod and len(act_deps) > 1 and (
         _PHASE_DEP.fullmatch(dep) or (node.role == "mixed" and domain_id_text(node.execution.matrix.value_or(op_extended_contracts.MatrixExecutionDeclaration()).quant_category) == "mla.o")
     ):
-        joined = all(by_id.get(d) is not None and bool(by_id[d].logical_outputs) for d in dict.fromkeys(act_deps))
+        joined = all(by_id.get(d) is not None and bool(by_id[d].logical_outputs) for d in dict.fromkeys(act_deps, False))
     strides: tuple[int, ...]
     state_key: tuple[Hashable, ...]
     if spec is None:
@@ -304,6 +271,8 @@ def _build_activation_quantizer_logical(
 ) -> LogicalOpNode:
     operands, src_low = node.execution.operands.value_or(op_extended_contracts.OperandExecutionDeclaration()), node.execution.lowering
     deps = node.data_deps[:operands.activation_concat_inputs.value_or(len(node.data_deps))]
+    if operands.group_list_producer.present and len(deps) > 1:
+        deps = tuple(dep for dep in deps if dep != operands.group_list_producer.value.value)
     lowering = op_execution_contracts.OpLoweringContract(
         structure_block=src_low.structure_block, structure_role=src_low.structure_role,
         native_kind=Slot.of(SymbolName("AscendQuantV2")) if static_per_tensor else EMPTY_SLOT,
@@ -319,17 +288,30 @@ def _build_activation_quantizer_logical(
     source = by_id.get(source_id)
     sp_view = source is not None and source.sharding.sequence_parallel.present and source.ports.materialization.text_or("") == "view"
     in_b = () if sp_view else (op_contracts.PortBindingRecord(NodeId(source_id), PortName(resolved.output_port)),)
-    in_spec = TensorSpec(resolved.output_port, resolved.logical_shape, parse_dtype_code(resolved.read_dtype), round(resolved.read_bytes))
-    out_specs = (
-        TensorSpec("payload", (shape_rows, cols), parse_dtype_code(output_dtype), round(expected_rows * cols * dtype_bytes(output_dtype))),
-        *(() if static_per_tensor else (TensorSpec("activation_scales", scale.shape or ((shape_rows,) if shape_rows else ()), parse_dtype_code(scale.format), round(scale.byte_count)),)),
+    source_shape = resolved.logical_shape
+    payload_shape: tuple[int, ...] = (shape_rows, cols)
+    native = src_low.native_implementation
+    if native.present and "TransposeQuantBatchMatMul" in native.value.native_kinds:
+        declared = native.value.inputs[0].shape.value
+        if math.prod(declared) != shape_rows * cols or declared[-1] != cols:
+            raise ModelingError(f"transpose_quant_activation_geometry:{node.op_id}")
+        source_shape = payload_shape = declared
+    in_spec = TensorSpec(resolved.output_port, source_shape, parse_dtype_code(resolved.read_dtype), round(resolved.read_bytes))
+    out_specs: tuple[TensorSpec, ...] = (
+        TensorSpec("payload", payload_shape, parse_dtype_code(output_dtype), round(expected_rows * cols * dtype_bytes(output_dtype))),
     )
+    if not static_per_tensor:
+        scale_shape = scale.shape or ((shape_rows,) if shape_rows else ())
+        out_specs += (TensorSpec("activation_scales", scale_shape, parse_dtype_code(scale.format), round(scale.byte_count)),)
     return LogicalOpNode(
         op_id=node.op_id + ".quantize", semantic_kind="quantize", layer_idx=node.layer_idx, role=node.role,
-        logical_inputs=() if sp_view else (in_spec,), logical_outputs=out_specs, data_deps=deps, control_deps=(),
+        logical_inputs=() if sp_view else (in_spec,), logical_outputs=out_specs, data_deps=deps, control_deps=node.control_deps,
         quant_role=src_low.structure_role.value if src_low.structure_role.present else "quantize",
         input_producers=() if sp_view else ((0, source_id, resolved.output_port),), logical_attrs=LogicalOpAttributes(),
-        ports=op_contracts.OpPortContract(primary_output=Slot.of(PortName("payload")), input_bindings=Slot.of(in_b) if in_b else EMPTY_SLOT),
+        ports=op_contracts.OpPortContract(
+            primary_output=Slot.of(PortName("payload")), input_bindings=Slot.of(in_b) if in_b else EMPTY_SLOT,
+            control_edges=node.ports.control_edges,
+        ),
         quant=quant_contract, capture=node.capture, stage=node.stage, requests=node.requests, stream=node.stream,
         source_boundary="kernel" if static_per_tensor else "",
         execution=op_execution_contracts.OpExecutionContract(
@@ -377,10 +359,19 @@ def activation_quantization_logical(
             node.data_deps, node.stage, node.role, node.layer_idx, node.requests, node.stream, rows, cols, compute_dt,
             source_dtype, resolved.read_dtype, output_dtype, scale, decl_exp.present, expected_rows, resolved.producer,
             resolved.output_port, resolved.strides, resolved.offset, resolved.storage_shape, resolved.state_key, resolved.read_bytes, is_static,
+            node.control_deps, node.ports.control_edges,
         )
         if node.stream in {"dsa_kv_stream", "dsa_indexer_aux"} and sig not in conversions:
-            ctrl = {e.predecessor.value for e in node.ports.control_edges.value_or(())}
-            primary_sig = (tuple(d for d in node.data_deps if d not in ctrl) if ctrl else node.data_deps, *sig[1:5], "", *sig[6:])
+            # dsa_v41.forward shares a main-stream quantization before the fork.
+            # A wait already dominated by the activation is redundant for this lookup
+            # only. Keep all declared waits on the auxiliary matmul.
+            edges = node.ports.control_edges.value_or(())
+            ctrl = {e.predecessor.value for e in edges} | set(node.control_deps)
+            source = by_id.get(resolved.producer)
+            redundant = source is not None and ctrl.issubset((*source.data_deps, source.op_id)) and all(e.kind == "control_deps" for e in edges)
+            waits = ((), EMPTY_SLOT) if redundant else sig[-2:]
+            deps = tuple(d for d in node.data_deps if d not in ctrl or d == resolved.producer) if redundant else node.data_deps
+            primary_sig = (deps, *sig[1:5], "", *sig[6:-2], *waits)
             if primary_sig in conversions:
                 sig = primary_sig
         if sig not in conversions:
@@ -392,13 +383,12 @@ def activation_quantization_logical(
         operands = node.execution.operands.value_or(op_extended_contracts.OperandExecutionDeclaration())
         part_cnt = operands.activation_concat_inputs.value_or(0)
         conv_deps = set(node.data_deps[:part_cnt]) if part_cnt else {old_prod}
-        ret_deps = tuple(dict.fromkeys((q_node.op_id, *(d for d in node.data_deps if d not in conv_deps))))
+        group_source = operands.group_list_producer.value.value if operands.group_list_producer.present else ""
+        retained = tuple(dep for dep in node.data_deps if dep not in conv_deps or dep == group_source)
+        ret_deps = tuple(dict.fromkeys((q_node.op_id, *retained), False))
         prod_id = NodeId(q_node.op_id)
-        new_b = (
-            *(b for b in node.ports.input_bindings.value_or(()) if b.producer.value not in conv_deps),
-            op_contracts.PortBindingRecord(prod_id, PortName("payload")),
-            *(() if is_static else (op_contracts.PortBindingRecord(prod_id, PortName("activation_scales")),)),
-        )
+        new_b = tuple(b for b in node.ports.input_bindings.value_or(()) if b.producer.value not in conv_deps)
+        new_b += tuple(op_contracts.PortBindingRecord(prod_id, PortName(t.name)) for t in q_node.logical_outputs)
         kept = [(i, p, port) for i, p, port in node.input_producers if p not in conv_deps]
         new_in = [node.logical_inputs[i] for i, _, _ in kept if i < len(node.logical_inputs)]
         new_pr = [(idx, p, port) for idx, (_, p, port) in enumerate(kept)]
@@ -439,7 +429,7 @@ def online_indexer_topk_logical(nodes: Sequence[LogicalOpNode], source_dtype: st
             logical_inputs=score.logical_inputs, input_producers=score.input_producers,
             ports=replace(topk.ports, input_bindings=score.ports.input_bindings),
             execution=fr.fold_fusion_execution_logical(topk, (score, topk), implementation="index_online_topk"),
-            quant=replace(topk.quant, output_format=Slot.of("int32")), provenance=topk.provenance.merged(score.provenance),
+            quant=replace(topk.quant, output_format=Slot.of(DTypeCode.INT32)), provenance=topk.provenance.merged(score.provenance),
         )))
     if not rewrites:
         return work
@@ -517,14 +507,19 @@ def insert_representations_logical(nodes: Sequence[LogicalOpNode], runtime: Soft
     return result, inserted
 
 
-def _resolve_runtime_arch_family(runtime: Software | None, machine: Hardware | Mapping[str, StackValue] | None = None) -> str:
+def _resolve_runtime_arch_family(
+    runtime: Software | None, machine: Hardware | Mapping[str, StackValue] | None = None,
+) -> str:
     cands: list[StackValue | None] = []
     if machine is not None:
-        cands.extend((machine.get("arch_family"), machine.get("architecture"), machine.get("sku")) if isinstance(machine, Mapping) else (machine.arch_family, machine.sku))
-    entries = runtime.metadata if runtime is not None else ()
-    cands.append(next(iter(declared_field(entries, "arch_family").entries), None))
-    if isinstance((va := declared_field(entries, "va_profile").value_or({})), Mapping):
-        cands.extend((va.get("hardware_arch"), va.get("sku")))
+        cands.extend(
+            (machine.get("arch_family"), machine.get("architecture"), machine.get("sku"))
+            if isinstance(machine, Mapping)
+            else (machine.arch_family, machine.sku)
+        )
+    if runtime is not None:
+        ctx = runtime.stack_context
+        cands.extend((ctx.target_arch, ctx.va_profile_hardware_arch, ctx.hardware_sku))
     for raw in cands:
         low = str(raw or "").strip().lower()
         if low in {"a5", "arch35", "dav_3510"} or low.startswith(("ascend950", "ascend910_95")):
@@ -536,16 +531,15 @@ def _resolve_runtime_arch_family(runtime: Software | None, machine: Hardware | M
     return ""
 
 
-def _fp32_residual_enabled(entries: Sequence[tuple[str, StackValue]]) -> bool:
-    report = declared_field(entries, "feature_track_report").value_or({})
-    if not isinstance(report, Mapping):
+def _fp32_residual_enabled(runtime: Software) -> bool:
+    report_slot = runtime.stack_context.feature_track_report
+    if not report_slot.present:
         return False
-    for k in ("active_mechanisms", "unmerged_pr_mechanisms"):
-        items = report.get(k)
-        if (isinstance(items, Sequence) and not isinstance(items, str)
-                and any(isinstance(m, Mapping) and (m.get("id") or m.get("mechanism_id")) == "fp32_residual_norm_fusion" for m in items)):
-            return True
-    return False
+    report = report_slot.value
+    return any(
+        entry.mechanism_id == "fp32_residual_norm_fusion"
+        for entry in (*report.active_mechanisms, *report.unmerged_pr_mechanisms)
+    )
 
 
 def _validate_hccl_arch_compatibility(runtime: Software | None, machine: Hardware | Mapping[str, StackValue] | None = None) -> None:
@@ -566,9 +560,8 @@ def _resolve_native_fusion_options(
     native = select(bindings, "native_fusion")
     if native is None:
         return None
-    entries = runtime.metadata
-    spine = declared_field(entries, "single_spine").value_or({})
-    role = declared_field(entries, "deployment_role").value_or("") or (spine.get("deployment_mode") if isinstance(spine, Mapping) else "")
+    spine_mode = runtime.spine_contract.value.deployment_mode if runtime.spine_contract.present else ""
+    role = runtime.stack_context.deployment_role or spine_mode
     mla_enabled = feature_plan.fusions.mla_prolog_enabled if feature_plan is not None else role != "pd_prefill"
     suppressed = {"mla_prolog"} if not mla_enabled or local_tokens == 0 else set()
     dec_roles = native.options.get("roles")
@@ -614,285 +607,163 @@ LOWERING_PASSES_LOGICAL: Mapping[str, _LogicalPass] = MappingProxyType({
     "kda_in_kernel_l2norm": mhc.kda_in_kernel_l2norm_logical,
     "gdn_projection_overlap": mhc.gdn_projection_overlap_logical,
     "moe_tail_residual": mfr.moe_tail_residual_fusion_logical,
+    "tp_mc2_overlap": tp_mc2_overlap_fusion_logical,
 })
+
+
+def _after_lowering_passes_logical(
+    nodes: tuple[LogicalOpNode, ...],
+    runtime: Software,
+    source_dtype: str,
+    *,
+    bindings: Mapping[str, StackValue],
+    native_roles: set[str],
+    shared_expert: Selection | None,
+    shared_caller: bool,
+    shared_done: bool,
+    rev: str,
+    act_q: bool,
+    local_tokens: int | None,
+    machine: Hardware | Mapping[str, StackValue] | None,
+) -> tuple[LogicalOpNode, ...]:
+    from .frontend.collective_builders import lower_hccl_logical
+    from .frontend.context_parallel_geometry import rewrite_quantized_allreduce_logical
+    from .frontend.software_bindings import lower_operators_logical, select
+
+    work = lower_operators_logical(
+        rewrite_quantized_allreduce_logical(nodes, runtime, source_dtype),
+        bindings,
+        activation_quantized=act_q,
+        final=True,
+    )
+    if shared_caller and not shared_done and (act_q or shared_expert is not None):
+        work = lower_shared_experts_logical(work, rev, explicit=shared_expert is not None)
+    arch = _resolve_runtime_arch_family(runtime, machine=machine)
+    workload_domain = runtime.spine_contract.value.workload_domain if runtime.spine_contract.present else ""
+    work = nqr.lower_standalone_unit_offset_norms_logical(
+        work,
+        arch=arch,
+        fp32_residual=_fp32_residual_enabled(runtime),
+        mrope_qk_shift=(arch == "a5" or workload_domain == "vlm"),
+    )
+    if arch == "a5":
+        from .frontend.gated_activation import expand_a5_clipped_swiglu_chain_logical
+
+        work = expand_a5_clipped_swiglu_chain_logical(work)
+    if (g_i8 := select(bindings, "grouped_int8_caller")) is not None:
+        if g_i8.name == "ascend_grouped_int32_dequant_swiglu":
+            from .frontend import grouped_int32_builders
+
+            work = grouped_int32_builders.lower_logical(work, g_i8.options, native_roles)
+        elif g_i8.name == "ascend_mc2_unfused_w8a8":
+            from .frontend import mc2_unfused_builders
+
+            work = mc2_unfused_builders.lower_logical(work, g_i8.options, native_roles)
+        else:
+            raise ModelingError(f"implementation_not_registered:grouped_int8_caller:{g_i8.name}")
+    if select(bindings, "group_list_prefix") is not None:
+        from .frontend import group_list_builders
+
+        work = group_list_builders.lower_logical(work, native_roles)
+    if (w := select(bindings, "matrix_wrapper")) is not None:
+        from .frontend.matrix_wrapper_builders import apply_matrix_wrapper_logical
+
+        work = apply_matrix_wrapper_logical(
+            work, w.name, _MatrixWrapperOptions(w.options), runtime, local_tokens=local_tokens,
+        )
+    if (mx := select(bindings, "mx_matrix")) is not None:
+        from .frontend import mx_matrix_builders
+
+        work = mx_matrix_builders.apply_logical(work, mx, local_tokens=local_tokens)
+    _validate_hccl_arch_compatibility(runtime, machine=machine)
+    return lower_hccl_logical(work, runtime, source_dtype)
 
 
 def lower_implementations_logical(
     nodes: Sequence[LogicalOpNode], runtime: Software, source_dtype: str, *,
     passes: Mapping[str, _LogicalPass] | None = None, resource_fusion: bool = True,
-    local_tokens: int | None = None, capture_state: CaptureState | None = None,
+    local_tokens: int | None = None, replay_scope: str | None = None,
+    capture_state: CaptureState | None = None,
     skip_passes: Collection[str] = (), preactivated: bool = False,
     machine: Hardware | Mapping[str, StackValue] | None = None, feature_plan: ResolvedFeaturePlan | None = None,
-    _before_moe_hook: _BeforeMoeHook | None = None, _post_pass_hook: _PostPassHook | None = None,
-    _after_passes_hook: _AfterPassesHook | None = None,
 ) -> tuple[LogicalOpNode, ...]:
     """Single-truth lowering pass scheduler over SSA ``LogicalOpNode`` graphs."""
-    from .frontend.software_bindings import select
+    from .frontend.software_bindings import lower_operators_logical, select
+    from .program.implementation_audit import capture_partition
 
     work = tuple(nodes)
     bindings = raw if isinstance((raw := runtime.kernels.get("lowerings")), Mapping) else {}
+    work = lower_operators_logical(work, bindings)
+    if select(bindings, "moe_init_routing") is not None:
+        from .frontend.moe_init_builders import apply_logical as apply_moe_init_logical
+
+        work = apply_moe_init_logical(work, runtime)
     consumers, ext_out = nqr._norm_quant_domain(runtime.kernels)
-    registry: dict[str, _LogicalPass] = {**LOWERING_PASSES_LOGICAL, "norm_quant": partial(nqr.norm_quant_logical, consumers=consumers, external_output=ext_out), **(passes or {})}
+    registry: dict[str, _LogicalPass] = {
+        **LOWERING_PASSES_LOGICAL,
+        "norm_quant": partial(nqr.norm_quant_logical, consumers=consumers, external_output=ext_out),
+        **(passes or {}),
+    }
     act_q = bool(preactivated)
     native = select(bindings, "native_fusion")
     sel_roles = native.options.get("roles") if native else None
     native_roles = {r for r in sel_roles if isinstance(r, str)} if isinstance(sel_roles, (list, tuple)) else set()
     en_compile = runtime.enable_torch_compile
     en_ex = en_compile and runtime.enable_npugraph_ex
-    entries = runtime.metadata
-    qkv_fx = declared_field(entries, "qkv_norm_rope_mode").value_or("") == "fx"
-    lpasses = tuple(runtime.lowering_passes)
-    before_moe = _before_moe_hook
-    for idx, name in enumerate(lpasses):
-        if name in skip_passes or (name in TORCH_COMPILE_PASSES and not en_compile) or (name in NPUGRAPH_EX_PASSES and not en_ex) or (name == "qkv_norm_rope" and qkv_fx and not en_ex):
-            continue
-        if before_moe is not None and act_q and name in {"activation_quant", "gmm_swiglu_quant"}:
-            work, before_moe = before_moe(work), None
-        ex_roles = NATIVE_EXCLUSION_ROLES.get(name)
-        excluded = _native_group_members_logical(work, NATIVE_EXCLUSION_ROLES[name]) if name == "mhc_boundary_pr" else (_native_group_members_logical(work, ex_roles & native_roles) if ex_roles else frozenset())
-        act_q |= name == "activation_quantization"
-        if name not in registry:
-            continue
-        if passes is None and name in {"norm_quant", "residual_norm"}:
-            st = {k: (c, s) for k, (c, s) in capture_state.items() if c is not None and s is not None} if capture_state is not None else None
-            tx: Sequence[LogicalOpNode] = nqr.norm_quant_logical(work, source_dtype, consumers=consumers, external_output=ext_out, capture_state=st) if name == "norm_quant" else nqr.residual_norm_logical(work, source_dtype, capture_state=st)
-        elif excluded:
-            tx = _rewrite_outside_native_groups_logical(registry[name], work, source_dtype, excluded)
-        else:
-            tx = registry[name](work, source_dtype)
-        work = tuple(tx)
-        pend_res = "residual_norm" in lpasses[idx + 1:] and "residual_norm" not in skip_passes and ("residual_norm" not in TORCH_COMPILE_PASSES or en_compile)
-        if _post_pass_hook is not None:
-            work = _post_pass_hook(work, name, act_q, pend_res)
-    if _after_passes_hook is not None:
-        work = _after_passes_hook(work, act_q)
-    else:
-        arch, spine = _resolve_runtime_arch_family(runtime, machine=machine), declared_field(entries, "single_spine").value_or({})
-        work = nqr.lower_standalone_unit_offset_norms_logical(
-            work, arch=arch, fp32_residual=_fp32_residual_enabled(entries),
-            mrope_qk_shift=(arch == "a5" or (isinstance(spine, Mapping) and spine.get("workload_domain") == "vlm")),
-        )
-    return apply_resource_fusion_logical(work, runtime, local_tokens=local_tokens, feature_plan=feature_plan) if resource_fusion else work
-
-
-# ---------------------------------------------------------------------------
-# TEMP_B2_TO_B4_BRIDGE: Thin OpSpec public wrappers (deleted in Wave B3/B4)
-# ---------------------------------------------------------------------------
-
-def _project_activation_quantization_bridge(
-    rw: Sequence[LogicalOpNode], orig_ops: Sequence[OpSpec], orig_nodes: Sequence[LogicalOpNode],
-) -> list[OpSpec]:
-    orig_by_id = {op.op_id: op for op in orig_ops}
-    out: list[OpSpec] = []
-    for op, node in zip(fr.bridge_logical_to_ops(rw, orig_ops, orig_nodes), rw, strict=True):
-        if node.op_id in orig_by_id or node.semantic_kind != "quantize" or not node.op_id.endswith(".quantize") or (parent := orig_by_id.get(node.op_id[:-len(".quantize")])) is None:
-            out.append(op)
-            continue
-        rows, _, cols = parent.local_shape
-        exp_r = node.execution.token_work.expected_rows.value_or(float(rows))
-        sh_r = int(math.ceil(exp_r)) if exp_r > 0 else 0
-        rd_dt, out_dt = node.quant.input_format.text_or(parent.dtype), node.quant.output_format.text_or(parent.dtype)
-        is_static = node.source_boundary == "kernel"
-        rd_b = float(node.logical_inputs[0].logical_bytes) if node.logical_inputs else float(exp_r * cols * dtype_bytes(rd_dt))
-        out_b = exp_r * cols * dtype_bytes(out_dt) + (0.0 if is_static else node.quant.activation_scale_bytes.value_or(0.0))
-        q_alu, q_red = group_quant_work(exp_r, cols, node.quant.activation_group_size.value_or(0))
-        q_op = replace(vector_op(
-            op_id=node.op_id, deps=node.data_deps, stage=node.stage, layer=node.layer_idx, requests=node.requests,
-            elements=rows * cols, ops_per_element=0, vector_ops_override=Slot.of(q_alu if is_static else q_alu + q_red),
-            dtype=rd_dt, family="quantize", phase=parent.phase, recipe="dynamic_quantize", shape=Slot.of((sh_r, cols)),
-            read_bytes_override=Slot.of(rd_b), write_bytes_override=Slot.of(out_b),
-            returns=() if is_static else ("activation_scales",), capture=node.capture, execution=node.execution,
-            ports=op_contracts.OpPortContract(primary_output=Slot.of(PortName("payload"))), quant_contract=node.quant,
-        ), stream=node.stream, source_boundary=node.source_boundary)
-        out.append(replace_input_ports(q_op, node.ports.input_bindings.value) if node.ports.input_bindings.present else q_op)
-    return out
-
-
-def activation_quantization(ops: Sequence[OpSpec], source_dtype: str, *, static_roles: Collection[str] = ()) -> list[OpSpec]:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec stream to ``activation_quantization_logical``."""
-    orig = fr.bridge_ops_to_logical(ops)
-    rw = activation_quantization_logical(orig, source_dtype, static_roles=static_roles)
-    return list(ops) if rw == orig else _project_activation_quantization_bridge(rw, ops, orig)
-
-
-def online_indexer_topk(ops: Sequence[OpSpec], source_dtype: str) -> list[OpSpec]:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec stream to ``online_indexer_topk_logical``."""
-    orig = fr.bridge_ops_to_logical(ops)
-    rw = online_indexer_topk_logical(orig, source_dtype)
-    if rw == orig:
-        return list(ops)
-    orig_by_id = {op.op_id: op for op in ops}
-    out: list[OpSpec] = []
-    for op, node in zip(fr.bridge_logical_to_ops(rw, ops, orig), rw, strict=True):
-        m_ids = node.execution.fusion.fused_members
-        if len(m_ids) == 2 and m_ids[0] in orig_by_id and m_ids[1] in orig_by_id and node.op_id == m_ids[1]:
-            sc, tk = orig_by_id[m_ids[0]], orig_by_id[m_ids[1]]
-            sc_b = float(sc.mte3_bytes)
-            hbm = sc.hbm_bytes + tk.hbm_bytes - sc_b - tk.mte2_bytes
-            if sc_b != float(tk.mte2_bytes) or hbm < NO_WORK:
-                return list(ops)
-            mat: dict[str, float] = {}
-            for item in (sc, tk):
-                for dt, amt in (dict(item.matrix_flops) or ({item.dtype: item.flops} if item.flops else {})).items():
-                    mat[dt] = fr.lookup_or(mat, dt, NO_WORK) + amt
-            out.append(replace(
-                op, recipe="index_online_topk", dtype=sc.dtype, flops=sc.flops + tk.flops,
-                matrix_flops_typed=dtype_flop_entries(sorted(mat.items())), vector_ops=sc.vector_ops + tk.vector_ops,
-                hbm_bytes=hbm, mte2_bytes=sc.mte2_bytes, mte3_bytes=tk.mte3_bytes,
-                provenance=node.provenance.with_entry("removed_score_roundtrip_bytes", str(sc_b + tk.mte2_bytes)),
-            ))
-        else:
-            out.append(op)
-    return out
-
-
-LOWERING_PASSES: Mapping[str, _LoweringPass] = MappingProxyType({
-    "activation_quantization": activation_quantization, "norm_quant": nqr.norm_quant, "residual_norm": nqr.residual_norm,
-    "indexer_online_topk": online_indexer_topk,
-    "mhc_boundary_pr": partial(mhc.mhc_boundary_fusion_overlap, max_rows=mhc.MHC_DEFAULT_CUTOFF_ROWS, require_captured=True),
-    "mhc_boundary_ideal": partial(mhc.mhc_boundary_fusion_overlap, max_rows=0, require_captured=False),
-    "activation_quant": ffn_rules.activation_quant_fusion, "gmm_swiglu_quant": ffn_rules.gmm_swiglu_quant_fusion,
-    "qkv_norm_rope": mhc.qkv_norm_rope_fusion, "kda_in_kernel_l2norm": mhc.kda_in_kernel_l2norm,
-    "gdn_projection_overlap": mhc.gdn_projection_overlap, "moe_tail_residual": ffn_rules.moe_tail_residual_fusion,
-    "tp_mc2_overlap": tp_mc2_overlap_fusion,
-})
-
-
-def insert_representations(ops: Iterable[OpSpec], runtime: Software, source_dtype: str) -> tuple[tuple[OpSpec, ...], bool]:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec stream to ``insert_representations_logical``."""
-    orig_ops = tuple(ops)
-    orig = fr.bridge_ops_to_logical(orig_ops)
-    rw, inserted = insert_representations_logical(orig, runtime, source_dtype)
-    return (orig_ops, inserted) if rw == orig else (tuple(_project_activation_quantization_bridge(rw, orig_ops, orig)), inserted)
-
-
-def apply_resource_fusion(
-    ops: tuple[OpSpec, ...], runtime: Software, *, local_tokens: int | None = None,
-    public_outputs: tuple[str, ...] = (), feature_plan: ResolvedFeaturePlan | None = None,
-) -> tuple[OpSpec, ...]:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec stream to ``apply_resource_fusion_logical``."""
-    options = _resolve_native_fusion_options(runtime, local_tokens=local_tokens, feature_plan=feature_plan)
-    if options is None:
-        return tuple(ops)
-    orig = fr.bridge_ops_to_logical(ops)
-    rw = apply_resource_fusion_logical(orig, runtime, local_tokens=local_tokens, public_outputs=public_outputs, feature_plan=feature_plan)
-    if rw == orig:
-        return tuple(ops)
-    from .frontend.mla_resource_fusion import _project_native_fusions_bridge
-
-    return _project_native_fusions_bridge(rw, ops, orig, options)
-
-
-def lower_implementations(
-    ops: Sequence[OpSpec], runtime: Software, source_dtype: str, *,
-    passes: Mapping[str, _LoweringPass] | None = None, resource_fusion: bool = True,
-    local_tokens: int | None = None, replay_scope: str | None = None,
-    capture_state: CaptureState | None = None, skip_passes: Collection[str] = (),
-    preactivated: bool = False, machine: Hardware | Mapping[str, StackValue] | None = None,
-    feature_plan: ResolvedFeaturePlan | None = None,
-) -> tuple[OpSpec, ...]:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec lowering pipeline to ``lower_implementations_logical``."""
-    from .frontend.software_bindings import lower_operators, select
-    from .program.implementation_audit import capture_partition
-
-    bindings = raw if isinstance((raw := runtime.kernels.get("lowerings")), Mapping) else {}
-    cur_ops: tuple[OpSpec, ...] = lower_operators(ops, bindings)
-    if (moe_init := select(bindings, "moe_init_routing")) is not None:
-        apply_mi: Callable[[Sequence[OpSpec], Software], tuple[OpSpec, ...]] = moe_init.module.apply
-        cur_ops = apply_mi(cur_ops, runtime)
-    consumers, ext_out = nqr._norm_quant_domain(runtime.kernels)
-    op_reg: dict[str, _LoweringPass] = {**LOWERING_PASSES, "norm_quant": partial(nqr.norm_quant, consumers=consumers, external_output=ext_out), **(passes or {})}
-    native = select(bindings, "native_fusion")
-    sel_roles = native.options.get("roles") if native else None
-    native_roles = {r for r in sel_roles if isinstance(r, str)} if isinstance(sel_roles, (list, tuple)) else set()
-    entries, shared_expert, spine = runtime.metadata, select(bindings, "shared_expert"), declared_field(runtime.metadata, "single_spine").value_or({})
-    stack_id = spine.get("stack_id") if isinstance(spine, Mapping) else None
-    stack = feature_plan.stack_id if feature_plan is not None else (stack_id if isinstance(stack_id, str) else runtime.stack_impl)
+    shared_expert = select(bindings, "shared_expert")
+    spine_stack_id = runtime.spine_contract.value.stack_id if runtime.spine_contract.present else ""
+    stack = feature_plan.stack_id if feature_plan is not None else (spine_stack_id or runtime.stack_impl)
     def_stack = STACK_HOOKS.get().default_stack_id.replace("_", "-")
     on_def = stack.replace("_", "-") == def_stack
     shared_caller = not is_raw_eager(runtime) and (shared_expert is not None or on_def)
     rev = runtime.stack_version.strip().lower().removeprefix(f"{def_stack}-") if on_def else runtime.stack_version
     rev = StackReleasePin.ASCEND_V0340RC1.value if on_def and rev in {"", "shipping"} else rev
-    init_nodes = fr.bridge_ops_to_logical(cur_ops)
-    op_idx, node_idx, def_phase = {op.op_id: op for op in cur_ops}, {n.op_id: n for n in init_nodes}, cur_ops[0].phase if cur_ops else "decode"
-    state_ops, state_nodes, shared_done = [cur_ops], [init_nodes], [False]
-
-    def _sync(new_ops: Sequence[OpSpec]) -> tuple[LogicalOpNode, ...]:
-        op_t = tuple(new_ops)
-        if len(op_t) == len(state_ops[0]) and all(a is b for a, b in zip(op_t, state_ops[0], strict=True)):
-            return state_nodes[0]
-        state_ops[0], state_nodes[0] = op_t, (n_t := fr.bridge_ops_to_logical(op_t))
-        for o, n in zip(op_t, n_t, strict=True):
-            op_idx[o.op_id], node_idx[n.op_id] = o, n
-        return n_t
-
-    def _ops_of(nodes: Sequence[LogicalOpNode]) -> tuple[OpSpec, ...]:
-        return tuple(fr.bridge_logical_to_op(n, orig_by_id=op_idx, orig_node_by_id=node_idx, default_phase=def_phase) for n in nodes)
-
-    def _wrap(pname: str, fn: _LoweringPass) -> _LogicalPass:
-        def _run(nodes: Sequence[LogicalOpNode], src_dt: str) -> tuple[LogicalOpNode, ...]:
-            in_ops = _ops_of(nodes)
-            if pname in {"norm_quant", "residual_norm"}:
-                st = {k: (c, s) for k, (c, s) in capture_state.items() if c is not None and s is not None} if capture_state is not None else capture_partition(in_ops, runtime, replay_scope)
-                return _sync(nqr.norm_quant(in_ops, src_dt, consumers=consumers, external_output=ext_out, capture_state=st) if pname == "norm_quant" else nqr.residual_norm(in_ops, src_dt, capture_state=st))
-            return _sync(fn(in_ops, src_dt))
-        return _run
-
-    def _before_moe(nodes: tuple[LogicalOpNode, ...]) -> tuple[LogicalOpNode, ...]:
-        if not shared_caller or shared_done[0]:
-            return nodes
-        shared_done[0] = True
-        return _sync(lower_shared_experts(_ops_of(nodes), rev, explicit=shared_expert is not None))
-
-    def _post_pass(nodes: tuple[LogicalOpNode, ...], _name: str, act_q: bool, pend_res: bool) -> tuple[LogicalOpNode, ...]:
+    shared_done = False
+    lpasses = tuple(runtime.lowering_passes)
+    for idx, name in enumerate(lpasses):
+        if name in skip_passes or (name in TORCH_COMPILE_PASSES and not en_compile) or (name in NPUGRAPH_EX_PASSES and not en_ex):
+            continue
+        if shared_caller and not shared_done and act_q and name in {"activation_quant", "gmm_swiglu_quant"}:
+            shared_done = True
+            work = lower_shared_experts_logical(work, rev, explicit=shared_expert is not None)
+        ex_roles = NATIVE_EXCLUSION_ROLES.get(name)
+        excluded = (
+            _native_group_members_logical(work, NATIVE_EXCLUSION_ROLES[name])
+            if name == "mhc_boundary_pr"
+            else (_native_group_members_logical(work, ex_roles & native_roles) if ex_roles else frozenset())
+        )
+        act_q |= name == "activation_quantization"
+        if name not in registry:
+            continue
+        if passes is None and name in {"norm_quant", "residual_norm"}:
+            st = (
+                {k: (c, s) for k, (c, s) in capture_state.items() if c is not None and s is not None}
+                if capture_state is not None
+                else capture_partition(work, runtime, replay_scope)
+            )
+            tx: Sequence[LogicalOpNode] = (
+                nqr.norm_quant_logical(work, source_dtype, consumers=consumers, external_output=ext_out, capture_state=st)
+                if name == "norm_quant"
+                else nqr.residual_norm_logical(work, source_dtype, capture_state=st)
+            )
+        elif excluded:
+            tx = _rewrite_outside_native_groups_logical(registry[name], work, source_dtype, excluded)
+        else:
+            tx = registry[name](work, source_dtype)
+        work = tuple(tx)
+        pend_res = (
+            "residual_norm" in lpasses[idx + 1:]
+            and "residual_norm" not in skip_passes
+            and ("residual_norm" not in TORCH_COMPILE_PASSES or en_compile)
+        )
         step_b = {k: v for k, v in bindings.items() if k != "rmsnorm_quant"} if (pend_res and "rmsnorm_quant" in bindings) else bindings
-        lowered = lower_operators(_ops_of(nodes), step_b, activation_quantized=act_q)
-        if capture_state is not None and (gen := capture_partition(lowered, runtime, replay_scope)):
+        work = lower_operators_logical(work, step_b, activation_quantized=act_q)
+        if capture_state is not None and (gen := capture_partition(work, runtime, replay_scope)):
             for ident, val in gen.items():
                 capture_state.setdefault(ident, val)
-        return _sync(lowered)
-
-    def _after_passes(nodes: tuple[LogicalOpNode, ...], act_q: bool) -> tuple[LogicalOpNode, ...]:
-        from mindie_agent.sim.prediction.frontend.collective_builders import lower_hccl
-        from mindie_agent.sim.prediction.sharding.context_parallel import (
-            rewrite_quantized_allreduce,
-        )
-
-        out = lower_operators(rewrite_quantized_allreduce(_ops_of(nodes), runtime, source_dtype), bindings, activation_quantized=act_q, final=True)
-        if shared_caller and not shared_done[0] and (act_q or shared_expert is not None):
-            out = lower_shared_experts(out, rev, explicit=shared_expert is not None)
-        arch = _resolve_runtime_arch_family(runtime, machine=machine)
-        out = nqr.lower_standalone_unit_offset_norms(out, arch=arch, fp32_residual=_fp32_residual_enabled(entries), mrope_qk_shift=(arch == "a5" or (isinstance(spine, Mapping) and spine.get("workload_domain") == "vlm")))
-        if arch == "a5":
-            from mindie_agent.sim.prediction.frontend.gated_activation import (
-                expand_a5_clipped_swiglu_chain,
-            )
-            out = expand_a5_clipped_swiglu_chain(out)
-        if (g_i8 := select(bindings, "grouped_int8_caller")) is not None:
-            li8: Callable[[Sequence[OpSpec], Mapping[str, StackValue], Collection[str]], tuple[OpSpec, ...]] = g_i8.module.lower
-            out = li8(out, g_i8.options, native_roles)
-        if (g_l := select(bindings, "group_list_prefix")) is not None:
-            lgl: Callable[[Sequence[OpSpec], Collection[str]], tuple[OpSpec, ...]] = g_l.module.lower
-            out = lgl(out, native_roles)
-        if (w := select(bindings, "matrix_wrapper")) is not None:
-            aw: _ApplyMatrixWrapper = w.module.apply_matrix_wrapper
-            out = aw(out, w.name, _MatrixWrapperOptions(w.options), runtime, local_tokens=local_tokens)
-        if (mx := select(bindings, "mx_matrix")) is not None:
-            amx: _ApplyMxMatrix = mx.module.apply
-            out = amx(out, mx, local_tokens=local_tokens)
-        _validate_hccl_arch_compatibility(runtime, machine=machine)
-        state_ops[0] = tuple(lower_hccl(tuple(out), runtime, source_dtype))
-        return ()
-
-    lower_implementations_logical(init_nodes, runtime, source_dtype, passes={k: _wrap(k, fn) for k, fn in op_reg.items()}, resource_fusion=False, local_tokens=local_tokens, capture_state=capture_state, skip_passes=skip_passes, preactivated=preactivated, machine=machine, feature_plan=feature_plan, _before_moe_hook=_before_moe, _post_pass_hook=_post_pass, _after_passes_hook=_after_passes)
-    return apply_resource_fusion(state_ops[0], runtime, local_tokens=local_tokens, feature_plan=feature_plan) if resource_fusion else state_ops[0]
-
-
-def lower_implementations_with_capture(
-    ops: Sequence[OpSpec], runtime: Software, source_dtype: str, *,
-    replay_scope: str | None = None, capture_state: Mapping[str, CaptureAssignment] | None = None,
-    **kwargs: Unpack[_LoweringOptions],
-) -> tuple[tuple[OpSpec, ...], CaptureState]:
-    """Return lowered ops and complete capture state including inserted quantizers."""
-    state = dict(capture_state) if capture_state is not None else {}
-    return lower_implementations(ops, runtime, source_dtype, replay_scope=replay_scope, capture_state=state, **kwargs), state
+    work = _after_lowering_passes_logical(
+        work, runtime, source_dtype, bindings=bindings, native_roles=native_roles,
+        shared_expert=shared_expert, shared_caller=shared_caller, shared_done=shared_done,
+        rev=rev, act_q=act_q, local_tokens=local_tokens, machine=machine,
+    )
+    return apply_resource_fusion_logical(work, runtime, local_tokens=local_tokens, feature_plan=feature_plan) if resource_fusion else work

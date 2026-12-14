@@ -540,7 +540,7 @@ def _infer_recurrent(primary: TensorValue, spec: RecurrentParams) -> tuple[Infer
     elif spec.kind == "recurrent_scan" and rec_spec is not None and rec_spec.kda.present:
         kda = rec_spec.kda.value
         tokens = sum(rec_spec.lengths) if rec_spec.lengths else in_shape[0]
-        logical_shape = (tokens, kda.hv, kda.dv)
+        logical_shape = (tokens, kda.heads, kda.dv)
     else:
         logical_shape = in_shape
     out_layout = (
@@ -605,12 +605,12 @@ def _infer_native_vector(inputs: tuple[TensorValue, ...], spec: NativeVectorPara
 def infer_outputs(inputs: tuple[TensorValue, ...], params: SsaPrimitiveParams) -> tuple[InferredTensor, ...]:
     """Pure shape, dtype, scale, and layout transfer rules for all SSA primitives."""
     match params:
-        case VectorSsaParams() as spec:
-            return _infer_vector(inputs, spec)
-        case AttentionMetadataParams() as spec:
-            return _infer_attention_metadata(spec)
-        case NativeVectorParams() as spec:
-            return _infer_native_vector(inputs, spec)
+        case VectorSsaParams():
+            return _infer_vector(inputs, params)
+        case AttentionMetadataParams():
+            return _infer_attention_metadata(params)
+        case NativeVectorParams():
+            return _infer_native_vector(inputs, params)
         case _:
             pass
     if not inputs:
@@ -618,31 +618,31 @@ def infer_outputs(inputs: tuple[TensorValue, ...], params: SsaPrimitiveParams) -
     primary = inputs[0]
     in_shape, in_dtype = primary.layout.shape, primary.dtype
     match params:
-        case MatmulParams() as spec:
-            return _infer_matmul(primary, spec)
-        case GroupedMatmulParams() as spec:
-            return _infer_grouped_matmul(primary, spec)
-        case CollectiveParams() as spec:
-            return _infer_collective(in_shape, in_dtype, spec)
-        case DynamicQuantParams() as spec:
-            return _infer_quant(in_shape, spec)
-        case NormParams() as spec:
-            return _infer_norm(inputs, in_shape, in_dtype, spec)
-        case NarrowParams() as spec:
-            return _infer_narrow(primary, in_dtype, spec)
-        case PermuteParams() as spec:
-            return _infer_permute(primary, in_dtype, spec)
-        case ReshapeParams() as spec:
-            return _infer_reshape(primary, in_dtype, spec)
-        case AttentionParams() as spec:
-            return _infer_attention(inputs, spec)
-        case SparseIndexerParams() as spec:
-            return _infer_sparse_indexer(spec)
-        case CacheStoreParams() as spec:
-            return _infer_cache_store(primary, spec)
-        case MoeTransportParams() as spec:
-            return _infer_moe_transport(primary, spec)
-        case MoeRoutingParams() as spec:
-            return _infer_moe_routing(primary, spec)
-        case RecurrentParams() as spec:
-            return _infer_recurrent(primary, spec)
+        case MatmulParams():
+            return _infer_matmul(primary, params)
+        case GroupedMatmulParams():
+            return _infer_grouped_matmul(primary, params)
+        case CollectiveParams():
+            return _infer_collective(in_shape, in_dtype, params)
+        case DynamicQuantParams():
+            return _infer_quant(in_shape, params)
+        case NormParams():
+            return _infer_norm(inputs, in_shape, in_dtype, params)
+        case NarrowParams():
+            return _infer_narrow(primary, in_dtype, params)
+        case PermuteParams():
+            return _infer_permute(primary, in_dtype, params)
+        case ReshapeParams():
+            return _infer_reshape(primary, in_dtype, params)
+        case AttentionParams():
+            return _infer_attention(inputs, params)
+        case SparseIndexerParams():
+            return _infer_sparse_indexer(params)
+        case CacheStoreParams():
+            return _infer_cache_store(primary, params)
+        case MoeTransportParams():
+            return _infer_moe_transport(primary, params)
+        case MoeRoutingParams():
+            return _infer_moe_routing(primary, params)
+        case RecurrentParams():
+            return _infer_recurrent(primary, params)

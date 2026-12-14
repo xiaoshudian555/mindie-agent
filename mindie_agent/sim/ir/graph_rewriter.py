@@ -184,7 +184,7 @@ def _node_predecessors(node: LogicalOpNode) -> tuple[str, ...]:
                 out.append(sid.value)
     if node.ports is not EMPTY_OP_PORT_CONTRACT:
         _append_port_predecessors(node.ports, out)
-    return tuple(dict.fromkeys(out)) if len(out) > 1 else tuple(out)
+    return tuple(dict.fromkeys(out, False)) if len(out) > 1 else tuple(out)
 
 
 def build_def_use_index(nodes: Sequence[LogicalOpNode]) -> dict[NodeId, tuple[NodeId, ...]]:

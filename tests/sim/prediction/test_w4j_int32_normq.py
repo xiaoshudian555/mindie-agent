@@ -15,6 +15,7 @@ from __future__ import annotations
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.step import StepRequest
 
@@ -31,7 +32,7 @@ def _compile(model: str, sku: str, options: dict[str, object], *, phase: str = "
     compiled.physical_plan.validate_executable_abis()
     receipt = compiled.physical_plan.verify_work_conservation().value
     assert receipt.is_clean, receipt.violations
-    ops = {op.op_id: op for op in compiled.executable[0].ops}
+    ops = {op.op_id: op for op in compiled.logical_nodes[0][1]}
     kernels = {k.occurrence_key[-1]: k for k in compiled.physical_plan.kernels_by_rank[0][1]}
     return ops, kernels
 
@@ -43,7 +44,7 @@ def test_a3_swigluoai_moe_emits_grouped_int32_and_dequant_swiglu_quant() -> None
         ("minimax-m3.1-flash", {"layers": 4, "quant": "w8a8", "tp": 2, "dp": 2, "ep": 4, "sp": False, "concurrency": 2}, (1, 1), 1),
     ):
         ops, kernels = _compile(model, _A3, opts, bs=bs, tokens=tokens)
-        assert ops["s0.l3.expert_up"].dtype == "int32"
+        assert ops["s0.l3.expert_up"].logical_outputs[0].dtype == DTypeCode.INT32
         assert kernels["s0.l3.expert_up"].abi_binding.device_kernel_expansion == ("GroupedMatmul",)
         assert kernels["s0.l3.expert_act"].abi_binding.abi_id == "aclnnDequantSwigluQuant"
         assert kernels["s0.l3.expert_act"].abi_binding.device_kernel_expansion == ("DequantSwigluQuant",)

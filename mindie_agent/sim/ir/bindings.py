@@ -32,6 +32,7 @@ from threading import Lock
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
+    Final,
     Generic,
     Literal,
     Protocol,
@@ -46,7 +47,6 @@ from mindie_agent.contracts.abi_invocation import L1_BACKEND_KINDS, L1BackendKin
 from mindie_agent.contracts.abi_registry.symbols import CANN_API_BACKEND, AbiLaunchPath
 from mindie_agent.contracts.calibration_custody import CalibrationReceipt as CalibrationReceipt
 from mindie_agent.contracts.cann_abi import CannVersionSpec as CannVersionSpec
-from mindie_agent.contracts.ir.types import LinkTier
 from mindie_agent.contracts.ir.types import MeshAxis as MeshAxis
 from mindie_agent.contracts.stage_e_admission import (
     AdmissionCommitment,
@@ -874,6 +874,7 @@ class _CanonicalHashWriter:
             return self._mapping(value)
         if self._is_known_record(value):
             return self._record_bytes_for(value)
+        wire_value: object = value
         match value:
             case Enum():
                 if (enum_entry := self._enum_bytes.get(identity)) is not None:
@@ -886,7 +887,7 @@ class _CanonicalHashWriter:
                     self._enum_bytes[identity] = value, data
                 return data
             case str() | int() | float() | Fraction() | Slot() | Metric() | tuple() | list() | frozenset() | Mapping():
-                return _sorted_json(self._encoder(value)).encode("utf-8")
+                return _sorted_json(self._encoder(wire_value)).encode("utf-8")
             case _:
                 if is_canonical_record(value):
                     return self._record_bytes_for(value)
@@ -1285,6 +1286,11 @@ _WEIGHT_FORMAT_ALIASES: Mapping[str, WeightFormat] = MappingProxyType({
     "mx_fp4": "mxfp4",
     "int4_weight": "int4",
 })
+
+
+def is_format_token(value: str) -> bool:
+    """Require a nonempty plain spelling, excluding string-valued enums."""
+    return type(value) is str and bool(value)
 
 
 def parse_weight_format(raw: str | DTypeCode) -> WeightFormat:
@@ -1709,6 +1715,7 @@ class DieMicroarchSpec:
     ub_bytes: int
     l2_bytes: int
     l2_effective_fraction: float = 0.75
+    write_allocate: bool = field(default=True, kw_only=True)
     l2_line_bytes: int = 512
     l2_sector_bytes: int = 32
     hbm_read_gbps: float = 0.0
@@ -1833,6 +1840,7 @@ class DieMicroarchSpec:
             "l1_bytes": encode(self.l1_bytes),
             "l2_bytes": encode(self.l2_bytes),
             "l2_effective_fraction": encode(self.l2_effective_fraction),
+            "write_allocate": encode(self.write_allocate),
             "l2_line_bytes": encode(self.l2_line_bytes),
             "l2_sector_bytes": encode(self.l2_sector_bytes),
             "native_matrix_dtypes": encode(self.native_matrix_dtypes),
@@ -1865,6 +1873,27 @@ class PrimitiveTableBinding:
     gather_cold_surface: tuple[GatherColdSurfacePoint, ...] = ()
     dispatch_envelope: Slot[DispatchEnvelopeSpec] = Slot()
     strided_cold_surface: tuple[StridedColdSurfacePoint, ...] = ()
+    mte2_aic_cold_scaling_bps: tuple[tuple[int, float], ...] = ()
+    mte2_aic_warm_scaling_bps: tuple[tuple[int, float], ...] = ()
+
+    def aic_read_bw(self, n_aic: int, *, warm: bool) -> LookupResult[float]:
+        """Aggregate bytes/s for active AICs, interpolating only between measured counts."""
+        if type(n_aic) is not int or n_aic <= 0:
+            raise ModelingError(f"aic_read_count_invalid:{n_aic!r}")
+        points = self.mte2_aic_warm_scaling_bps if warm else self.mte2_aic_cold_scaling_bps
+        if self.mode == "disabled" or not points:
+            return LookupResult.miss()
+        index = bisect_left(points, (n_aic, 0.0))
+        if index == len(points):
+            return LookupResult.miss()
+        right_count, right_bw = points[index]
+        if right_count == n_aic:
+            return LookupResult.hit(right_bw)
+        if index == 0:
+            return LookupResult.miss()
+        left_count, left_bw = points[index - 1]
+        weight = (n_aic - left_count) / (right_count - left_count)
+        return LookupResult.hit(left_bw + weight * (right_bw - left_bw))
 
     @property
     def bands(self) -> tuple[tuple[str, float], ...]:
@@ -1921,6 +1950,8 @@ class PrimitiveTableBinding:
             "mode": encode(self.mode),
             "sku_id": encode(self.sku_id),
             "strided_cold_surface": encode(self.strided_cold_surface),
+            "mte2_aic_cold_scaling_bps": encode(self.mte2_aic_cold_scaling_bps),
+            "mte2_aic_warm_scaling_bps": encode(self.mte2_aic_warm_scaling_bps),
             "member_hash_entries": encode(self.member_hash_entries),
         }
 
@@ -2099,6 +2130,10 @@ class LinkCalibrationOverlay:
         }
 
 
+# CANN HCCL default when the launch environment has no explicit override.
+DEFAULT_HCCL_BUFFSIZE_MIB: Final[int] = 200
+
+
 HcclOpExpansionMode = Literal[
     "AIV",        # Vector-core collective execution (A2/A3 default; contends with AIV compute!)
     "AI_CPU",     # AICPU task-scheduler + SDMA execution
@@ -2132,7 +2167,7 @@ class _RuntimeEnvSemanticsFields:
     # --- Pillar 4: HCCL Execution Engine & Interconnect Physics ---
     hccl_op_expansion_mode: HcclOpExpansionMode = "AIV"
     hccl_op_expansion_origin: Literal["env_explicit", "stack_policy", "arch_default"] = "arch_default"
-    hccl_buffsize_mib: int = 512                    # Default 512 MiB (shipping) or 200 MiB (raw-eager); e.g. 1024 on live A3
+    hccl_buffsize_mib: int = DEFAULT_HCCL_BUFFSIZE_MIB
     hccl_buffsize_ep_mib: Slot[int] = Slot()         # Optional EP-domain override (e.g. 2048 MiB); None -> inherits hccl_buffsize_mib
     hccl_intra_roce_enable: bool = False           # Forces intra-node RoCE override on A2/A3 (rejected on A5!)
     hccl_intra_pcie_enable: bool = False           # Forces intra-node PCIe P2P on A2/A3 (rejected on A5!)
@@ -2167,7 +2202,7 @@ class RuntimeEnvSemantics(_RuntimeEnvSemanticsFields):
         installed_providers: Iterable[str] = (),
         hccl_op_expansion_mode: HcclOpExpansionMode = 'AIV',
         hccl_op_expansion_origin: Literal['env_explicit', 'stack_policy', 'arch_default'] = 'arch_default',
-        hccl_buffsize_mib: int = 512,
+        hccl_buffsize_mib: int = DEFAULT_HCCL_BUFFSIZE_MIB,
         hccl_buffsize_ep_mib: Slot[int] = EMPTY_SLOT,
         hccl_intra_roce_enable: bool = False,
         hccl_intra_pcie_enable: bool = False,
@@ -2641,6 +2676,26 @@ class ResolvedHardwareEnv:
     def gather_cold_bw(self, row_bytes: int | float, *, scatter: bool = True) -> LookupResult[float]:
         return self.primitive_binding.gather_cold_bw(row_bytes, scatter=scatter)
 
+    def cold_aic_hbm_bw(self, n_aic: int) -> LookupResult[float]:
+        """Return measured aggregate cold GM read throughput in bytes/s."""
+        measured = self.primitive_binding.aic_read_bw(n_aic, warm=False)
+        if self.microarch.present and n_aic > self.microarch.value.aic_count:
+            return LookupResult.miss()
+        if measured.found and self.rate_overlay.present:
+            limit = self.rate_overlay.value.hbm_read_bytes_per_s
+            if limit.present:
+                return LookupResult.hit(min(measured.value, limit.value))
+        return measured
+
+    def warm_aic_mte2_bw(self, n_aic: int) -> LookupResult[float]:
+        """Return aggregate warm MTE2 bytes/s at the active core clock."""
+        measured = self.primitive_binding.aic_read_bw(n_aic, warm=True)
+        if self.microarch.present and n_aic > self.microarch.value.aic_count:
+            return LookupResult.miss()
+        if measured.found and self.observed_clock.present:
+            return LookupResult.hit(measured.value * self.observed_clock.value.ratio_vs_calibration)
+        return measured
+
     @property
     def dispatch_envelope(self) -> Slot[DispatchEnvelopeSpec]:
         return self.primitive_binding.dispatch_envelope
@@ -2744,9 +2799,67 @@ class _LaunchPortLike(Protocol):
     storage_format: str
 
 
+@runtime_checkable
+class _ExplicitStorageViewPort(Protocol):
+    storage_numel: int
+    storage_offset: int
+
+
+@runtime_checkable
+class _ProducerTrackedPort(Protocol):
+    producer_op_id: str
+    producer_port_name: str
+
+
 def _launch_layout(raw: str) -> DeclaredLaunchLayout:
     tok = raw.strip().upper()
     return "FRACTAL_NZ" if tok in {"NZ", "FRACTAL_NZ", "FRACTAL_ZN", "PA_NZ"} or tok.startswith("FRACTAL_NZ_") else "ND"
+
+
+def _packed_storage_view_shape(port_idx: int, input_ports: Sequence[_LaunchPortLike]) -> tuple[int, ...]:
+    """Project a genuine packed ND storage view to ``(storage_numel - storage_offset,)``."""
+    port = input_ports[port_idx]
+    shape = port.physical_shape
+    if len(shape) < 2 or any(dim <= 0 for dim in shape) or _launch_layout(port.storage_format) != "ND":
+        return shape
+    view_numel = prod(shape)
+    if isinstance(port, _ExplicitStorageViewPort):
+        storage_numel, storage_offset = port.storage_numel, port.storage_offset
+        if (
+            storage_offset >= 0
+            and storage_numel > storage_offset
+            and (storage_numel > view_numel or storage_offset > 0)
+        ):
+            return (storage_numel - storage_offset,)
+        return shape
+    if not isinstance(port, _ProducerTrackedPort) or not port.producer_op_id:
+        return shape
+    producer_key = (port.producer_op_id, port.producer_port_name)
+    group = tuple(
+        (idx, candidate)
+        for idx, candidate in enumerate(input_ports)
+        if isinstance(candidate, _ProducerTrackedPort)
+        and (candidate.producer_op_id, candidate.producer_port_name) == producer_key
+    )
+    if len(group) < 2:
+        return shape
+    rows = shape[0]
+    if any(
+        candidate.dtype != port.dtype
+        or _launch_layout(candidate.storage_format) != "ND"
+        or len(candidate.physical_shape) < 2
+        or any(dim <= 0 for dim in candidate.physical_shape)
+        or candidate.physical_shape[0] != rows
+        for _, candidate in group
+    ):
+        return shape
+    row_widths = tuple(prod(candidate.physical_shape[1:]) for _, candidate in group)
+    pos = next(order for order, (idx, _) in enumerate(group) if idx == port_idx)
+    storage_numel = rows * sum(row_widths)
+    storage_offset = sum(row_widths[:pos])
+    if storage_numel > storage_offset and (storage_numel > view_numel or storage_offset > 0):
+        return (storage_numel - storage_offset,)
+    return shape
 
 
 @dataclass(frozen=True, slots=True)
@@ -2807,10 +2920,12 @@ class DeclaredLaunchPortContract:
             "@groups": (weights[0].physical_shape[0],) if weights and len(weights[0].physical_shape) >= 3 else (1,), "@scalar": (1,),
         }
 
-        def _bind(b: _LaunchPortLike, s: DeclaredLaunchPort, mode: str = "") -> ProjectedLaunchPort:
+        def _bind(b: _LaunchPortLike, s: DeclaredLaunchPort, mode: str = "", *, port_idx: int = -1) -> ProjectedLaunchPort:
             sh, osh = b.physical_shape, out0.physical_shape
             if mode == "flat" and len(sh) >= 2 and _launch_layout(b.storage_format) == "ND" and (len(input_ports) < 2 or input_ports[0].physical_shape == input_ports[1].physical_shape or sh[-1] == 1):
                 sh = (prod(sh),)
+            elif mode == "packed" and port_idx >= 0:
+                sh = _packed_storage_view_shape(port_idx, input_ports)
             elif mode == "2d" and len(sh) == 3 and sh[0] == 1:
                 sh = sh[1:]
             elif mode == "slice" and len(sh) == 2 and len(osh) == 3 and sh[0] == osh[0] and osh[2] > 0 and sh[1] % osh[2] == 0:
@@ -2827,14 +2942,21 @@ class DeclaredLaunchPortContract:
                 t = same[0] if (not src or src == "@0") else (in0 if src == "@in0" else (out0 if src == "@out0" else (input_ports[1] if len(input_ports) > 1 else in0)))
                 return _bind(t, s, "flat" if src == "@in1_flat" else "")
             base, _, mode = src[1:].partition("_")
-            if base.isdecimal() and mode in {"", "flat", "2d", "slice"}:
+            if base.isdecimal() and mode in {"", "flat", "2d", "slice", "packed"}:
                 if (idx := int(base)) >= len(same):
                     raise ModelingError(f"abi_launch_port_index_oob:{s.role}:{idx}:{len(same)}")
-                return _bind(same[idx], s, mode)
+                return _bind(same[idx], s, mode, port_idx=idx if same is input_ports else -1)
             if src == "@weight":
                 if not weights:
                     raise ModelingError(f"abi_launch_port_weight_missing:{s.role}")
                 return _bind(weights[0], s)
+            if src.startswith("@ref:"):
+                ref_name = src[5:]
+                for pool in (same, input_ports):
+                    matched = next((p for p in pool if p.port_name == ref_name), None)
+                    if matched is not None:
+                        return _bind(matched, s)
+                raise ModelingError(f"abi_launch_port_ref_missing:{s.role}:{ref_name}")
             if src in {"@scale", "@gamma"} or src.startswith("@name:"):
                 pool = scales if src == "@scale" else (gammas if src == "@gamma" else tuple(p for p in same if p.port_name == src[6:]))
                 if pool:
@@ -3027,6 +3149,7 @@ class CacheDtypeBinding:
         "NZ",
         "PA_BSND",
         "PA_BBND",
+        "PA_BNBD",
         "PACKED_LATENT",
         "TURBOQUANT_V4",
         "TURBOQUANT_SFA",
@@ -3109,9 +3232,9 @@ class PostLoadWeightABI:
     host_offloaded: bool = False             # True for Engram cpu_offload=True tables
 
     def __post_init__(self) -> None:
-        if type(self.source_format) is not str or self.source_format not in _WEIGHT_FORMAT_SET:
+        if not is_format_token(self.source_format) or self.source_format not in _WEIGHT_FORMAT_SET:
             raise ModelingError(f"invalid_post_load_source_format:{self.source_format!r}")
-        if type(self.resident_format) is not str or self.resident_format not in _WEIGHT_FORMAT_SET:
+        if not is_format_token(self.resident_format) or self.resident_format not in _WEIGHT_FORMAT_SET:
             raise ModelingError(f"invalid_post_load_resident_format:{self.resident_format!r}")
 
     def physical_matrix_bytes(self, rows: int, cols: int, elem_bits: int) -> tuple[int, int, int]:
@@ -3231,7 +3354,7 @@ class PhysicalRouteKey:
 
     src_die: int
     dst_die: int
-    fabric_tier: LinkTier
+    fabric_tier: FabricTier
     port_or_rail_id: str
     direction: Literal["tx", "rx", "bidir"] = "tx"
 

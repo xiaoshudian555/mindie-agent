@@ -35,13 +35,12 @@ from mindie_agent.contracts.stage_e_admission import (
 )
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, run_owned
-from mindie_agent.sim.catalog.config import replace_declarations
 from mindie_agent.sim.catalog.quant import parse_quant_recipe
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.public.sdk import compose_case, evaluate_step
 from mindie_agent.sim.public.values import DeclarationValue
-from mindie_agent.sim.schema.case import Case
+from mindie_agent.sim.schema.case import Case, RuntimeStartupMemoryProfile
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.json_wire import plain_json_object
 from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
 from scripts.dev.audit_stage_e_launch_parity import (
@@ -334,34 +333,55 @@ def _capture_arguments(meta: _OPTIONS) -> _OPTIONS:
 def bind_capture_runtime(case: Case, meta: _OPTIONS, pin: StackReleasePin) -> Case:
     argv = _capture_arguments(meta)
     runtime = case.runtime
-    declarations: _OPTIONS = {"cann_version": STAGE_E_OFFICIAL_TRACK_PINS[pin]}
+    environment = replace(runtime.environment_declaration, cann_version=STAGE_E_OFFICIAL_TRACK_PINS[pin])
+    spine_contract = runtime.spine_contract
     captured_sizes = meta.get("cudagraph_capture_sizes") or _record(
         meta.get("effective_runtime_config"),
     ).get("cudagraph_capture_sizes")
     if captured_sizes is not None:
-        spine = _record(declared_field(runtime.metadata, "single_spine").value_or(None))
-        inputs = _record(spine["contract_inputs"])
-        options = _record(inputs["requested_options"])
-        declarations["single_spine"] = {
-            **spine, "contract_inputs": {
-                **inputs, "requested_options": {**options, "cudagraph_capture_sizes": captured_sizes},
-            },
-        }
+        if not spine_contract.present:
+            raise ValueError("single_spine contract receipt is required")
+        if not isinstance(captured_sizes, list):
+            raise ValueError("cudagraph_capture_sizes must be a JSON array")
+        sizes = tuple(_integer(size, "cudagraph_capture_sizes") for size in captured_sizes)
+        receipt = spine_contract.value
+        spine_contract = Slot.of(replace(
+            receipt,
+            requested_options=replace(receipt.requested_options, cudagraph_capture_sizes=Slot.of(sizes)),
+        ))
     utilization = argv.get("gpu-memory-utilization")
     if isinstance(utilization, str):
         runtime = replace(runtime, gpu_memory_utilization=float(utilization))
-    for flag in ("kv-cache-memory-bytes", "num-gpu-blocks-override"):
-        if flag in argv:
-            declarations[flag.replace("-", "_")] = _integer(argv[flag], flag)
+    overrides = runtime.execution_overrides
+    if "kv-cache-memory-bytes" in argv:
+        overrides = replace(
+            overrides,
+            kv_cache_memory_bytes=Slot.of(_integer(argv["kv-cache-memory-bytes"], "kv-cache-memory-bytes")),
+        )
+    if "num-gpu-blocks-override" in argv:
+        overrides = replace(
+            overrides,
+            num_gpu_blocks_override=Slot.of(_integer(argv["num-gpu-blocks-override"], "num-gpu-blocks-override")),
+        )
     transfer = _json_option(argv, "kv-transfer-config")
     if _record(transfer.get("kv_connector_extra_config")).get("backend") == "memcache":
-        declarations["kv_pool_storage"] = "flat_slab"
+        overrides = replace(overrides, kv_pool_storage="flat_slab")
     profile = _record(meta.get("memory_profile"))
     if profile:
-        fields = ("total_hbm_bytes", "peak_activation_bytes", "non_torch_bytes")
-        declarations["startup_memory_profile"] = {field: _integer(profile[field], field) for field in fields}
+        overrides = replace(
+            overrides,
+            startup_memory_profile=Slot.of(RuntimeStartupMemoryProfile(
+                total_hbm_bytes=_integer(profile["total_hbm_bytes"], "total_hbm_bytes"),
+                peak_activation_bytes=_integer(profile["peak_activation_bytes"], "peak_activation_bytes"),
+                non_torch_bytes=_integer(profile["non_torch_bytes"], "non_torch_bytes"),
+            )),
+        )
     return replace(case, runtime=replace(
-        runtime, stack_version=pin.value, metadata=replace_declarations(runtime.metadata, declarations),
+        runtime,
+        stack_version=pin.value,
+        environment=Slot.of(environment),
+        execution_overrides=overrides,
+        spine_contract=spine_contract,
     ))
 
 
@@ -572,8 +592,9 @@ def evaluate_entry(entry: Entry) -> Record:
         case = compose_case(model, sku, options=options)
         if tier == "NGP":
             runtime = case.runtime
+            environment = replace(runtime.environment_declaration, cann_version=cann)
             case = replace(case, runtime=replace(
-                runtime, stack_version=pin.value, metadata=(*runtime.metadata, ("cann_version", cann)),
+                runtime, stack_version=pin.value, environment=Slot.of(environment),
             ))
         else:
             case = bind_capture_runtime(case, meta, pin)

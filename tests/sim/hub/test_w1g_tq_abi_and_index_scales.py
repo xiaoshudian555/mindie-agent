@@ -231,7 +231,6 @@ def test_turboquant_abi_and_leaf_guards_stay_fail_closed() -> None:
             control_deps=(),
             quant_role="",
             logical_attrs=LogicalOpAttributes(
-                source_recipe=Slot.of("latent_attention0"),
                 fa_quant_mode=Slot.of(mode),
                 kv_dtype=Slot.of(DTypeCode.INT4),
                 abi=Slot.of(SourceLogicalAbi(is_mla=Slot.of(True), kv_lora_rank=Slot.of(512))),
@@ -329,3 +328,29 @@ def test_non_turboquant_mla_and_non_e8m0_scales_unchanged() -> None:
     assert scales.dtype is DTypeCode.FP16
     assert scales.logical_shape == scales.physical_shape == (64, 1)
     assert scales.physical_bytes == 128
+
+
+def test_mx_transpose_batchmatmul_rejects_misaligned_or_misordered_scale_planes() -> None:
+    """Both input scales must follow the batch and inner axes before perm_y."""
+    registry = default_abi_registry()
+    make = OperandPortSig.create
+    x1 = make("x1", "fp8_e4m3fn", "ND", False, (3, 2, 512), "mx_fp8", (32,), "fp8_e8m0", (3, 2, 8, 2))
+    x2 = make("x2", "fp8_e4m3fn", "ND", False, (2, 512, 128), "mx_fp8", (32,), "fp8_e8m0", (2, 8, 128, 2))
+    sx = make("x1_scale", "fp8_e8m0", "ND", False, x1.scale_shape, "dense", (), "none", ())
+    sw = make("x2_scale", "fp8_e8m0", "ND", False, x2.scale_shape, "dense", (), "none", ())
+    query = replace(_query(
+        soc_arch="A5", abi_id=cann_symbols.TransposeQuantBatchMatMul,
+        operands=(x1, x2, sx, sw), graph_motif="transpose_batchmatmul",
+        outputs=(make("y", "bf16", "ND", False, (3, 2, 128), "none", (), "none", ()),),
+    ), activation_params=(("perm_x1", 102.0), ("perm_x2", 12.0), ("perm_y", 102.0)))
+    assert registry.verify(query).status == "admitted_shipping"
+    for bad_sx, bad_sw in (
+        (replace(sx, shape=(2, 3, 8, 2)), sw),
+        (sx, replace(sw, shape=(2, 128, 8, 2))),
+        (sx, replace(sw, shape=(2, 8, 128, 1))),
+    ):
+        verdict = registry.verify(replace(query, operands=(x1, x2, bad_sx, bad_sw)))
+        assert verdict.rejection_reason.startswith("rejected_shape_or_align:tqbmm_mx_scale_mismatch")
+    bad_k = (replace(x1, shape=(3, 2, 480)), replace(x2, shape=(2, 480, 128)), sx, sw)
+    verdict = registry.verify(replace(query, operands=bad_k))
+    assert verdict.rejection_reason.startswith("rejected_shape_or_align:tqbmm_mx_invalid")

@@ -16,7 +16,7 @@ from dataclasses import replace
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.prediction.transforms import insert_representations
+from mindie_agent.sim.prediction.transforms import insert_representations_logical
 from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.step import StepRequest
 
@@ -33,7 +33,7 @@ def _compile(model: str, sku: str, options: dict[str, object], *, tokens: int = 
     comp.physical_plan.validate_executable_abis()
     receipt = comp.physical_plan.verify_work_conservation().value
     assert receipt.is_clean, receipt.violations
-    ops = {op.op_id: op for entry in comp.executable for op in entry.ops}
+    ops = {node.op_id: node for _, rank_nodes in inv.logical_graph.nodes_by_rank for node in rank_nodes}
     ks = {k.occurrence_key[-1]: k for _, rank in comp.physical_plan.kernels_by_rank for k in rank}
     return case, ops, ks
 
@@ -66,7 +66,19 @@ def test_kimi_k31_dcp_pack_indexer_aux_and_a5_quant_reuse() -> None:
 
 
 def test_draft_phase_clears_shared_stream() -> None:
-    case, ops, _ = _compile("deepseek-v4.1-flash", _A3, {"layers": 4, "quant": "w8a8_dynamic", "tp": 1, "ep": 1, "dp": 1, "multistream_overlap_shared_expert": True, "stack_version": "nightly"})
-    shared = next(op for op in ops.values() if op.stream == "shared_stream")
-    out, _ = insert_representations((shared, replace(shared, phase="draft")), case.runtime, case.model.activation_dtype)
+    case, nodes, _ = _compile(
+        "deepseek-v4.1-flash",
+        _A3,
+        {
+            "layers": 4,
+            "quant": "w8a8_dynamic",
+            "tp": 1,
+            "ep": 1,
+            "dp": 1,
+            "multistream_overlap_shared_expert": True,
+            "stack_version": "nightly",
+        },
+    )
+    shared = next(node for node in nodes.values() if node.stream == "shared_stream")
+    out, _ = insert_representations_logical((shared, replace(shared, role="draft")), case.runtime, case.model.activation_dtype)
     assert out[0].stream == "shared_stream" and out[1].stream == ""

@@ -18,6 +18,7 @@ from typing import Literal, TypeAlias
 from mindie_agent.sim.ir.bindings import CanonicalBytesEncoder, CanonicalValueEncoder
 from mindie_agent.sim.ir.total_values import JsonObject
 
+from .affine_legalize import BITS_PER_BYTE, is_dense_bits
 from .bindings import (
     DTypeCode,
     LayerQuantBinding,
@@ -31,10 +32,11 @@ from .bindings import (
     canonical_json_value,
     canonical_sha256,
 )
-from .cache_abi import KvPointwiseKind
+from .cache_abi import KvPointwiseKind, dtype_bytes
 from .comm_group_algebra import CANONICAL_RANK_GRID_ORDER
 from .feature_plan import StepPhase
 from .leaf_linkage import SpeculativeMethod, SpeculativeRole
+from .leaf_program import ResourceWorkTerms
 from .linear_sharding import EMPTY_LINEAR_SHARDING, LinearShardingPlan
 from .op_contracts import (
     EMPTY_OP_PORT_CONTRACT,
@@ -49,7 +51,7 @@ from .op_domain_contracts import EMPTY_LOGICAL_OP_ATTRIBUTES, LogicalOpAttribute
 from .op_enums import KernelFamily, PcpLanePolicy, QuantRole
 from .op_enums import StateObligationPlane as StateObligationPlane
 from .op_execution_contracts import EMPTY_OP_EXECUTION_CONTRACT, OpExecutionContract
-from .op_semantics import OpAlgebraicSemantics
+from .op_semantics import CollectiveSemantics, OpAlgebraicSemantics
 from .provenance import EMPTY_PROVENANCE, OpaqueProvenance
 from .total_values import EMPTY_SLOT, Slot
 
@@ -331,6 +333,8 @@ class SuperKernelRegionSpec:
 
 @dataclass(frozen=True, slots=True)
 class LogicalOpNode:
+    """Canonical SSA logical operator node with INV-SEMANTIC-FACTORIZATION."""
+
     op_id: str
     semantic_kind: KernelFamily
     layer_idx: int
@@ -526,3 +530,80 @@ class LogicalModelGraph:
 def logical_boundary_sha256(payload_sha256: str, roots: tuple[tuple[int, str], ...]) -> str:
     """Commit the graph payload and its root interface for independent replay."""
     return canonical_sha256((payload_sha256, roots))
+
+
+ZERO_KERNEL_VIEW_FAMILIES = frozenset({
+    "view", "reshape", "alias", "slice_view", "transpose_view",
+    "permute_view", "no_op", "noop", "metadata_only",
+})
+_NON_STRIDED_VIEW_FAMILIES = frozenset({"barrier", "view"})
+
+
+def _node_primary_shape(node: LogicalOpNode) -> tuple[int, ...]:
+    if node.logical_outputs and node.logical_outputs[0].shape:
+        return node.logical_outputs[0].shape
+    if node.ports.tensor_outputs and node.ports.tensor_outputs[0].shape.present:
+        return node.ports.tensor_outputs[0].shape.value
+    if node.ports.output_layout.present and node.ports.output_layout.value.shape.present:
+        return node.ports.output_layout.value.shape.value
+    return ()
+
+
+def _node_primary_dtype(node: LogicalOpNode) -> str:
+    if node.logical_outputs:
+        return node.logical_outputs[0].dtype.value
+    if node.ports.tensor_outputs and node.ports.tensor_outputs[0].dtype.present:
+        return node.ports.tensor_outputs[0].dtype.value.value
+    if node.logical_inputs:
+        return node.logical_inputs[0].dtype.value
+    return "bf16"
+
+
+def _resource_work_nonzero(work: ResourceWorkTerms) -> bool:
+    return (
+        any((work.aiv_ops, work.mte1_bytes, work.mte2_aic_bytes, work.mte2_aiv_bytes,
+             work.mte3_bytes, work.fixpipe_bytes, work.hbm_read_bytes, work.hbm_write_bytes,
+             work.l2_bytes, work.hccl_bytes, work.aicpu_ms))
+        or any(amount for _, amount in (*work.aic_flops, *work.aiv_ops_by_dtype))
+        or any(term.amount for term in work.extended)
+        or any(term.byte_count for term in work.fabric_work)
+    )
+
+
+def is_zero_kernel_view_node(node: LogicalOpNode) -> bool:
+    """True for dense zero-kernel views, aliases, and internal non-kernel stages (INV-AFFINE-BIT-LEGALIZATION)."""
+    family = node.semantic_kind
+    strided = (
+        node.logical_attrs.view.value_or(False) and family not in _NON_STRIDED_VIEW_FAMILIES
+        and not node.ports.alias_of.present and node.ports.materialization != Slot.of("view")
+    )
+    if strided or family in {"slice_view", "tensor_view"}:
+        if node.ports.materialized.value_or(False):
+            return False
+        declared = node.ports.source_layout if node.ports.source_layout.present else (
+            node.ports.output_layout if node.ports.alias_of.present else EMPTY_SLOT
+        )
+        if declared.present:
+            source, quant, fallback = declared.value, node.quant, _node_primary_dtype(node)
+            shape = source.shape.value_or(_node_primary_shape(node))
+            src_dt = quant.input_dtype.value.value if quant.input_dtype.present else quant.input_format.text_or(fallback)
+            dst_dt = quant.output_dtype.value.value if quant.output_dtype.present else quant.output_format.text_or(fallback)
+            if src_dt.casefold() != dst_dt.casefold():
+                return False
+            elem_bits = int(BITS_PER_BYTE * dtype_bytes(dst_dt))
+            aligned = source.offset * elem_bits % max(BITS_PER_BYTE, elem_bits) == 0
+            if source.strides or not shape:
+                return aligned and is_dense_bits(shape, tuple(stride * elem_bits for stride in source.strides), elem_bits)
+            return not strided and aligned
+        if strided:
+            return False
+    if family in ZERO_KERNEL_VIEW_FAMILIES or node.ports.alias_of.present or node.execution.lowering.launch_count.value_or(-1) == 0:
+        return True
+    if family != "tensor_view" or node.ports.materialized.value_or(False):
+        return False
+    if node.execution.lowering.resource_work.present and _resource_work_nonzero(node.execution.lowering.resource_work.value):
+        return False
+    has_collective = node.sharding.wire_bytes.value_or(0.0) > 0.0 or (
+        node.semantics.present and isinstance(node.semantics.value, CollectiveSemantics)
+    )
+    return not any((node.execution.memory.mte1_bytes.value_or(0.0), node.quant.fixpipe_bytes.value_or(0.0), has_collective))

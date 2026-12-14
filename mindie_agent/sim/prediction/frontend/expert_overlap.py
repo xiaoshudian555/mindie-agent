@@ -14,7 +14,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, SupportsIndex, SupportsInt, TypedDict
+from typing import SupportsIndex, SupportsInt, TypedDict
 
 from mindie_agent.contracts.ir.types import MeshAxisName
 from mindie_agent.sim.ir import op_enums
@@ -28,7 +28,6 @@ from mindie_agent.sim.ir.op_domain_contracts import (
     TensorGeometry,
     TensorLayoutDeclaration,
 )
-from mindie_agent.sim.ir.op_extended_contracts import TransportExecutionDeclaration
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction import fusion_regions as fr
 from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder, SsaCollectiveKind
@@ -37,13 +36,9 @@ from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from .expert_parallelism import (
     _EXPLICIT_ROUTING_BASES,
     _INT_ROW_TOL,
-    _matrix_link_bytes,
     _scale_peer_traffic,
     _validate_overlap,
 )
-
-if TYPE_CHECKING:
-    from mindie_agent.sim.schema.operators import OpSpec
 
 
 class _ReceivedValueContract(TypedDict):
@@ -389,7 +384,7 @@ def split_ep_alltoall_combine_overlap_logical(
         parts = (*parts, CommunicatorId(dispatch_overlap_id))
     if width < 2 or n1 < 1 or n2 < 1:
         if parts and dispatch_overlap_id is not None:
-            upd = replace(node, data_deps=tuple(dict.fromkeys((*node.data_deps, dispatch_overlap_id))), sharding=replace(sharding, reverse_of_collective_parts=parts))
+            upd = replace(node, data_deps=tuple(dict.fromkeys((*node.data_deps, dispatch_overlap_id), True)), sharding=replace(sharding, reverse_of_collective_parts=parts))
             return (upd,), upd.op_id
         return (node,), node.op_id
 
@@ -401,87 +396,5 @@ def split_ep_alltoall_combine_overlap_logical(
 
     r1, r2 = n1 / width, n2 / width
     over_n = mark_cols(_with_column_width_logical(_scale_node_portion(node, r1, suffix="_overlap", stream="ep_alltoall_comm_stream", deps=overlap_deps or node.data_deps), n1, ratio=r1, start=0), 0, n1)
-    main_n = mark_cols(_with_column_width_logical(_scale_node_portion(node, r2, deps=tuple(dict.fromkeys((*main_deps, over_n.op_id)))), n2, ratio=r2, start=n1), n1, width)
+    main_n = mark_cols(_with_column_width_logical(_scale_node_portion(node, r2, deps=tuple(dict.fromkeys((*main_deps, over_n.op_id), True))), n2, ratio=r2, start=n1), n1, width)
     return (over_n, main_n), main_n.op_id
-
-
-# ---------------------------------------------------------------------------
-# TEMP_B2_TO_B4_BRIDGE: Thin OpSpec public wrappers (deleted in Wave B3/B4)
-# ---------------------------------------------------------------------------
-
-def declare_received_value(
-    op: OpSpec, *, dtype: str, shape: Sequence[int], row_bytes: float, storage: str = "",
-    binding: str = "static", binding_name: str = "", state_version: int | str | None = None,
-    issued_rows: int | None = None, capacity_rows: int | None = None,
-) -> OpSpec:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec to ``declare_received_value_logical``."""
-    upd = declare_received_value_logical(
-        fr.bridge_op_to_logical(op), dtype=dtype, shape=shape, row_bytes=row_bytes, storage=storage,
-        binding=binding, binding_name=binding_name, state_version=state_version, issued_rows=issued_rows, capacity_rows=capacity_rows,
-    )
-    return replace(op, dtype=dtype, ports=upd.ports, quant=upd.quant, execution=upd.execution)
-
-
-def received_value_contract(op: OpSpec) -> _ReceivedValueContract:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec to ``received_value_contract_logical``."""
-    return received_value_contract_logical(fr.bridge_op_to_logical(op))
-
-
-def _project_split_op(base: OpSpec, part: LogicalOpNode, *, ratio: float, link_override: float | None = None) -> OpSpec:
-    suffix = "_overlap" if part.op_id != base.op_id else ""
-    projected = fr.bridge_logical_to_op(part, default_phase=base.phase)
-    return replace(
-        projected, family=base.family, recipe=base.recipe + suffix,
-        flops=base.flops * ratio, vector_ops=base.vector_ops * ratio,
-        hbm_bytes=base.hbm_bytes * ratio, mte2_bytes=base.mte2_bytes * ratio, mte3_bytes=base.mte3_bytes * ratio,
-        link_bytes=link_override if link_override is not None else base.link_bytes * ratio,
-        dtype=base.dtype, notes=base.notes, coverage=base.coverage, provenance=base.provenance,
-    )
-
-
-def split_ep_alltoall_dispatch_overlap(
-    op: OpSpec, options: Mapping[str, float | str], *, rows: int | None = None,
-    row_bytes: float | None = None, row_cut: tuple[int, int] | None = None,
-) -> tuple[tuple[OpSpec, ...], str | None]:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec to ``split_ep_alltoall_dispatch_overlap_logical``."""
-    orig = fr.bridge_op_to_logical(op)
-    parts, overlap_id = split_ep_alltoall_dispatch_overlap_logical(orig, options, rows=rows, row_bytes=row_bytes, row_cut=row_cut)
-    if len(parts) == 1:
-        return (op,), overlap_id
-    overlap = float(options["overlap"]) if "overlap" in options else 0.0
-    main_n, over_n = parts
-    traffic = op.sharding.peer_traffic
-    is_mat = traffic.present and traffic.value.model == Slot.of("matrix") and (
-        op.execution.moe.routing_basis.text_or("") in _EXPLICIT_ROUTING_BASES or op.sharding.traffic_model.text_or("") in _EXPLICIT_ROUTING_BASES
-    )
-    if is_mat:
-        tr = op.execution.transport.value_or(TransportExecutionDeclaration())
-        basis, rank = tr.peer_volume_basis.text_or(op.execution.moe.peer_basis.text_or("")), op.execution.moe.peer_rank.value_or(0)
-        m_link = _matrix_link_bytes(tuple(r.payload_bytes for r in main_n.sharding.peer_traffic.value.rows), peer_volume_basis=basis, rank=rank)
-        t_link = _matrix_link_bytes(tuple(r.payload_bytes for r in over_n.sharding.peer_traffic.value.rows), peer_volume_basis=basis, rank=rank)
-        return (_project_split_op(op, main_n, ratio=1.0 - overlap, link_override=m_link), _project_split_op(op, over_n, ratio=overlap, link_override=t_link)), overlap_id
-    cut = main_n.sharding.ep_alltoall_row_cut
-    if cut.present and (tot := cut.value.start + cut.value.stop) > 0:
-        r1, r2 = cut.value.start / tot, cut.value.stop / tot
-    else:
-        r1, r2 = 1.0 - overlap, overlap
-    return (_project_split_op(op, main_n, ratio=r1), _project_split_op(op, over_n, ratio=r2)), overlap_id
-
-
-def split_ep_alltoall_combine_overlap(
-    op: OpSpec, options: Mapping[str, float | str], *, overlap_deps: tuple[str, ...],
-    main_deps: tuple[str, ...], dispatch_overlap_id: str | None = None, column_split: tuple[int, int] | None = None,
-) -> tuple[tuple[OpSpec, ...], str]:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec to ``split_ep_alltoall_combine_overlap_logical``."""
-    orig = fr.bridge_op_to_logical(op)
-    parts, last_id = split_ep_alltoall_combine_overlap_logical(
-        orig, options, overlap_deps=overlap_deps, main_deps=main_deps,
-        dispatch_overlap_id=dispatch_overlap_id, column_split=column_split,
-    )
-    if len(parts) == 1:
-        p = parts[0]
-        return (op if p is orig else replace(op, deps=p.data_deps, sharding=p.sharding),), last_id
-    over_n, main_n = parts
-    cut = over_n.sharding.ep_alltoall_column_cut.value
-    tot = cut.start + cut.stop
-    return (_project_split_op(op, over_n, ratio=cut.start / tot), _project_split_op(op, main_n, ratio=cut.stop / tot)), last_id

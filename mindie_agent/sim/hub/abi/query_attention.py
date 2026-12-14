@@ -213,9 +213,12 @@ def _dsa_query(_call: AbiCallContext, _abi: AbiDescriptor, query: AbiQueryKey) -
         return project_ports(replace(query, operands=ops_in, outputs=(out, lse)),
                              ("q", "ori_kv", "-ori_sparse_indices", "-metadata"), ("attn_out", "softmax_lse"))
     q_port = by_role["q"] if "q" in by_role else query.operands[0]
-    kv_ports = [by_role["ori_kv"], *([by_role["cmp_kv"]] if "cmp_kv" in by_role else ())] if "ori_kv" in by_role else [
-        p for p in query.operands[1:] if p.dtype == "bf16"
-    ][:2]
+    if "ori_kv" in by_role:
+        kv_ports = [by_role["ori_kv"]]
+        if "cmp_kv" in by_role:
+            kv_ports.append(by_role["cmp_kv"])
+    else:
+        kv_ports = [p for p in query.operands[1:] if p.dtype == "bf16"][:2]
     ops_in = (q_port, *kv_ports)
     return project_ports(replace(query, operands=ops_in), ("q", "ori_kv", "cmp_kv")[:len(ops_in)],
                          ("attn_out", "softmax_lse")[:len(query.outputs)])
@@ -306,7 +309,7 @@ def _gdn_gating_query(call: AbiCallContext, _abi: AbiDescriptor, query: AbiQuery
 
 
 def _causal_conv_query(call: AbiCallContext, _abi: AbiDescriptor, query: AbiQueryKey) -> AbiQueryKey:
-    if (call.op.semantic_kind not in {"short_convolution", "causal_conv1d_fn"} and call.legacy_tag != "short_convolution") or not query.operands or len(query.outputs) != 1:
+    if call.op.semantic_kind not in {"short_convolution", "causal_conv1d_fn"} or not query.operands or len(query.outputs) != 1:
         return query
     ports = {p.role: p for p in query.operands}
     weight, state = ports.get("weight"), ports.get("conv_states")

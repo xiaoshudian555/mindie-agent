@@ -8,11 +8,11 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Internal SSA primitive parameter, inference, and OpSpec bridge subpackage.
+"""Internal SSA primitive parameter, inference, and contract assembly subpackage.
 
-[Role] Partition parameter contracts, pure shape/layout transfer rules, and the
-  lossless OpSpec bridge behind ``mindie_agent.sim.prediction.ssa_builder``.
-[Invariants] Strict acyclic DAG: ``params`` -> ``infer`` -> ``bridge`` ->
+[Role] Partition parameter contracts, pure shape/layout transfer rules, and pure
+  ``LogicalOpNode`` contract assembly behind ``mindie_agent.sim.prediction.ssa_builder``.
+[Invariants] Strict acyclic DAG: ``params`` -> ``infer`` -> ``assemble`` ->
   ``ssa_builder``. Public callers import from ``ssa_builder``.
 [Timeouts & Locks] Pure metadata package; no I/O or locks.
 [Side-Effect Policy] No module-level mutable state.

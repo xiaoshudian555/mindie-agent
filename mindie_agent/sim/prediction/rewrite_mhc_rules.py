@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from types import MappingProxyType
 
@@ -24,7 +24,7 @@ from mindie_agent.sim.ir import (
     physical_plan,
 )
 from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
-from mindie_agent.sim.ir.domain_types import OpFamilyId, ResourceKey, SymbolName, dtype_flop_entries
+from mindie_agent.sim.ir.domain_types import OpFamilyId, ResourceKey, SymbolName
 from mindie_agent.sim.ir.graph_rewriter import PortRef, SubgraphRewriteSession, build_def_use_index
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_contracts import PortBindingRecord
@@ -32,15 +32,11 @@ from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclaration
 from mindie_agent.sim.ir.op_semantics import RotaryPositionalSemantics
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.schema.common import dtype_bytes
-from mindie_agent.sim.schema.json_wire import JsonValue, project_json
-from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.schema.json_wire import project_json
 
 from .fusion_regions import (
     apply_subgraph_rewrite_session,
-    bridge_logical_to_ops,
-    bridge_ops_to_logical,
     fold_fusion_execution_logical,
-    fold_region_metadata,
     lookup_or,
     node_capture,
     node_has_collective,
@@ -97,6 +93,21 @@ def _node_inputs_for_deps(
     return tuple(inputs), tuple(producers)
 
 
+def _dep_ordered_inputs(
+    deps: tuple[str, ...], bindings: tuple[PortBindingRecord, ...], by_id: Mapping[str, LogicalOpNode],
+) -> tuple[tuple[TensorSpec, ...], tuple[tuple[int, str, str], ...]]:
+    inputs, producers = list[TensorSpec](), list[tuple[int, str, str]]()
+    for dep in deps:
+        if (prod := by_id.get(dep)) is None:
+            continue
+        pnames = tuple(rec.port.value for rec in bindings if rec.producer.value == dep) or ("",)
+        for pname in pnames:
+            if (spec := (node_output_spec(prod, pname) if pname else node_output_spec(prod)) or node_output_spec(prod)) is not None:
+                producers.append((len(inputs), prod.op_id, spec.name))
+                inputs.append(spec)
+    return tuple(inputs), tuple(producers)
+
+
 def _is_hc_norm_node(node: LogicalOpNode) -> bool:
     pw = node.execution.pointwise
     return node.semantic_kind == "rmsnorm" and pw.hc_mult.present and pw.hidden_size.present and pw.norm_weight_offset.value_or(0.0) == 1.0
@@ -119,6 +130,24 @@ def hc_down_logical_shape_logical(down: LogicalOpNode) -> tuple[int, ...]:
     return matrix_shape
 
 
+def _hc_pre_input_geometry(
+    prod_shape: tuple[int, ...], branches: int, hidden: int, fallback_rows: int,
+) -> tuple[int, tuple[int, int, int]]:
+    """Derive explicit ``[M, C, H]`` input geometry from producer edge without double-dividing ``C``."""
+    expanded = branches * hidden
+    actual_m = fallback_rows
+    if prod_shape:
+        if len(prod_shape) >= _MATRIX_RANK and prod_shape[-_PAIR_RANK:] == (branches, hidden):
+            actual_m = math.prod(prod_shape[:-_PAIR_RANK])
+        elif len(prod_shape) >= _PAIR_RANK and prod_shape[-1] in {expanded, hidden}:
+            actual_m = math.prod(prod_shape[:-1])
+        elif len(prod_shape) == 1 and expanded > 0 and prod_shape[0] % expanded == 0:
+            actual_m = prod_shape[0] // expanded
+    if actual_m <= 0:
+        actual_m = fallback_rows
+    return actual_m, (actual_m, branches, hidden)
+
+
 def fuse_native_hyper_connections_logical(
     nodes: tuple[LogicalOpNode, ...], sinkhorn_iters: Mapping[int, int],
 ) -> tuple[LogicalOpNode, ...]:
@@ -126,7 +155,7 @@ def fuse_native_hyper_connections_logical(
     work = tuple(nodes)
     by_id, def_use = {n.op_id: n for n in work}, build_def_use_index(work)
     ctrl_srcs = {dep for n in work for dep in n.control_deps}
-    pending: list[tuple[tuple[LogicalOpNode, ...], LogicalOpNode, LogicalOpNode, str]] = []
+    pending: list[tuple[tuple[LogicalOpNode, ...], LogicalOpNode, LogicalOpNode, str, bool]] = []
     claimed: set[str] = set()
     for mix in work:
         if (mix.execution.pointwise.hc_role != Slot.of("pre_mix") or node_primary_dtype(mix) != DTypeCode.BF16
@@ -159,27 +188,39 @@ def fuse_native_hyper_connections_logical(
             continue
         rows, mixed, expanded = proj_shape
         hidden, branches = post.execution.pointwise.hidden_size.value_or(0), post.execution.pointwise.hc_mult.value_or(0)
+        post_shape = node_primary_shape(post)
         if (not rows or not hidden or not branches or expanded != hidden * branches
-                or mixed != (_PAIR_RANK + branches) * branches or node_primary_shape(post) != (rows, expanded)):
+                or mixed != (_PAIR_RANK + branches) * branches
+                or post_shape not in {(rows, expanded), (rows, branches, hidden)}):
             continue
-        post_sh, comb_sh, mix_dt = (rows, branches), (rows, branches, branches), node_primary_dtype(mix)
-        execution = fold_fusion_execution_logical(mix, members, implementation=physical_plan.HC_PRE_FUSED)
-        kernel = leaf_specs.HyperConnKernelSpec(
-            variant="mhc_fused_native", tokens=rows, hidden_size=hidden, dtype=mix_dt,
-            mhc=Slot.of(leaf_specs.MhcParams(branches, mixed, sinkhorn_iters[mix.layer_idx])),
-        )
         res_bind = tuple(p for p in values.ports.input_bindings.value_or((PortBindingRecord(NodeId(residual), PortName("output")),)) if p.producer.value == residual)
         in_specs, in_prods = _node_inputs_for_deps((residual,), res_bind, by_id)
+        prod_shape = in_specs[0].shape if in_specs else ()
+        actual_m, hc_in_shape = _hc_pre_input_geometry(prod_shape, branches, hidden, rows)
+        mix_dt = node_primary_dtype(mix)
+        in_name = in_specs[0].name if in_specs else f"{residual}.output"
+        in_dt = in_specs[0].dtype if in_specs else mix_dt
+        explicit_in_specs = (_spec(in_name, hc_in_shape, in_dt), *in_specs[1:])
+        x_geom = op_domain_contracts.TensorGeometry(PortName("x"), Slot.of(in_dt), Slot.of(hc_in_shape))
+        out_sh, post_sh, comb_sh = (actual_m, hidden), (actual_m, branches), (actual_m, branches, branches)
+        execution = fold_fusion_execution_logical(mix, members, implementation=physical_plan.HC_PRE_FUSED)
+        kernel = leaf_specs.HyperConnKernelSpec(
+            variant="mhc_fused_native", tokens=actual_m, hidden_size=hidden, dtype=mix_dt,
+            mhc=Slot.of(leaf_specs.MhcParams(branches, mixed, sinkhorn_iters[mix.layer_idx])),
+        )
         fused_mix = replace(
-            mix, logical_inputs=in_specs, data_deps=(residual,), input_producers=in_prods,
-            logical_outputs=(_spec("output", (rows, hidden), mix_dt), _spec("post", post_sh, DTypeCode.FP32), _spec("comb", comb_sh, DTypeCode.FP32)),
-            ports=replace(mix.ports, input_bindings=Slot.of(res_bind), tensor_outputs=(
-                op_domain_contracts.TensorGeometry(PortName("output"), Slot.of(mix_dt), Slot.of((rows, hidden))),
+            mix, logical_inputs=explicit_in_specs, data_deps=(residual,), input_producers=in_prods,
+            logical_outputs=(_spec("output", out_sh, mix_dt), _spec("post", post_sh, DTypeCode.FP32), _spec("comb", comb_sh, DTypeCode.FP32)),
+            ports=replace(mix.ports, input_bindings=Slot.of(res_bind), tensor_inputs=(x_geom,), tensor_outputs=(
+                op_domain_contracts.TensorGeometry(PortName("output"), Slot.of(mix_dt), Slot.of(out_sh)),
                 op_domain_contracts.TensorGeometry(PortName("post"), Slot.of(DTypeCode.FP32), Slot.of(post_sh)),
                 op_domain_contracts.TensorGeometry(PortName("comb"), Slot.of(DTypeCode.FP32), Slot.of(comb_sh)),
             )),
             execution=replace(
-                execution, pointwise=replace(execution.pointwise, hc_role=Slot.of("pre_fused")),
+                execution, pointwise=replace(
+                    execution.pointwise, hidden_size=Slot.of(hidden), hc_mult=Slot.of(branches),
+                    hc_role=Slot.of("pre_fused"),
+                ),
                 kernels=Slot.of(replace(execution.kernels.value_or(KernelExecutionDeclarations()), hyper_connection=Slot.of(kernel))),
             ),
         )
@@ -191,19 +232,20 @@ def fuse_native_hyper_connections_logical(
             ports=replace(post.ports, input_bindings=Slot.of((*post_ports, PortBindingRecord(NodeId(sinkhorn.op_id), PortName("post")), PortBindingRecord(NodeId(sinkhorn.op_id), PortName("comb"))))),
         )
         claimed.update(constituents)
-        pending.append((members, fused_mix, upd_post, sinkhorn.op_id))
+        pending.append((members, fused_mix, upd_post, sinkhorn.op_id, actual_m == rows))
     if not pending:
         return work
-    post_updates = {post.op_id: post for _, _, post, _ in pending}
+    post_updates = {post.op_id: post for _, _, post, _, _ in pending}
     session = SubgraphRewriteSession(tuple(lookup_or(post_updates, n.op_id, n) for n in work))
-    for members, fused_mix, _, sinkhorn_id in pending:
+    for members, fused_mix, _, sinkhorn_id, same_rows in pending:
         out_map = {
             PortRef(NodeId(fused_mix.op_id), PortName("output")): PortRef(NodeId(fused_mix.op_id), PortName("output")),
             PortRef(NodeId(sinkhorn_id), PortName("post")): PortRef(NodeId(fused_mix.op_id), PortName("post")),
             PortRef(NodeId(sinkhorn_id), PortName("comb")): PortRef(NodeId(fused_mix.op_id), PortName("comb")),
         }
         apply_subgraph_rewrite_session(
-            session, members, (fused_mix,), out_map, execution_aliases={m.op_id: fused_mix.op_id for m in members[:-1]},
+            session, members, (fused_mix,), out_map, preserve_shape=same_rows,
+            execution_aliases={m.op_id: fused_mix.op_id for m in members[:-1]},
         )
     return session.result()
 
@@ -355,7 +397,16 @@ def rewrite_hyper_connections_logical(
         )
         if post_id is not None and (p_idx := session.pos.get(post_id)) is not None:
             pn = session.nodes[p_idx]
-            session.splice(p_idx, p_idx, (replace(pn, execution=replace(pn.execution, pointwise=replace(pn.execution.pointwise, hc_role=Slot.of("final_collapse_mix")))),))
+            p_binds = (
+                *(b for b in pn.ports.input_bindings.value_or(()) if b.producer.value != cur_fused.op_id),
+                PortBindingRecord(NodeId(cur_fused.op_id), PortName("inject")),
+            )
+            p_ins, p_prods = _dep_ordered_inputs(pn.data_deps, p_binds, session.by_id)
+            session.splice(p_idx, p_idx, (replace(
+                pn, logical_inputs=p_ins, input_producers=p_prods,
+                ports=replace(pn.ports, input_bindings=Slot.of(p_binds)),
+                execution=replace(pn.execution, pointwise=replace(pn.execution.pointwise, hc_role=Slot.of("final_collapse_mix"))),
+            ),))
     return session.result()
 
 
@@ -380,7 +431,7 @@ def _collect_pre_mix_rewrites(
     if (norm_node is not None and norm_node.semantic_kind in {"rmsnorm", "rmsnorm_quant"}
             and norm_node.stage == node.stage and norm_node.stream == node.stream
             and node.op_id not in claimed and norm_node.op_id not in claimed):
-        fused_deps = tuple(dict.fromkeys((ready_id, affine.op_id)))
+        fused_deps = tuple(dict.fromkeys((ready_id, affine.op_id), False))
         in_specs, in_prods = _node_inputs_for_deps(fused_deps, (), by_id)
         fused_norm = replace(
             norm_node, data_deps=fused_deps, logical_inputs=in_specs, input_producers=in_prods,
@@ -517,7 +568,7 @@ def _qkv_source_index_logical(
             for anchor_id in lookup_or(member_to_anchors, dep, ()):
                 by_anchor.setdefault(anchor_id, []).append(dep)
         if by_anchor:
-            consumer_sources[node.op_id] = {aid: tuple(dict.fromkeys(srcs)) for aid, srcs in by_anchor.items()}
+            consumer_sources[node.op_id] = {aid: tuple(dict.fromkeys(srcs, False)) for aid, srcs in by_anchor.items()}
     return consumer_sources
 
 
@@ -577,16 +628,19 @@ def qkv_norm_rope_fusion_logical(nodes: Sequence[LogicalOpNode], source_dtype: s
     rewrites: list[tuple[tuple[LogicalOpNode, ...], LogicalOpNode, dict[PortRef, PortRef], dict[tuple[str, str], str]]] = []
     group_member_ports: dict[str, dict[str, str]] = {}
     group_member_ids: dict[str, frozenset[str]] = {}
+    def _member_pos(node: LogicalOpNode) -> int:
+        return pos[node.op_id]
+
     for key, members in groups.items():
         if len(members) < _PAIR_RANK:
             continue
-        ordered = tuple(sorted(members, key=lambda m: pos[m.op_id]))
+        ordered = tuple(sorted(members, key=_member_pos))
         outputs = _qkv_declared_outputs_logical(ordered, key)
         if not outputs:
             continue
         member_ids = frozenset(m.op_id for m in ordered)
         anchor = ordered[-1]
-        ext_deps = tuple(dict.fromkeys(dep for m in ordered for dep in m.data_deps if dep not in member_ids))
+        ext_deps = tuple(dict.fromkeys((dep for m in ordered for dep in m.data_deps if dep not in member_ids), False))
         shapes = {o.port.value: o.shape.value for o in outputs}
         member_ports = {anchor.op_id: "key"}
         for mem in ordered:
@@ -738,131 +792,3 @@ def gdn_projection_overlap_logical(nodes: Sequence[LogicalOpNode], source_dtype:
         else:
             out.append(node)
     return tuple(out) if changed else work
-
-
-# ---------------------------------------------------------------------------
-# TEMP_B2_TO_B4_BRIDGE: Thin OpSpec public wrappers (deleted in Wave B3/B4)
-# ---------------------------------------------------------------------------
-
-def users_map(ops: Iterable[OpSpec]) -> defaultdict[str, list[str]]:
-    """# TEMP_B2_TO_B4_BRIDGE: legacy OpSpec dependency user map."""
-    users: defaultdict[str, list[str]] = defaultdict(list)
-    for op in ops:
-        for dep in op.deps:
-            users[dep].append(op.op_id)
-    return users
-
-
-def merge_meta(
-    *ops: OpSpec, primary_anchor_id: str | None = None, output_port_aliases: Mapping[str, JsonValue] | None = None,
-    extra: Sequence[tuple[str, JsonValue]] | Mapping[str, JsonValue] = (),
-) -> tuple[tuple[str, JsonValue], ...]:
-    """# TEMP_B2_TO_B4_BRIDGE: project folded region metadata."""
-    return tuple((k, project_json(v)) for k, v in fold_region_metadata(ops, primary_anchor_id=primary_anchor_id, output_port_aliases=output_port_aliases, extra=extra))
-
-
-def _merge_matrix_flops(left: Sequence[tuple[str, float]], right: Sequence[tuple[str, float]]) -> tuple[tuple[str, float], ...]:
-    totals: dict[str, float] = {}
-    for entries in (left, right):
-        for dt, amt in (entries or ()):
-            totals[str(dt)] = totals.get(str(dt), 0.0) + float(amt)
-    return tuple(totals.items())
-
-
-def fuse_native_hyper_connections(ops: tuple[OpSpec, ...], sinkhorn_iters: Mapping[int, int]) -> tuple[OpSpec, ...]:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec stream to ``fuse_native_hyper_connections_logical``."""
-    orig = bridge_ops_to_logical(ops)
-    rw = fuse_native_hyper_connections_logical(orig, sinkhorn_iters)
-    return ops if rw == orig else tuple(bridge_logical_to_ops(rw, ops, orig))
-
-
-def mhc_boundary_fusion_overlap(
-    ops: Sequence[OpSpec], source_dtype: str, *, max_rows: int = 0, require_captured: bool = False,
-) -> list[OpSpec]:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec stream to ``mhc_boundary_fusion_overlap_logical``."""
-    orig = bridge_ops_to_logical(ops)
-    rw = mhc_boundary_fusion_overlap_logical(orig, source_dtype, max_rows=max_rows, require_captured=require_captured)
-    if rw == orig:
-        return list(ops)
-    orig_by_id, orig_users = {op.op_id: op for op in ops}, users_map(ops)
-    out: list[OpSpec] = []
-    for op, node in zip(bridge_logical_to_ops(rw, ops, orig), rw, strict=True):
-        members, orig_op = node.execution.fusion.fused_members, orig_by_id.get(op.op_id)
-        if not members or orig_op is None or members == orig_op.execution.fusion.fused_members:
-            out.append(op)
-            continue
-        m_ops = tuple(orig_by_id[mid] for mid in members if mid in orig_by_id)
-        impl = node.execution.fusion.fusion_boundary.value.implementation.text_or("") if node.execution.fusion.fusion_boundary.present else ""
-        if impl == COEFFICIENT_FUSION_RECIPE and len(m_ops) == 5:
-            vals, proj, inv_rms, affine, sink = m_ops
-            rd = float(vals.mte2_bytes) + max(0.0, float(proj.mte2_bytes) - float(vals.mte3_bytes)) + max(0.0, float(affine.mte2_bytes) - float(proj.mte3_bytes) - float(inv_rms.mte3_bytes))
-            wr = float(sink.mte3_bytes)
-            out.append(replace(
-                op, recipe=COEFFICIENT_FUSION_RECIPE, dtype=COEFFICIENT_FUSION_DTYPE, layout=proj.layout,
-                semantic_shape=proj.semantic_shape, local_shape=proj.local_shape, padded_shape=proj.padded_shape, launch_shape=proj.launch_shape,
-                flops=sum(float(m.flops) for m in m_ops), matrix_flops_typed=proj.matrix_flops_typed,
-                vector_ops=sum(float(m.vector_ops) for m in m_ops), mte2_bytes=rd, mte3_bytes=wr, hbm_bytes=rd + wr,
-            ))
-        elif len(m_ops) == _PAIR_RANK and m_ops[0].execution.pointwise.hc_role == Slot.of("pre_mix"):
-            mix_op, norm_op = m_ops
-            rd, wr = float(mix_op.mte2_bytes) + norm_op.execution.pointwise.norm_gamma_runtime_bytes.value_or(0.0), float(norm_op.mte3_bytes)
-            out.append(replace(op, vector_ops=float(mix_op.vector_ops) + float(norm_op.vector_ops), mte2_bytes=rd, mte3_bytes=wr, hbm_bytes=rd + wr))
-        elif len(m_ops) == 5 and m_ops[-1].execution.pointwise.hc_role == Slot.of("gate_mix"):
-            hn, hd, hs, hu, mix_op = m_ops
-            rd = float(hn.mte2_bytes) + max(0.0, float(hd.mte2_bytes) - float(hn.mte3_bytes)) + max(0.0, float(hu.mte2_bytes) - float(hs.mte3_bytes))
-            has_ext = any(u not in {m.op_id for m in m_ops} for u in lookup_or(orig_users, hd.op_id, ()))
-            mult = hd.execution.pointwise.hc_mult.value_or(0) or hn.execution.pointwise.hc_mult.value_or(0) or mix_op.execution.pointwise.hc_mult.value_or(LOWRANK_HC_DEFAULT_MULT)
-            gate_b = min(float(hd.mte3_bytes), float((int(mix_op.local_shape[0]) if mix_op.local_shape else 0) * mult) * dtype_bytes(mix_op.dtype)) if has_ext else 0.0
-            wr = float(mix_op.mte3_bytes) + gate_b
-            out.append(replace(
-                op, flops=float(hd.flops) + float(hu.flops), matrix_flops_typed=dtype_flop_entries(_merge_matrix_flops(hd.matrix_flops, hu.matrix_flops)),
-                vector_ops=float(hn.vector_ops) + float(hs.vector_ops) + float(mix_op.vector_ops), mte2_bytes=rd, mte3_bytes=wr, hbm_bytes=rd + wr,
-            ))
-        else:
-            out.append(op)
-    return out
-
-
-def qkv_norm_rope_fusion(ops: Sequence[OpSpec], source_dtype: str) -> list[OpSpec]:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec stream to ``qkv_norm_rope_fusion_logical``."""
-    orig = bridge_ops_to_logical(ops)
-    rw = qkv_norm_rope_fusion_logical(orig, source_dtype)
-    if rw == orig:
-        return list(ops)
-    orig_by_id = {op.op_id: op for op in ops}
-    out: list[OpSpec] = []
-    for op, node in zip(bridge_logical_to_ops(rw, ops, orig), rw, strict=True):
-        bd, orig_op = node.execution.fusion.fusion_boundary, orig_by_id.get(op.op_id)
-        if bd.present and bd.value.implementation == Slot.of(_QKV_FUSED_IMPL) and (orig_op is None or orig_op.execution.fusion.fusion_boundary != bd):
-            members = tuple(orig_by_id[mid] for mid in node.execution.fusion.fused_members if mid in orig_by_id)
-            qkv = orig_by_id.get(op.deps[0]) if op.deps else None
-            in_rd = float(qkv.mte3_bytes) if qkv and qkv.mte3_bytes > 0 else max((float(m.mte2_bytes) for m in members), default=0.0)
-            rd = in_rd + sum(m.execution.pointwise.norm_gamma_runtime_bytes.value_or(0.0) for m in members)
-            wr = float(sum(s.logical_bytes for s in node.logical_outputs))
-            rets = tuple(o.port.value for o in node.ports.tensor_outputs if o.port.value != "query")
-            out.append(replace(op, recipe=_QKV_FUSED_IMPL, returns=rets, vector_ops=sum(float(m.vector_ops) for m in members), mte2_bytes=rd, mte3_bytes=wr, hbm_bytes=rd + wr))
-        else:
-            out.append(op)
-    return out
-
-
-def kda_in_kernel_l2norm(ops: Sequence[OpSpec], source_dtype: str) -> list[OpSpec]:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec stream to ``kda_in_kernel_l2norm_logical``."""
-    orig = bridge_ops_to_logical(ops)
-    rw = kda_in_kernel_l2norm_logical(orig, source_dtype)
-    if rw == orig:
-        return list(ops)
-    orig_by_id = {op.op_id: op for op in ops}
-    return [
-        replace(op, vector_ops=float(orig_op.vector_ops) + sum(p.vector_ops.value_or(0.0) for p in node.execution.fusion.fusion_phases[len(orig_op.execution.fusion.fusion_phases):]))
-        if (orig_op := orig_by_id.get(op.op_id)) is not None and len(node.execution.fusion.fusion_phases) > len(orig_op.execution.fusion.fusion_phases)
-        else op
-        for op, node in zip(bridge_logical_to_ops(rw, ops, orig), rw, strict=True)
-    ]
-
-
-def gdn_projection_overlap(ops: Sequence[OpSpec], source_dtype: str) -> list[OpSpec]:
-    """# TEMP_B2_TO_B4_BRIDGE: adapt OpSpec stream to ``gdn_projection_overlap_logical``."""
-    orig = bridge_ops_to_logical(ops)
-    rw = gdn_projection_overlap_logical(orig, source_dtype)
-    return list(ops) if rw == orig else bridge_logical_to_ops(rw, ops, orig)

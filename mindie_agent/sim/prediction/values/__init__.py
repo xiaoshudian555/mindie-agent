@@ -19,15 +19,6 @@
 from __future__ import annotations
 
 from mindie_agent.sim.prediction.values.rewrite import (
-    attach_quantized_ports_logical as attach_quantized_ports_logical,
-)
-from mindie_agent.sim.prediction.values.rewrite import (
-    rewire_replacements_logical as rewire_replacements_logical,
-)
-from mindie_agent.sim.prediction.values.rewrite import (
-    rewire_value_graph_logical as rewire_value_graph_logical,
-)
-from mindie_agent.sim.prediction.values.rewrite import (
     set_input_ports_logical as set_input_ports_logical,
 )
 from mindie_agent.sim.prediction.values.typed import (
@@ -63,7 +54,6 @@ from mindie_agent.sim.prediction.values.uses import (
 
 __all__ = (
     "LoweringValue",
-    "attach_quantized_ports_logical",
     "consumer_index_logical",
     "consumer_value_uses_logical",
     "index_selection_value_logical",
@@ -72,8 +62,6 @@ __all__ = (
     "project_consumer_input_views_logical",
     "project_matmul_input_view_logical",
     "rebind_op_precision_logical",
-    "rewire_replacements_logical",
-    "rewire_value_graph_logical",
     "set_input_ports_logical",
     "typed_value",
 )

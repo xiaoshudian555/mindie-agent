@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import re
 import statistics
 import sys
@@ -117,6 +118,9 @@ class LaunchComparison(TypedDict):
     phantom_duration_us: float
     missing_launches_without_duration: int
     phantom_launches_without_duration: int
+    observed_work_us: float | None
+    absolute_work_error_us: float | None
+    operator_l1_pct: float | None
     unshared_signature_fields: dict[str, int]
     stream_pairs_compared: int
     stream_topology_matches: bool | None
@@ -670,6 +674,44 @@ def _unmatched(launches: tuple[Launch, ...], matched: set[int]) -> tuple[dict[st
     return counts, duration, unknown
 
 
+def _operator_error(
+    sim: tuple[Launch, ...], sil: tuple[Launch, ...], pairs: Sequence[tuple[int, int]],
+) -> tuple[float, float] | None:
+    """Return observed work and non-cancelling error, in microseconds.
+
+    An expanded ABI repeats the *parent* service duration on every symbol.
+    Charge it once against the sum of its matched silicon occurrences. An
+    unmatched observed occurrence contributes its full duration. A parent with
+    no match likewise contributes its full prediction. A missing duration is
+    unknown, never a zero-cost launch.
+    """
+    if not sil:
+        return None
+    observed: list[float] = []
+    for row in sil:
+        duration = row.duration_us
+        if duration is None or duration < 0 or not math.isfinite(duration) or row.parent is not None:
+            return None
+        observed.append(duration)
+    by_launch = dict(pairs)
+    predicted: dict[tuple[bool, int], float] = {}
+    aligned: dict[tuple[bool, int], float] = {}
+    for index, row in enumerate(sim):
+        duration = row.duration_us
+        if duration is None or duration < 0 or not math.isfinite(duration):
+            return None
+        key = (False, index) if row.parent is None else (True, row.parent)
+        if predicted.setdefault(key, duration) != duration:
+            raise ValueError(f"inconsistent parent duration for occurrence {row.parent}")
+        aligned.setdefault(key, 0.0)
+        if index in by_launch:
+            aligned[key] += observed[by_launch[index]]
+    matched = set(by_launch.values())
+    missing = math.fsum(value for index, value in enumerate(observed) if index not in matched)
+    error = math.fsum(abs(value - aligned[key]) for key, value in predicted.items())
+    return math.fsum(observed), missing + error
+
+
 def compare_launches(predicted: Sequence[Launch | str], observed: Sequence[Launch | str]) -> LaunchComparison:
     if not isinstance(predicted, Sequence) or not isinstance(observed, Sequence) or isinstance(
         predicted, (str, bytes)
@@ -683,6 +725,7 @@ def compare_launches(predicted: Sequence[Launch | str], observed: Sequence[Launc
     passed = prefix == len(sim) == len(sil)
     pairs = _lcs(sim, sil, prefix)
     lcs = len(pairs)
+    work = _operator_error(sim, sil, pairs)
     missing, missing_us, missing_unknown = _unmatched(sil, {sil_idx for _, sil_idx in pairs})
     phantom, phantom_us, phantom_unknown = _unmatched(sim, {sim_idx for sim_idx, _ in pairs})
     unshared: dict[str, int] = {}
@@ -727,6 +770,9 @@ def compare_launches(predicted: Sequence[Launch | str], observed: Sequence[Launc
         "missing": missing, "unexpected": phantom, "missing_duration_us": missing_us,
         "phantom_duration_us": phantom_us, "missing_launches_without_duration": missing_unknown,
         "phantom_launches_without_duration": phantom_unknown, "unshared_signature_fields": unshared,
+        "observed_work_us": work[0] if work is not None else None,
+        "absolute_work_error_us": work[1] if work is not None else None,
+        "operator_l1_pct": 100 * work[1] / work[0] if work is not None and work[0] > 0 else None,
         "stream_pairs_compared": stream_pairs_compared,
         "stream_topology_matches": (
             len(stream_pairs) == len({sim_stream for sim_stream, _ in stream_pairs})
@@ -2337,9 +2383,10 @@ def _audit_case(entry: dict, root: Path) -> dict:
     try:
         case = compose_case(entry["model"], entry["hardware"], options=options)
         if pin is not None and version is not None:
+            environment = replace(case.runtime.environment_declaration, cann_version=version)
             case = replace(case, runtime=replace(
                 case.runtime, stack_version=pin.value,
-                metadata=(*case.runtime.metadata, ("cann_version", version)),
+                environment=Slot.of(environment),
             ))
             providers = case.runtime.environment_declaration.installed_providers
             snapshot = load_cann_abi_snapshot(case.machine.arch_family, version, installed_providers=providers)

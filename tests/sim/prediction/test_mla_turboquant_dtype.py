@@ -104,7 +104,7 @@ def test_mla_turboquant_key_tensor_view_lowers_to_int4(
     assert cache_abi.kv_layout == expected_layout
     assert cache_abi.packed_row_bytes_override == expected_row_bytes
 
-    attn_ops = [op for op in invocation.graphs[0] if op.execution.attention.attention_tensor_view.present]
+    attn_ops = [op for op in invocation.logical_graphs[0] if op.execution.attention.attention_tensor_view.present]
     assert len(attn_ops) == _LAYERS
     for op in attn_ops:
         view = op.execution.attention.attention_tensor_view.value
@@ -141,7 +141,7 @@ def test_mla_bf16_kv_tensor_view_non_regression(
     invocation = CanonicalOriginSpine(case).resolve_invocation(
         StepRequest(phase, tokens, context, _CONCURRENCY, scope="body", admission_mode=_PROBE),
     )
-    attn_ops = [op for op in invocation.graphs[0] if op.execution.attention.attention_tensor_view.present]
+    attn_ops = [op for op in invocation.logical_graphs[0] if op.execution.attention.attention_tensor_view.present]
     assert attn_ops
     for op in attn_ops:
         view = op.execution.attention.attention_tensor_view.value

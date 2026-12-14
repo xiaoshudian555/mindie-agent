@@ -50,7 +50,6 @@ from .checkpoint_reader import (
     _tensor_name,
     bits_per_elem,
 )
-from .config import entry_value
 from .expert_slots import ROUTED_TERMS, expert_slot_plan
 from .weight_terms import WeightTerm, _ceil_div
 
@@ -272,10 +271,9 @@ def target_parameter_is_active(term: WeightTerm, model: ModelSpec, exec_idx: Slo
             and (term.name in _INDEXER_NORMALIZATION or term.name == "indexer_weights" and plan.index_kpool == 1)):
         return False
     if term.name in _INDEXER_NORMALIZATION and plan.index_kpool_compress:
-        caller = entry_value(model.metadata, "native_keypool_caller")
-        if caller.present and isinstance(caller.value, dict):
-            capacity = caller.value["tail_capacity"]
-            return capacity != plan.index_kpool
+        caller = model.cache_policy.native_keypool_caller
+        if caller.present:
+            return caller.value.tail_capacity != plan.index_kpool
     return True
 
 
