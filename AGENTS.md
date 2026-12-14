@@ -3,6 +3,10 @@
 Single-package Ascend NPU AI infrastructure platform (`mindie_agent/`, Python `>=3.11`, `MulanPSL-2.0`).
 Runtime dependencies stay purely `PyYAML>=6.0,<7` and `packaging>=24.0` (`<= 12 MiB` compressed wheel).
 
+## Personal GitHub origin (this clone)
+
+This checkout's `origin` is the personal GitHub repo `xiaoshudian555/mindie-agent`. Daily work lands on `main` and is pushed to `origin`. Do **not** cut a new `feat/*` branch or open a PR against this personal repo for ordinary changes. Open a PR only when contributing a patch back to official `Ascend/MindIE-Agent` (`upstream`). Never `git push upstream`. Fetch `upstream/master` to see official updates.
+
 ## Single-Package Acyclic Architecture
 - **Shared Foundation**: `contracts/` (Python stdlib only) and `core/` (`contracts`, `core` only).
 - **Domain Services**: `remote`, `knowledge`, `coord` (`-> remote`), `diagnostics` (`-> remote`), `check` (`-> remote`), `debugger` (`-> remote`), `offload` (`-> remote, coord`).

@@ -4,6 +4,8 @@
 
 欢迎来到 **MindIE-Agent** 开源社区！
 
+> **本克隆覆盖（`xiaoshudian555/mindie-agent`）**：`origin` 是个人 GitHub 仓，日常在 `main` 上直接演进并 `git push origin`。不要为个人改动新开 `feat/` 再给自己提 PR。只有回馈官方 `Ascend/MindIE-Agent` 时才从 `main` 拉短分支、向 `upstream` 开 PR。`upstream` 禁止 push。下文「切出 `feat/<short-topic>`」仅适用于向官方贡献，不适用于本仓日常开发。
+
 MindIE-Agent 致力于构建**面向 AI Agent 的昇腾（Ascend）基础设施平台**——让每一条实战排障经验、每一个算子 ABI 契约、每一次因果性能推演都能沉淀为全社区共享的工程能力。无论你是昇腾算子与推理框架开发者、性能建模研究者，还是用 AI 编程助手日常工作的工程师，我们都非常欢迎你的贡献。
 
 ---

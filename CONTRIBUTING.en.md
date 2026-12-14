@@ -4,6 +4,8 @@
 
 Welcome to the **MindIE-Agent** open-source community!
 
+> **Override for this clone (`xiaoshudian555/mindie-agent`)**: `origin` is the personal GitHub repo. Land daily work on `main` and `git push origin`. Do not cut `feat/` branches or open PRs against this personal repo for ordinary changes. Open a PR only when contributing back to official `Ascend/MindIE-Agent` (`upstream`). Pushing to `upstream` is disabled. The `feat/<short-topic>` step below applies only to official contributions, not daily work here.
+
 MindIE-Agent builds **the Agent-Native AI Infrastructure Platform for Huawei Ascend**—turning hard-won NPU troubleshooting pitfalls, operator ABI contracts, and first-principles performance models into reusable intelligence for every engineer and AI coding assistant. Whether you build Ascend kernels and serving engines, research performance modeling, or ship systems software with AI agents, your contributions are welcome.
 
 ---
