@@ -220,3 +220,20 @@ def test_motor_scripts_host_agnostic_session_and_host_resolution(
     assert parsed["schema"] == "mindie.result/1"
     assert parsed["outcome"] == "succeeded"
     assert parsed["is_error"] is False
+
+
+def test_mixed_cursor_and_codex_environment_prefers_codex_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CURSOR_CONVERSATION_ID", "cursor-stale-conversation")
+    monkeypatch.setenv("CODEX_THREAD_ID", "codex-current-thread")
+    monkeypatch.delenv("MINDIE_HOST", raising=False)
+    monkeypatch.delenv("MINDIE_SESSION_ID", raising=False)
+
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "skills" / "motor-resources" / "scripts"))
+    kb = _load_script_module(REPO_ROOT / "skills" / "motor-knowledge" / "scripts" / "knowledge.py", "mixed_kb_mod")
+    rq = _load_script_module(REPO_ROOT / "skills" / "motor-resources" / "scripts" / "resource_queue.py", "mixed_rq_mod")
+
+    assert kb.resolve_host() == "codex"
+    assert kb.resolve_session_id() == "codex-current-thread"
+    assert rq.default_session_id() == "codex-current-thread"

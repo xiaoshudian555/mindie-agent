@@ -21,14 +21,15 @@ MAX_BYTES = 2 * 1024 * 1024
 
 SESSION_ENV_VARS = (
     "MINDIE_SESSION_ID",
-    "ANTIGRAVITY_CONVERSATION_ID",
-    "AGY_CONVERSATION_ID",
-    "CURSOR_CONVERSATION_ID",
-    "CURSOR_SESSION_ID",
-    "CLAUDE_SESSION_ID",
-    "CODEX_THREAD_ID",
     "REMOTE_DEV_SESSION_ID",
 )
+
+HOST_SESSION_ENV_VARS = {
+    "agy": ("ANTIGRAVITY_CONVERSATION_ID", "AGY_CONVERSATION_ID"),
+    "cursor": ("CURSOR_CONVERSATION_ID", "CURSOR_SESSION_ID"),
+    "cc": ("CLAUDE_SESSION_ID",),
+    "codex": ("CODEX_THREAD_ID",),
+}
 
 HOST_DATA_DEFAULTS = {
     "codex": ("CODEX_HOME", ".codex", ("plugins", "data", "mindie-agent-mindie-agent")),
@@ -59,6 +60,10 @@ def resolve_host(explicit_host: str | None = None) -> str | None:
         or os.environ.get("AGY_CONFIG_DIR")
     ):
         return "agy"
+    # Native per-host process markers take precedence over ambient conversation
+    # IDs exported by another editor or terminal integration.
+    if os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_HOME"):
+        return "codex"
     if (
         os.environ.get("CURSOR_CONVERSATION_ID")
         or os.environ.get("CURSOR_SESSION_ID")
@@ -68,14 +73,21 @@ def resolve_host(explicit_host: str | None = None) -> str | None:
         return "cursor"
     if os.environ.get("CLAUDE_SESSION_ID") or os.environ.get("CLAUDE_CONFIG_DIR"):
         return "cc"
-    if os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_HOME"):
-        return "codex"
     return None
 
 
 def resolve_session_id(explicit_session: str | None = None) -> str | None:
     if explicit_session and explicit_session.strip():
         return explicit_session.strip()
+    # Explicit MindIE session overrides all inferred host conversation markers.
+    mindie_session = os.environ.get("MINDIE_SESSION_ID", "").strip()
+    if mindie_session:
+        return mindie_session
+    host = resolve_host()
+    for key in HOST_SESSION_ENV_VARS.get(host, ()):
+        val = os.environ.get(key, "").strip()
+        if val:
+            return val
     for key in SESSION_ENV_VARS:
         val = os.environ.get(key, "").strip()
         if val:

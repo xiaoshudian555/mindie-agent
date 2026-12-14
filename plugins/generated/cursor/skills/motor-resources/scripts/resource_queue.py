@@ -4,17 +4,35 @@ from queue_auth import AccessError, Client
 
 SESSION_ENV_VARS = (
     "MINDIE_SESSION_ID",
-    "ANTIGRAVITY_CONVERSATION_ID",
-    "AGY_CONVERSATION_ID",
-    "CURSOR_CONVERSATION_ID",
-    "CURSOR_SESSION_ID",
-    "CLAUDE_SESSION_ID",
-    "CODEX_THREAD_ID",
     "REMOTE_DEV_SESSION_ID",
 )
 
+HOST_SESSION_ENV_VARS = {
+    "agy": ("ANTIGRAVITY_CONVERSATION_ID", "AGY_CONVERSATION_ID"),
+    "cursor": ("CURSOR_CONVERSATION_ID", "CURSOR_SESSION_ID"),
+    "cc": ("CLAUDE_SESSION_ID",),
+    "codex": ("CODEX_THREAD_ID",),
+}
+
 
 def default_session_id():
+    mindie_session = os.environ.get("MINDIE_SESSION_ID", "").strip()
+    if mindie_session:
+        return mindie_session
+    host = os.environ.get("MINDIE_HOST", "").strip().lower()
+    if not host:
+        if os.environ.get("CODEX_THREAD_ID"):
+            host = "codex"
+        elif os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or os.environ.get("AGY_CONVERSATION_ID"):
+            host = "agy"
+        elif os.environ.get("CURSOR_CONVERSATION_ID") or os.environ.get("CURSOR_SESSION_ID"):
+            host = "cursor"
+        elif os.environ.get("CLAUDE_SESSION_ID"):
+            host = "cc"
+    for key in HOST_SESSION_ENV_VARS.get(host, ()):
+        val = os.environ.get(key, "").strip()
+        if val:
+            return val
     for key in SESSION_ENV_VARS:
         val = os.environ.get(key, "").strip()
         if val:
