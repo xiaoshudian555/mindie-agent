@@ -95,6 +95,7 @@ _ALL_SKILL_NAMES: tuple[str, ...] = (
     "motor-config-edit",
     "motor-deploy",
     "motor-diagnose",
+    "motor-env-prep",
     "motor-functional",
     "motor-knowledge",
     "motor-performance-analysis",

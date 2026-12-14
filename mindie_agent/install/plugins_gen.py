@@ -104,6 +104,7 @@ MOTOR_SKILL_NAMES: tuple[str, ...] = (
     "motor-config-edit",
     "motor-deploy",
     "motor-diagnose",
+    "motor-env-prep",
     "motor-functional",
     "motor-knowledge",
     "motor-performance-analysis",
@@ -144,6 +145,11 @@ _MOTOR_CODEX_OPENAI_META: Mapping[str, tuple[str, str, str]] = {
         "Motor 诊断",
         "从现场或离线证据形成候选原因，逐步定位并说明可验证的结论",
         "使用 $motor-diagnose，从现场或离线证据形成候选原因，逐步定位并说明可验证的结论。",
+    ),
+    "motor-env-prep": (
+        "Motor 环境准备",
+        "先只读探测机器现状，按 S1→S7 通用顺序从断点继续准备 Ascend/Motor 推理环境",
+        "使用 $motor-env-prep，先只读探测目标机器已准备到哪一步，汇报进度并按通用顺序从下一步继续完成环境准备与验收。",
     ),
     "motor-functional": (
         "Motor 功能验证",

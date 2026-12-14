@@ -69,7 +69,7 @@ def test_plugins_gen_zero_drift_and_motor_skills_parity_across_codex_agy_cursor(
     assert plugins_gen.compile_ssot_module(check_only=True) is True
     report = plugins_gen.compile_all_plugins(check_only=True)
     assert report.ok is True, f"drift={report.drifted_files} extra={report.extra_files}"
-    assert len(plugins_gen.MOTOR_SKILL_NAMES) == 14
+    assert len(plugins_gen.MOTOR_SKILL_NAMES) == 15
 
     bundles = {hid: plugins_gen.compile_host_plugin(hid) for hid in ("codex", "agy", "cursor")}
     prefixes = {

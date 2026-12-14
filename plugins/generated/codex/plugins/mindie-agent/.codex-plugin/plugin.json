@@ -19,6 +19,7 @@
     "./skills/motor-config-edit",
     "./skills/motor-deploy",
     "./skills/motor-diagnose",
+    "./skills/motor-env-prep",
     "./skills/motor-functional",
     "./skills/motor-knowledge",
     "./skills/motor-performance-analysis",

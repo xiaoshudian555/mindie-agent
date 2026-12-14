@@ -1,0 +1,6 @@
+interface:
+  display_name: Motor 环境准备
+  short_description: 先只读探测机器现状，按 S1→S7 通用顺序从断点继续准备 Ascend/Motor 推理环境
+  default_prompt: 使用 $motor-env-prep，先只读探测目标机器已准备到哪一步，汇报进度并按通用顺序从下一步继续完成环境准备与验收。
+policy:
+  allow_implicit_invocation: true

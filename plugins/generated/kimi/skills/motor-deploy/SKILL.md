@@ -39,6 +39,7 @@ list neither proves nor rules out support.
 | Need | Read / use |
 | --- | --- |
 | Find an available environment | [motor-resources](../motor-resources/SKILL.md) |
+| Prepare a fresh or partially set up host | [motor-env-prep](../motor-env-prep/SKILL.md) |
 | Create or change native config | [motor-config-edit](../motor-config-edit/SKILL.md) |
 | Build a requested Motor package | [motor-build-wheel](../motor-build-wheel/SKILL.md) |
 | Cluster preflight, dry-run, native deploy | [native deployment](references/native-deploy.md) |
