@@ -84,7 +84,7 @@ _REQUIRED_ENTRY_POINTS = {
     },
 }
 FORBIDDEN_WHEEL_DIRS: frozenset[str] = frozenset({"tests", "docs", "scripts", "corpora", "__pycache__"})
-FORBIDDEN_WHEEL_FILENAMES: frozenset[str] = frozenset({"test.mjs", "agents.md"})
+FORBIDDEN_WHEEL_FILENAMES: frozenset[str] = frozenset({"test.mjs", "agents.md", "portal-default.json"})
 FORBIDDEN_WHEEL_SUFFIXES: tuple[str, ...] = (".pyc", ".pyo", ".ds_store", ".test.mjs")
 _CORPORA_MTIME: int = 1767225600
 _BUNDLED_FEED = "mindie_agent/_bundled/corpora.tar.gz"
@@ -386,6 +386,13 @@ def validate_wheel(wheel_path: Path | str) -> WheelAudit:
                 raise ReleaseBuildError(f"Forbidden knowledge bundle member: {member}")
             for forbidden in FORBIDDEN_WHEEL_DIRS:
                 if forbidden in parts_lower:
+                    if forbidden == "scripts" and parts_lower[:4] == [
+                        "mindie_agent",
+                        "install",
+                        "_bundled",
+                        "skills",
+                    ]:
+                        continue
                     raise ReleaseBuildError(
                         f"Forbidden directory {forbidden!r} packaged in wheel: {member}"
                     )
@@ -1328,7 +1335,7 @@ def build_release(
     ts = published_at or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     compat = load_ssot_host_compat(repo_root) if host_compat is None else dict(host_compat)
     if set(compat.keys()) != set(ALL_HOST_IDS):
-        raise ReleaseBuildError(f"host_compat must match exact 8 hosts: {ALL_HOST_IDS}")
+        raise ReleaseBuildError(f"host_compat must match exact {len(ALL_HOST_IDS)} hosts: {ALL_HOST_IDS}")
 
     channel_text = render_release_channel_json(
         version=audit.version,

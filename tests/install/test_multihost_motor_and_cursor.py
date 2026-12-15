@@ -78,7 +78,7 @@ def test_plugins_gen_zero_drift_and_motor_skills_parity_across_codex_agy_cursor(
         "cursor": "skills/",
     }
 
-    # Verify all 14 motor skills present in all 3 target hosts and shared files byte-identical
+    # Verify all 15 motor skills present in all 3 target hosts and shared files byte-identical
     for sname in plugins_gen.MOTOR_SKILL_NAMES:
         digests: dict[str, str] = {}
         for hid in ("codex", "agy", "cursor"):
@@ -225,10 +225,26 @@ def test_motor_scripts_host_agnostic_session_and_host_resolution(
 def test_mixed_cursor_and_codex_environment_prefers_codex_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    for k in (
+        "MINDIE_HOST",
+        "MINDIE_SESSION_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "ANTIGRAVITY_AGENT",
+        "AGY_CONVERSATION_ID",
+        "AGY_CONFIG_DIR",
+        "CURSOR_CONVERSATION_ID",
+        "CURSOR_SESSION_ID",
+        "CURSOR_AGENT",
+        "CURSOR_CONFIG_DIR",
+        "CLAUDE_SESSION_ID",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_THREAD_ID",
+        "CODEX_HOME",
+        "REMOTE_DEV_SESSION_ID",
+    ):
+        monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("CURSOR_CONVERSATION_ID", "cursor-stale-conversation")
     monkeypatch.setenv("CODEX_THREAD_ID", "codex-current-thread")
-    monkeypatch.delenv("MINDIE_HOST", raising=False)
-    monkeypatch.delenv("MINDIE_SESSION_ID", raising=False)
 
     monkeypatch.syspath_prepend(str(REPO_ROOT / "skills" / "motor-resources" / "scripts"))
     kb = _load_script_module(REPO_ROOT / "skills" / "motor-knowledge" / "scripts" / "knowledge.py", "mixed_kb_mod")
@@ -237,3 +253,38 @@ def test_mixed_cursor_and_codex_environment_prefers_codex_session(
     assert kb.resolve_host() == "codex"
     assert kb.resolve_session_id() == "codex-current-thread"
     assert rq.default_session_id() == "codex-current-thread"
+
+
+def test_wheel_bundles_motor_skills_without_portal_default_and_queue_auth_optional_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import zipfile
+
+    build_release = _load_script_module(REPO_ROOT / "scripts" / "release" / "build_release.py", "build_release_mod")
+    whl = build_release._build_wheel_pure_stdlib(REPO_ROOT, tmp_path / "whl")
+    audit = build_release.validate_wheel(whl)
+    assert audit.version
+
+    extract_dir = tmp_path / "extracted"
+    with zipfile.ZipFile(whl) as zf:
+        members = set(zf.namelist())
+        assert not any(m.endswith("portal-default.json") for m in members)
+        for sname in plugins_gen.MOTOR_SKILL_NAMES:
+            assert f"mindie_agent/install/_bundled/skills/{sname}/SKILL.md" in members
+        for member in members:
+            if member.startswith("mindie_agent/install/_bundled/skills/"):
+                zf.extract(member, extract_dir)
+
+    bundled_skills = extract_dir / "mindie_agent" / "install" / "_bundled" / "skills"
+    loaded = plugins_gen.load_motor_skills(bundled_skills)
+    assert set(loaded.keys()) == set(plugins_gen.MOTOR_SKILL_NAMES)
+    assert "scripts/portal-default.json" not in loaded["motor-resources"]
+
+    qa = _load_script_module(bundled_skills / "motor-resources" / "scripts" / "queue_auth.py", "bundled_queue_auth")
+    monkeypatch.delenv("MOTOR_QUEUE_URL", raising=False)
+    monkeypatch.delenv("MOTOR_QUEUE_CA_FILE", raising=False)
+    with pytest.raises(ValueError, match="MOTOR_QUEUE_URL"):
+        qa.Client()
+    monkeypatch.setenv("MOTOR_QUEUE_URL", "https://queue.example")
+    client = qa.Client()
+    assert client.url == "https://queue.example"

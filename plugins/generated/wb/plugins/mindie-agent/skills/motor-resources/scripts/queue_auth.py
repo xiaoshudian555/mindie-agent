@@ -1,7 +1,17 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+# MindIE is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
 """Device-confirmed portal access; private local state and bundled public trust.
 No credentials are returned to the model or passed as command arguments.
 """
-import contextlib,email.utils,hashlib,json,os,ssl,stat,tempfile,time,urllib.error,urllib.request,urllib.parse
+import contextlib,email.utils,hashlib,hmac,json,os,ssl,stat,tempfile,time,urllib.error,urllib.request,urllib.parse
 from pathlib import Path
 
 class AccessError(Exception):
@@ -9,13 +19,16 @@ class AccessError(Exception):
 
 class Client:
  def __init__(self,url=None):
-  profile=json.loads((Path(__file__).parent/'portal-default.json').read_text())
+  profile_path=Path(__file__).parent/'portal-default.json'
+  profile=json.loads(profile_path.read_text(encoding='utf-8')) if profile_path.is_file() else {}
+  default_url=(profile.get('url') or '').rstrip('/')
   self.response_time=time.time()
-  self.url=(url or os.environ.get('MOTOR_QUEUE_URL') or profile['url']).rstrip('/')
+  self.url=(url or os.environ.get('MOTOR_QUEUE_URL') or default_url).rstrip('/')
+  if not self.url:raise ValueError('portal URL is not configured; set MOTOR_QUEUE_URL or provide a local portal-default.json')
   if not self.url.startswith('https://') or urllib.parse.urlsplit(self.url).username or urllib.parse.urlsplit(self.url).path:raise ValueError('portal URL must be an HTTPS origin')
   ca=os.environ.get('MOTOR_QUEUE_CA_FILE')
   if ca:context=ssl.create_default_context(cafile=ca)
-  elif self.url==profile['url']:context=ssl.create_default_context(cadata=profile['ca_pem'])
+  elif profile.get('ca_pem') and self.url==default_url:context=ssl.create_default_context(cadata=profile['ca_pem'])
   else:context=ssl.create_default_context()
   self.opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPSHandler(context=context),NoRedirect())
   platform_data=Path(os.environ.get('LOCALAPPDATA') or (Path.home()/'AppData'/'Local')) if os.name=='nt' else Path(os.environ.get('XDG_DATA_HOME') or (Path.home()/'.local'/'share'))
@@ -68,7 +81,8 @@ class Client:
  def invalidate(self,token):
   with self.lock():
    pair=self.load('credentials.json')
-   if pair and pair['access_token']==token:(self.directory/'credentials.json').unlink(missing_ok=True)
+   current=pair.get('access_token') if isinstance(pair,dict) else None
+   if isinstance(current,str) and hmac.compare_digest(current,token):(self.directory/'credentials.json').unlink(missing_ok=True)
  def access(self,label,session,wait=0):
   legacy=os.environ.get('MOTOR_QUEUE_TOKEN_FILE')
   if legacy:return Path(legacy).read_text().strip(),None

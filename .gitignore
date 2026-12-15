@@ -42,3 +42,6 @@ plog/
 Thumbs.db
 *.swp
 *.orig
+
+# Local shared-queue portal profile (contains private endpoint / CA cert; never commit)
+portal-default.json

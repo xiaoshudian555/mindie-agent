@@ -316,7 +316,7 @@ def _validate_host_compat(raw: object) -> tuple[tuple[HostId, str], ...]:
         missing = sorted(_EXPECTED_HOSTS - keys)
         extra = sorted(keys - _EXPECTED_HOSTS)
         raise ChannelValidationError(
-            f"host_compat must match all 8 hosts exactly (missing={missing}, extra={extra})"
+            f"host_compat must match all {len(_EXPECTED_HOSTS)} hosts exactly (missing={missing}, extra={extra})"
         )
     items: list[tuple[HostId, str]] = []
     for host_id in ALL_HOST_IDS:

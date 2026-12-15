@@ -50,11 +50,53 @@ HOST_PACKAGE = "packages/mindie-host-js/package.json"
 FIREWALL = "scripts/ci/cann_license_firewall.json"
 PRIMITIVES = "mindie_agent/sim/_data/primitives/"
 BUNDLE = "mindie_agent/install/_bundled/"
+_MOTOR_SKILL_ASSETS = (
+    "skills/motor-accuracy/SKILL.md",
+    "skills/motor-benchmark/SKILL.md",
+    "skills/motor-benchmark/references/measurement.md",
+    "skills/motor-build-wheel/SKILL.md",
+    "skills/motor-config-edit/SKILL.md",
+    "skills/motor-config-edit/references/engine-fields.json",
+    "skills/motor-config-edit/references/feature-modules.md",
+    "skills/motor-config-edit/references/features/mmc.json",
+    "skills/motor-config-edit/references/features/prefix-cache.json",
+    "skills/motor-config-edit/references/recipe-workflow.md",
+    "skills/motor-config-edit/scripts/recipe_features.py",
+    "skills/motor-config-edit/scripts/recipe_sources.py",
+    "skills/motor-config-edit/scripts/recipes.py",
+    "skills/motor-deploy/SKILL.md",
+    "skills/motor-deploy/references/environment-contract.yaml",
+    "skills/motor-deploy/references/lifecycle.md",
+    "skills/motor-deploy/references/native-deploy.md",
+    "skills/motor-deploy/references/target-and-transport.md",
+    "skills/motor-deploy/references/transport-surface.md",
+    "skills/motor-diagnose/SKILL.md",
+    "skills/motor-diagnose/references/routing.md",
+    "skills/motor-diagnose/references/unexpected-results.md",
+    "skills/motor-env-prep/SKILL.md",
+    "skills/motor-functional/SKILL.md",
+    "skills/motor-knowledge/SKILL.md",
+    "skills/motor-knowledge/references/private-workflow.md",
+    "skills/motor-knowledge/scripts/knowledge.py",
+    "skills/motor-performance-analysis/SKILL.md",
+    "skills/motor-performance-analysis/references/attribution.md",
+    "skills/motor-reliability/SKILL.md",
+    "skills/motor-reliability/references/experiments.md",
+    "skills/motor-resources/SKILL.md",
+    "skills/motor-resources/references/resource-evidence.md",
+    "skills/motor-resources/references/shared-queue.md",
+    "skills/motor-resources/scripts/queue_auth.py",
+    "skills/motor-resources/scripts/resource_queue.py",
+    "skills/motor-scale/SKILL.md",
+    "skills/motor-smoke-suite/SKILL.md",
+    "skills/motor-validate/SKILL.md",
+)
 INSTALL_ASSETS = {
     "plugins/ssot.yaml": BUNDLE + "plugins/ssot.yaml",
     "plugins/templates/SKILL.md.tmpl": BUNDLE + "plugins/templates/SKILL.md.tmpl",
     "skills/mindie-optimize/SKILL.md": BUNDLE + "skills/mindie-optimize/SKILL.md",
     "skills/mindie-workflows/SKILL.md": BUNDLE + "skills/mindie-workflows/SKILL.md",
+    **{path: BUNDLE + path for path in _MOTOR_SKILL_ASSETS},
     **{
         f"packages/mindie-host-js/{name}": BUNDLE + "mindie-host-js/" + name
         for name in ("package.json", "index.mjs", "win_process.mjs", "paths.mjs", "index.d.ts")
@@ -948,7 +990,16 @@ def forbidden(name: str, kind: str, *, is_file: bool) -> bool:
     return (
         (kind == "wheel" and (("tests" in path.parts and not bundled_node) or path.name == "test.mjs"))
         or path.name
-        in {".ds_store", "agents.md", ".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"}
+        in {
+            ".ds_store",
+            "agents.md",
+            "portal-default.json",
+            ".env",
+            "id_rsa",
+            "id_ed25519",
+            "id_ecdsa",
+            "id_dsa",
+        }
         or (path.name.startswith(".env.") and path.name != ".env.example")
         or path.name.endswith((".pyc", ".pyo", ".env", ".key", ".p12", ".pfx", ".tmp", ".swp", "~"))
     )

@@ -430,7 +430,7 @@ def load_on_demand_skills(skills_root: Path | None = None) -> dict[str, str]:
 
 
 def load_motor_skills(skills_root: Path | None = None) -> dict[str, dict[str, str]]:
-    """Load all 14 host-agnostic Motor skill trees (`SKILL.md`, `references/`, `scripts/`) normalized to LF."""
+    """Load all host-agnostic Motor skill trees (`SKILL.md`, `references/`, `scripts/`) normalized to LF."""
     root = default_skills_root() if skills_root is None else Path(skills_root)
     loaded: dict[str, dict[str, str]] = {}
     for skill_name in MOTOR_SKILL_NAMES:
@@ -439,7 +439,7 @@ def load_motor_skills(skills_root: Path | None = None) -> dict[str, dict[str, st
             raise PreconditionError(
                 "MOTOR_SKILL_MISSING",
                 f"Cannot read Motor skill {skill_name!r} under {skill_dir}",
-                "Ensure all 14 skills/motor-*/SKILL.md directories are present.",
+                f"Ensure all {len(MOTOR_SKILL_NAMES)} skills/motor-*/SKILL.md directories are present.",
             )
         files: dict[str, str] = {}
         for path in sorted(skill_dir.rglob("*")):
@@ -447,7 +447,12 @@ def load_motor_skills(skills_root: Path | None = None) -> dict[str, dict[str, st
                 continue
             rel = path.relative_to(skill_dir).as_posix()
             parts = PurePosixPath(rel).parts
-            if "__pycache__" in parts or parts[0] == "agents" or path.suffix == ".pyc":
+            if (
+                "__pycache__" in parts
+                or parts[0] == "agents"
+                or path.suffix == ".pyc"
+                or path.name == "portal-default.json"
+            ):
                 continue
             try:
                 text = path.read_text(encoding="utf-8")
